@@ -785,11 +785,11 @@ void MetricsTracker::onFastForwardSkippedFrame() {
         std::string logPath = cfg_.outDir + "\\prbench.log";
         if (std::FILE* fp = std::fopen(logPath.c_str(), "ab")) {
             if (skipRenderRemaining_ == 0) {
-                std::fprintf(fp, "[prbench] fast-forward done at frame=%d t=%.1fs -> warmup=%d (L3 skipped=%d)\n",
-                    fidx, elapsedSec, warmupRemaining_, FastForward::skippedRenderCount());
+                std::fprintf(fp, "[prbench] fast-forward done at frame=%d t=%.1fs -> warmup=%d (L%d skipped=%d)\n",
+                    fidx, elapsedSec, warmupRemaining_, FastForward::level(), FastForward::skippedRenderCount());
             } else {
-                std::fprintf(fp, "[prbench] frame=%d t=%.1fs [L3-FF] ff=%d\n",
-                    fidx, elapsedSec, skipRenderRemaining_);
+                std::fprintf(fp, "[prbench] frame=%d t=%.1fs [L%d-FF] ff=%d\n",
+                    fidx, elapsedSec, FastForward::level(), skipRenderRemaining_);
             }
             std::fclose(fp);
         }
