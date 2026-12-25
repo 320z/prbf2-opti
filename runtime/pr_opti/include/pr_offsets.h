@@ -619,11 +619,19 @@ constexpr uintptr_t kGlobal_OgForceAllVisible         = 0x260610;
 constexpr uintptr_t kGlobal_SkmLightDebugMode         = 0x264C48;
 
 // Load-time optimization RVAs (RendDX9.dll)
-constexpr uintptr_t kGlobal_FirstLevelShaderReload = 0x238248; // uint8_t, init 1 -> set 0 (L2a)
-constexpr uintptr_t kCallSite_CompileEffect_Read   = 0x035FA9; // call 0x10034B80 (L2b)
-constexpr uintptr_t kFn_EffectMgr_ReadEffectFile   = 0x034B80;
-constexpr uintptr_t kPatch_DeferredShaderDef1      = 0x042C7E; // C6 45 0F 00 -> 01 (L2c findOrCreateShader)
-constexpr uintptr_t kPatch_DeferredShaderDef2      = 0x042D3F; // C6 45 0B 00 -> 01 (L2c getShader)
+constexpr uintptr_t kGlobal_FirstLevelShaderReload    = 0x238248; // uint8_t, init 1 -> set 0 (L2a)
+constexpr uintptr_t kCallSite_CompileEffect_Read      = 0x035FA9; // call 0x10034B80 (L2b)
+constexpr uintptr_t kFn_EffectMgr_ReadEffectFile      = 0x034B80;
+constexpr uintptr_t kPatch_DeferredShaderDef1         = 0x042C7E; // C6 45 0F 00 -> 01 (L2c findOrCreateShader)
+constexpr uintptr_t kPatch_DeferredShaderDef2         = 0x042D3F; // C6 45 0B 00 -> 01 (L2c getShader)
+constexpr uintptr_t kPatch_CpuProbe_SleepMs           = 0x00ED8F; // 68 E8 03 00 00 (push 1000ms -> 20ms, L9)
+constexpr uintptr_t kCallSite_DiceEffect_CreateComp   = 0x01B2A1; // call 0x1007440C D3DXCreateEffectCompiler (L10a)
+constexpr uintptr_t kCallSite_ShaderMgr_CreateEffect  = 0x01E459; // call 0x10074406 D3DXCreateEffect (L10b)
+constexpr uintptr_t kThunk_D3DXCreateEffect           = 0x074406;
+constexpr uintptr_t kThunk_D3DXCreateEffectCompiler   = 0x07440C;
+constexpr uintptr_t kThunk_D3DXCreateBuffer           = 0x074412;
+constexpr uintptr_t kCallSite_Swiff_CreateTexFromMem  = 0x1BA720; // call 0x101C5194 D3DXCreateTextureFromFileInMemory (L11)
+constexpr uintptr_t kThunk_D3DXCreateTexFromMem       = 0x1C5194;
 
 // PR QoL RVAs (verified in retail RendDX9.dll)
 constexpr uintptr_t kFn_GpuInfo_IsNvidia           = 0x0011C0; // 0x100011C0 (cmp dword ptr [ecx+0x558], 0x10de)

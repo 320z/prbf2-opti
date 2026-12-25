@@ -104,7 +104,7 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
 #define PR_OPTI_GIT_SHA_STR "unknown"
 #endif
 
-    logLine("loaded: version=%s git=%s enabled=%d crash_dumps=%d allow_unverified=%d cull=%d sim=%d light_fast=%d rashader=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d threads=%d",
+    logLine("loaded: version=%s git=%s enabled=%d crash_dumps=%d allow_unverified=%d cull=%d sim=%d light_fast=%d rashader=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d l9=%d l10=%d l11=%d threads=%d",
             PR_OPTI_VERSION_STR,
             PR_OPTI_GIT_SHA_STR,
             g_cfg.enabled ? 1 : 0,
@@ -128,6 +128,9 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
             g_cfg.optFastConsole ? 1 : 0,
             g_cfg.optTexPrefetch ? 1 : 0,
             g_cfg.optFastHudInit ? 1 : 0,
+            g_cfg.optFastCpuProbe ? 1 : 0,
+            g_cfg.optShaderFxCache ? 1 : 0,
+            g_cfg.optFastUiTexLoad ? 1 : 0,
             g_cfg.workerThreads);
     if (g_log.fallbackUsed) {
         logLine("WARN: game folder (%s) not writable; writing logs to fallback %s",
@@ -165,7 +168,7 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     }
 
     // Load-time optimizations (install early, before SwiffHost::init / level load)
-    propti::installLoadOptHooks(exeMod, rendMod, g_cfg, &logLine);
+    propti::installLoadOptHooks(exeMod, rendMod, g_cfg, g_log.dir.c_str(), &logLine);
     propti::installFileIndexHooks(exeMod, g_cfg, &logLine);
     propti::installConsoleOptHooks(exeMod, g_cfg, &logLine);
     propti::installHudOptHooks(exeMod, g_cfg, &logLine);

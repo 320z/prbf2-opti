@@ -57,6 +57,9 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
     else if (k == "fast_console" || k == "l6") cfg.optFastConsole = parseBool(v);
     else if (k == "tex_prefetch" || k == "l7") cfg.optTexPrefetch = parseBool(v);
     else if (k == "fast_hud_init" || k == "l8") cfg.optFastHudInit = parseBool(v);
+    else if (k == "fast_cpu_probe" || k == "l9") cfg.optFastCpuProbe = parseBool(v);
+    else if (k == "shader_fx_cache" || k == "l10") cfg.optShaderFxCache = parseBool(v);
+    else if (k == "fast_ui_tex_load" || k == "l11") cfg.optFastUiTexLoad = parseBool(v);
     else if (k == "threads" || k == "workers") {
         errno = 0;
         char* end = nullptr;

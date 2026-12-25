@@ -33,6 +33,9 @@ struct Config {
     bool optFastConsole = true;           // L6: zero-alloc OldConsole::executeLine + O(1) ConsoleObjects cache
     bool optTexPrefetch = true;           // L7: parallel ZIP DDS inflate prefetch during TextureMgr::sweep(postLoad)
     bool optFastHudInit = true;           // L8: O(1) BFMeme::NameTreeContainer + Ref2System::loadTexture cache
+    bool optFastCpuProbe = true;          // L9: shorten RendDX9 CPU MHz probe Sleep(1000) -> 20ms
+    bool optShaderFxCache = true;         // L10: persistent binary FX cache for ShaderManager/DiceEffect .fx compiles
+    bool optFastUiTexLoad = true;         // L11: fast Swiff/UI D3DXCreateTextureFromFileInMemoryEx (skip CPU mipgen/dither)
 
     int workerThreads = 4;       // 0 = auto (clamped physical/logical cores, max 6)
 };

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "file_index_opt.h"
+#include "load_opt.h"
 #include "pr_offsets.h"
 #include "pr_patch.h"
 #include "pr_vc71.h"
@@ -565,6 +566,9 @@ void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
     g_pathToJob.clear();
     g_inflightBytes = 0;
     LeaveCriticalSection(&g_cs);
+
+    // Persist newly compiled L10 binary FX shaders right after level load finishes
+    flushLoadOptCaches();
 }
 
 } // namespace
