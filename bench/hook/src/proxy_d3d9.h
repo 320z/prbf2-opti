@@ -167,6 +167,7 @@ private:
     HWND hwnd_ = nullptr;
     std::atomic<LONG> refCount_{1};
     bool presentBusy_ = false;
+    UINT stream0InstCount_ = 1;
 
     MetricsTracker metrics_;
     Overlay overlay_;

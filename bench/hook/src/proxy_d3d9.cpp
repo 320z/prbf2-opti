@@ -273,7 +273,8 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::DrawPrimitive(
 HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::DrawIndexedPrimitive(
     D3DPRIMITIVETYPE pt, INT baseV, UINT minV, UINT numV, UINT startI, UINT count) {
     if (metrics_.isFastForwarding()) return D3D_OK;
-    metrics_.onDraw(true, pt, count, numV);
+    const UINT inst = stream0InstCount_ > 1 ? stream0InstCount_ : 1;
+    metrics_.onDraw(true, pt, count * inst, numV * inst);
     return dev_->DrawIndexedPrimitive(pt, baseV, minV, numV, startI, count);
 }
 
@@ -422,7 +423,17 @@ FWD(HRESULT, GetVertexShaderConstantI, (UINT r, int* d, UINT c), (r, d, c))
 FWD(HRESULT, SetVertexShaderConstantB, (UINT r, const BOOL* d, UINT c), (r, d, c))
 FWD(HRESULT, GetVertexShaderConstantB, (UINT r, BOOL* d, UINT c), (r, d, c))
 FWD(HRESULT, GetStreamSource, (UINT n, IDirect3DVertexBuffer9** vb, UINT* off, UINT* st), (n, vb, off, st))
-FWD(HRESULT, SetStreamSourceFreq, (UINT n, UINT d), (n, d))
+HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::SetStreamSourceFreq(UINT n, UINT d) {
+    if (n == 0) {
+        if ((d & D3DSTREAMSOURCE_INDEXEDDATA) != 0) {
+            const UINT cnt = d & 0x3FFFFFFFu;
+            stream0InstCount_ = cnt > 0 ? cnt : 1;
+        } else {
+            stream0InstCount_ = 1;
+        }
+    }
+    return dev_->SetStreamSourceFreq(n, d);
+}
 FWD(HRESULT, GetStreamSourceFreq, (UINT n, UINT* d), (n, d))
 FWD(HRESULT, GetIndices, (IDirect3DIndexBuffer9** o), (o))
 FWD(HRESULT, GetPixelShader, (IDirect3DPixelShader9** o), (o))

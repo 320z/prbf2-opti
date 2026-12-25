@@ -408,11 +408,11 @@ void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt) {
 void __attribute__((thiscall)) hookPsmOnPathDraw(void* self, bool firstPerson, bool secondPass) {
     // Stage 1 (ParticleMgr::update) must complete before particles draw.
     joinPsmIfNeeded();
-    // When frame_opt's end-of-renderFrame barrier is active, let Stage 2 (BfSound::update) keep
-    // overlapping ParticleMgr::draw + PostProduction + HudMgr::render + Present!
-    if (!g_renderEndBarrierActive) {
-        joinSoundIfNeeded();
-    }
+    // Stage 2 (BfSound::update) must also complete before ParticleMgr::draw: particle lighting
+    // calls LightManager::gatherLightsForSphere(..., occlusionTest=1) (RendDX9+0x14A695), which
+    // races with BF2Audio occlusion raycasts on CollisionManager/ObjectManager+0x60 when fast
+    // instanced flushWorld reaches ParticleMgr::draw before BfSound::update finishes.
+    joinSoundIfNeeded();
     g_origPsmOnPathDraw(self, firstPerson, secondPass);
 }
 

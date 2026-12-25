@@ -44,6 +44,8 @@ FPS = 60
 # Exact 3-way vertical split X boundaries (853 + 854 + 853 = 2560)
 SPLIT_X1 = W // 3          # 853
 SPLIT_X2 = (2 * W) // 3    # 1706
+# Exact 2-way vertical split X boundary (1280 + 1280 = 2560)
+SPLIT2_X = W // 2          # 1280
 
 # ---------------------------------------------------------------------------
 # Project Reality Flat Dark Metallic + Blue Palette (RGB 0..1)
@@ -100,6 +102,7 @@ class SegmentSpec:
     fps_max: float | None = None
     dc_max: float | None = None
     cpu_max_ms: float | None = None
+    mode: str = "3way"
 
 
 def load_telemetry(result_dir: Path) -> TelemetryTrack:
@@ -383,16 +386,18 @@ def draw_rtss_panel(
     delta_txt: str,
     is_baseline: bool = False,
     alpha_scale: float = 1.0,
+    pw: float = 388.0,
 ) -> None:
-    """Compact, flat, transparent RTSS-style OSD block (388 x 146 px)."""
-    pw, ph = 388.0, 146.0
+    """Compact, flat, transparent RTSS-style OSD block (388..424 x 146 px)."""
+    ph = 146.0
     draw_flat_panel(ctx, x, y, pw, ph, bg_alpha=0.66, border_alpha=0.28, top_accent=accent, alpha_scale=alpha_scale)
 
     pad = 12.0
 
     # Header row: Tier name + descriptor | delta
     tw_t = draw_text(ctx, title, x + pad, y + 22, 16.5, accent, alpha_scale, bold=True)
-    draw_text(ctx, subtitle, x + pad + tw_t + 8, y + 21.5, 12.0, C_TEXT_LO, alpha_scale)
+    if subtitle:
+        draw_text(ctx, subtitle, x + pad + tw_t + 8, y + 21.5, 12.0, C_TEXT_LO, alpha_scale)
     draw_text(
         ctx,
         delta_txt,
@@ -801,6 +806,239 @@ def draw_3way_dividers(ctx: cairo.Context, alpha_scale: float = 1.0) -> None:
         ctx.stroke()
 
 
+def draw_2way_divider(ctx: cairo.Context, alpha_scale: float = 1.0) -> None:
+    """Single razor-thin crisp 1px vertical split seam at W/2."""
+    y_end = H - 222.0
+    cx = float(SPLIT2_X)
+    ctx.set_source_rgba(0.0, 0.0, 0.0, 0.45 * alpha_scale)
+    ctx.set_line_width(3.0)
+    ctx.move_to(cx, 0.0)
+    ctx.line_to(cx, y_end)
+    ctx.stroke()
+
+    ctx.set_source_rgba(C_STEEL_LINE[0], C_STEEL_LINE[1], C_STEEL_LINE[2], 0.78 * alpha_scale)
+    ctx.set_line_width(1.0)
+    ctx.move_to(cx + 0.5, 0.0)
+    ctx.line_to(cx + 0.5, y_end)
+    ctx.stroke()
+
+
+def draw_bottom_graph_bar_2way(
+    ctx: cairo.Context,
+    retail_data: dict[str, np.ndarray],
+    opti_data: dict[str, np.ndarray],
+    frame_idx: int,
+    total_frames: int,
+    spec: SegmentSpec,
+    opti_label: str = "PR OPTI + INSTANCING",
+    alpha_scale: float = 1.0,
+) -> None:
+    """Slim, flat, transparent bottom 3-plot dual-trace strip (Frametime | FPS | Draw Calls)."""
+    gx, gy, gw, gh = 18.0, H - 222.0, W - 36.0, 204.0
+    draw_flat_panel(ctx, gx, gy, gw, gh, bg_alpha=0.68, border_alpha=0.26, top_accent=C_PR_BLUE, alpha_scale=alpha_scale)
+
+    hdr_h = 30.0
+    tw_map = draw_text(ctx, spec.title, gx + 14, gy + 20.5, 15.0, C_TEXT_HI, alpha_scale, bold=True)
+    draw_text(ctx, f"·  {spec.layer_tag}  ·  {spec.subtitle}", gx + 24 + tw_map, gy + 20, 12.5, C_TEXT_MID, alpha_scale)
+
+    elapsed_s = frame_idx / float(FPS)
+    total_s = total_frames / float(FPS)
+    tc_str = f"00:{elapsed_s:04.1f} / 00:{total_s:04.1f}"
+    tw_tc = draw_text(ctx, tc_str, gx + gw - 14, gy + 20.5, 13.5, C_TEXT_HI, alpha_scale, bold=True, align="right")
+
+    lx = gx + gw - 36 - tw_tc
+    draw_text(ctx, "100% Client-Side · Unmodified Retail Maps", lx, gy + 20, 11.5, C_TEXT_LO, alpha_scale, align="right")
+    lx -= 285
+    for lbl, col in ((opti_label, C_OPTI_MT), ("RETAIL", C_RETAIL)):
+        tw_l = draw_text(ctx, lbl, lx, gy + 20, 12.5, C_TEXT_MID, alpha_scale, bold=True, align="right")
+        sx = lx - tw_l - 14
+        ctx.rectangle(sx, gy + 13.5, 10, 3.0)
+        ctx.set_source_rgba(col[0], col[1], col[2], alpha_scale)
+        ctx.fill()
+        lx = sx - 20
+
+    prog = min(1.0, max(0.0, frame_idx / float(max(1, total_frames - 1))))
+    ctx.set_source_rgba(C_STEEL_LINE[0], C_STEEL_LINE[1], C_STEEL_LINE[2], 0.20 * alpha_scale)
+    ctx.set_line_width(1.0)
+    ctx.move_to(gx + 1, gy + hdr_h + 0.5)
+    ctx.line_to(gx + gw - 1, gy + hdr_h + 0.5)
+    ctx.stroke()
+    if prog > 0.002:
+        ctx.rectangle(gx + 1, gy + hdr_h - 0.5, (gw - 2) * prog, 2.0)
+        ctx.set_source_rgba(C_PR_BLUE[0], C_PR_BLUE[1], C_PR_BLUE[2], 0.95 * alpha_scale)
+        ctx.fill()
+
+    plot_y = gy + hdr_h + 4.0
+    plot_h = gh - hdr_h - 8.0
+    third_w = gw / 3.0
+    win_frames = 600  # 10s rolling window @ 60fps
+
+    for div_x in (gx + third_w, gx + 2.0 * third_w):
+        ctx.set_source_rgba(C_STEEL_LINE[0], C_STEEL_LINE[1], C_STEEL_LINE[2], 0.22 * alpha_scale)
+        ctx.set_line_width(1.0)
+        ctx.move_to(div_x, plot_y + 4)
+        ctx.line_to(div_x, gy + gh - 6)
+        ctx.stroke()
+
+    # 1. LEFT PLOT: FRAMETIME (ms)
+    ft_max = spec.ft_max_ms
+    if ft_max is None:
+        p99_ft = float(np.percentile(retail_data["fms_60"], 99.5))
+        ft_max = _nice_ceil(p99_ft * 1.15, (10.0, 12.5, 16.0, 20.0, 25.0, 33.3, 40.0))
+    ft_guides: list[tuple[float, str]] = []
+    for v, l in ((4.17, "4.2ms/240"), (8.33, "8.3ms/120"), (16.67, "16.7ms/60"), (25.0, "25ms/40"), (33.33, "33.3ms/30")):
+        if 0.12 * ft_max <= v <= 0.92 * ft_max:
+            if not ft_guides or (v - ft_guides[-1][0]) >= 0.18 * ft_max:
+                ft_guides.append((v, l))
+    _draw_flat_plot(
+        ctx,
+        x=gx,
+        y=plot_y,
+        w=third_w,
+        h=plot_h,
+        title="FRAMETIME",
+        unit_hint="ms (lower)",
+        series_list=[
+            ("Retail", retail_data["fms_60"], C_RETAIL, f"{retail_data['disp_fms'][frame_idx]:.1f} ms", False),
+            ("Opti", opti_data["fms_60"], C_OPTI_MT, f"{opti_data['disp_fms'][frame_idx]:.1f} ms", False),
+        ],
+        frame_idx=frame_idx,
+        win_frames=win_frames,
+        vmax=ft_max,
+        guides=ft_guides,
+        right_gutter=82.0,
+        alpha_scale=alpha_scale,
+    )
+
+    # 2. CENTER PLOT: FRAMERATE (fps)
+    fps_max = spec.fps_max
+    if fps_max is None:
+        mx = float(np.percentile(opti_data["fps_60"], 99.5))
+        fps_max = _nice_ceil(mx * 1.15, (120.0, 180.0, 240.0, 300.0, 360.0, 480.0, 600.0))
+    step_f = 60.0 if fps_max <= 300.0 else 100.0
+    fps_guides = [(v, f"{v:.0f} fps") for v in np.arange(step_f, fps_max * 0.95, step_f)]
+    _draw_flat_plot(
+        ctx,
+        x=gx + third_w,
+        y=plot_y,
+        w=third_w,
+        h=plot_h,
+        title="FRAMERATE",
+        unit_hint="fps (higher)",
+        series_list=[
+            ("Retail", retail_data["fps_60"], C_RETAIL, f"{retail_data['disp_fps'][frame_idx]:.0f} fps", False),
+            ("Opti", opti_data["fps_60"], C_OPTI_MT, f"{opti_data['disp_fps'][frame_idx]:.0f} fps", False),
+        ],
+        frame_idx=frame_idx,
+        win_frames=win_frames,
+        vmax=fps_max,
+        guides=fps_guides,
+        right_gutter=66.0,
+        alpha_scale=alpha_scale,
+    )
+
+    # 3. RIGHT PLOT: DRAW CALLS (per frame)
+    dc_max = spec.dc_max
+    if dc_max is None:
+        mx = float(np.max(retail_data["dc_60"]))
+        dc_max = _nice_ceil(mx * 1.12, (1500.0, 2000.0, 3000.0, 4000.0, 5000.0, 6000.0))
+    step_d = 1000.0 if dc_max >= 3500 else 500.0
+    dc_guides = [(v, f"{v/1000.0:g}k") for v in np.arange(step_d, dc_max * 0.95, step_d)]
+    _draw_flat_plot(
+        ctx,
+        x=gx + 2.0 * third_w,
+        y=plot_y,
+        w=third_w,
+        h=plot_h,
+        title="DRAW CALLS",
+        unit_hint="per frame (lower)",
+        series_list=[
+            ("Retail", retail_data["dc_60"], C_RETAIL, f"{retail_data['disp_dc'][frame_idx]:,.0f}", False),
+            ("Opti", opti_data["dc_60"], C_OPTI_MT, f"{opti_data['disp_dc'][frame_idx]:,.0f}", False),
+        ],
+        frame_idx=frame_idx,
+        win_frames=win_frames,
+        vmax=dc_max,
+        guides=dc_guides,
+        right_gutter=52.0,
+        alpha_scale=alpha_scale,
+    )
+
+
+def composite_2way_frame(
+    out_buf: np.ndarray,
+    retail_frame: np.ndarray,
+    opti_frame: np.ndarray,
+    retail_data: dict[str, np.ndarray],
+    opti_data: dict[str, np.ndarray],
+    retail_track: TelemetryTrack,
+    opti_track: TelemetryTrack,
+    frame_idx: int,
+    total_frames: int,
+    spec: SegmentSpec,
+    opti_title: str = "PR OPTI + INSTANCING",
+    alpha_scale: float = 1.0,
+) -> None:
+    """Stitch 2-way 50/50 vertical split (Retail | PR Opti + Instancing) + flat RTSS overlays."""
+    out_buf[:, :SPLIT2_X, :] = retail_frame[:, :SPLIT2_X, :]
+    out_buf[:, SPLIT2_X:, :] = opti_frame[:, SPLIT2_X:, :]
+
+    if alpha_scale < 0.999:
+        scale = np.uint16(max(0, min(256, int(round(alpha_scale * 256)))))
+        out_buf[:] = ((out_buf.astype(np.uint16) * scale) >> 8).astype(np.uint8)
+
+    surf = cairo.ImageSurface.create_for_data(out_buf, cairo.FORMAT_RGB24, W, H)
+    ctx = cairo.Context(surf)
+
+    draw_2way_divider(ctx, alpha_scale=alpha_scale)
+
+    base_avg = max(0.1, float(retail_track.summary["avg_fps"]))
+    opti_mult = float(opti_track.summary["avg_fps"]) / base_avg
+    opti_pct = (opti_mult - 1.0) * 100.0
+
+    draw_rtss_panel(
+        ctx,
+        x=18.0,
+        y=18.0,
+        title="RETAIL",
+        subtitle="stock PR:BF2",
+        accent=C_RETAIL,
+        data=retail_data,
+        base_data=retail_data,
+        frame_idx=frame_idx,
+        delta_txt="BASELINE",
+        is_baseline=True,
+        alpha_scale=alpha_scale,
+        pw=408.0,
+    )
+    draw_rtss_panel(
+        ctx,
+        x=float(SPLIT2_X) + 18.0,
+        y=18.0,
+        title=opti_title,
+        subtitle="",
+        accent=C_OPTI_MT,
+        data=opti_data,
+        base_data=retail_data,
+        frame_idx=frame_idx,
+        delta_txt=f"+{opti_pct:.0f}% ({opti_mult:.2f}×)",
+        is_baseline=False,
+        alpha_scale=alpha_scale,
+        pw=424.0,
+    )
+
+    draw_bottom_graph_bar_2way(
+        ctx,
+        retail_data=retail_data,
+        opti_data=opti_data,
+        frame_idx=frame_idx,
+        total_frames=total_frames,
+        spec=spec,
+        opti_label=opti_title,
+        alpha_scale=alpha_scale,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Flat Minimal Intro & Outro Slates (Matching RTSS + PR Dark Slate/Blue)
 # ---------------------------------------------------------------------------
@@ -950,6 +1188,112 @@ def render_outro_frame(
     draw_text(
         ctx,
         "MT = Multithreaded Renderer + Engine Fixes   ·   OPTI = Offline Asset Optimization   ·   100% Retail PRBF2.exe Compatible",
+        W * 0.5,
+        H - 60,
+        15.5,
+        C_TEXT_LO,
+        fade,
+        align="center",
+        shadow=False,
+    )
+
+
+def render_outro_frame_2way(
+    buf: np.ndarray,
+    summary_rows: list[dict[str, Any]],
+    progress: float,
+    fade: float = 1.0,
+    opti_label: str = "PR OPTI + INSTANCING",
+) -> None:
+    """Clean, flat 2-bar benchmark summary in Iosevka for Retail vs PR Opti + Instancing."""
+    buf[:] = 0
+    surf = cairo.ImageSurface.create_for_data(buf, cairo.FORMAT_RGB24, W, H)
+    ctx = cairo.Context(surf)
+
+    ctx.set_source_rgb(*C_SLATE_BG)
+    ctx.rectangle(0, 0, W, H)
+    ctx.fill()
+
+    ctx.set_source_rgba(C_PR_BLUE[0], C_PR_BLUE[1], C_PR_BLUE[2], 0.90 * fade)
+    ctx.rectangle(0, 0, W, 3)
+    ctx.fill()
+
+    draw_text(ctx, "PROJECT REALITY: BF2  ·  100P HOTZONE SUMMARY  ·  1440p60 HIGH", W * 0.5, 96, 17.5, C_PR_BLUE, fade, bold=True, align="center", shadow=False)
+    draw_text(ctx, f"RETAIL   vs.   {opti_label}", W * 0.5, 156, 46.0, C_TEXT_HI, fade, bold=True, align="center", shadow=False)
+
+    cx, cy, cw, ch = 140.0, 204.0, W - 280.0, 1080.0
+    draw_flat_panel(ctx, cx, cy, cw, ch, bg_alpha=0.82, border_alpha=0.22, top_accent=C_PR_BLUE, alpha_scale=fade)
+
+    draw_text(ctx, "MAP", cx + 36, cy + 44, 14.5, C_TEXT_LO, fade, bold=True, shadow=False)
+    draw_text(ctx, "AVERAGE FPS (1% LOW)", cx + 480, cy + 44, 14.5, C_TEXT_LO, fade, bold=True, shadow=False)
+    draw_text(ctx, "GAIN & DRAW CALLS", cx + cw - 36, cy + 44, 14.5, C_TEXT_LO, fade, bold=True, align="right", shadow=False)
+
+    lx = cx + 1140
+    for lbl, col in (("RETAIL", C_RETAIL), (opti_label, C_OPTI_MT)):
+        ctx.rectangle(lx, cy + 33, 12, 12)
+        ctx.set_source_rgba(col[0], col[1], col[2], fade)
+        ctx.fill()
+        tw = draw_text(ctx, lbl, lx + 20, cy + 44, 14.5, C_TEXT_MID, fade, bold=True, shadow=False)
+        lx += tw + 48
+
+    ctx.set_source_rgba(C_STEEL_LINE[0], C_STEEL_LINE[1], C_STEEL_LINE[2], 0.22 * fade)
+    ctx.set_line_width(1.0)
+    ctx.move_to(cx + 28, cy + 62)
+    ctx.line_to(cx + cw - 28, cy + 62)
+    ctx.stroke()
+
+    ease = 1.0 - (1.0 - min(1.0, progress / 0.20)) ** 3
+    max_fps = _nice_ceil(max(240.0, max(float(r["opti_fps"]) for r in summary_rows) * 1.18), (240.0, 300.0, 360.0, 420.0, 500.0, 600.0))
+
+    bar_x = cx + 480.0
+    bar_max_w = 1140.0
+    n_rows = max(1, len(summary_rows))
+    row_h = (ch - 92.0) / n_rows
+    bh_sm = 26.0
+    bh_lg = 30.0
+    bar_gap = 10.0
+    bar_stack_h = bh_sm + bh_lg + bar_gap
+
+    for idx, r in enumerate(summary_rows):
+        ry = cy + 82.0 + idx * row_h
+        if idx > 0:
+            ctx.set_source_rgba(C_STEEL_LINE[0], C_STEEL_LINE[1], C_STEEL_LINE[2], 0.14 * fade)
+            ctx.set_line_width(1.0)
+            ctx.move_to(cx + 28, ry - 10)
+            ctx.line_to(cx + cw - 28, ry - 10)
+            ctx.stroke()
+
+        mid_y = ry + row_h * 0.46
+        draw_text(ctx, r["name"], cx + 36, mid_y - 6, 26.0, C_TEXT_HI, fade, bold=True, shadow=False)
+        draw_text(ctx, r["note"], cx + 36, mid_y + 22, 14.5, C_TEXT_LO, fade, shadow=False)
+
+        bars = [
+            (r["retail_fps"], r.get("retail_p1", 0.0), C_RETAIL, bh_sm),
+            (r["opti_fps"], r.get("opti_p1", 0.0), C_OPTI_MT, bh_lg),
+        ]
+        by = ry + (row_h - bar_stack_h) * 0.44
+        for b_idx, (val, p1_v, col, bh) in enumerate(bars):
+            bw = max(8.0, (val / max_fps) * bar_max_w * ease)
+            ctx.rectangle(bar_x, by, bar_max_w, bh)
+            ctx.set_source_rgba(1.0, 1.0, 1.0, 0.03 * fade)
+            ctx.fill()
+
+            ctx.rectangle(bar_x, by, bw, bh)
+            ctx.set_source_rgba(col[0], col[1], col[2], 0.92 * fade)
+            ctx.fill()
+
+            vtxt = f"{val:5.1f} fps" + (f"  (1% {p1_v:.0f})" if p1_v > 0 else "")
+            draw_text(ctx, vtxt, bar_x + bw + 14, by + bh * 0.5 + 6.0, 17.0 if b_idx == 1 else 15.0, C_TEXT_HI if b_idx == 1 else col, fade, bold=True, shadow=False)
+            by += bh + bar_gap
+
+        mult = r["opti_fps"] / max(0.1, r["retail_fps"])
+        pct = (mult - 1.0) * 100.0
+        draw_text(ctx, f"{mult:.2f}×  (+{pct:.0f}%)", cx + cw - 36, mid_y - 6, 28.0, C_PR_BLUE, fade, bold=True, align="right", shadow=False)
+        draw_text(ctx, r["metrics"], cx + cw - 36, mid_y + 22, 15.0, C_TEXT_MID, fade, align="right", shadow=False)
+
+    draw_text(
+        ctx,
+        "100% Client-Side Runtime (pr_opti.dll + pr_qol.dll + Memory.dll)   ·   Phase 1F SM 3.0 Hardware Instancing   ·   Unmodified Retail Maps",
         W * 0.5,
         H - 60,
         15.5,
@@ -1288,16 +1632,17 @@ def probe_audio_duration(audio_path: Path) -> float:
 
 def load_manifest(manifest_path: Path) -> tuple[list[SegmentSpec], list[dict[str, Any]], dict[str, Any]]:
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mode = str(data.get("mode", "3way"))
     segments: list[SegmentSpec] = []
     outro_rows: list[dict[str, Any]] = []
 
     for item in data["segments"]:
         ret_dir = (REPO_ROOT / item["retail_dir"]).resolve()
-        mt_dir = (REPO_ROOT / item["retail_mt_dir"]).resolve()
-        opt_dir = (REPO_ROOT / item["opti_mt_dir"]).resolve()
+        opt_dir = (REPO_ROOT / item.get("opti_dir", item.get("opti_mt_dir", item["retail_dir"]))).resolve()
+        mt_dir = (REPO_ROOT / item.get("retail_mt_dir", item["retail_dir"])).resolve() if mode == "3way" else opt_dir
         ret_mp4 = (REPO_ROOT / item["retail_mp4"]).resolve()
-        mt_mp4 = (REPO_ROOT / item.get("retail_mt_mp4", item["retail_mp4"])).resolve()
-        opt_mp4 = (REPO_ROOT / item["opti_mt_mp4"]).resolve()
+        opt_mp4 = (REPO_ROOT / item.get("opti_mp4", item.get("opti_mt_mp4", item["retail_mp4"]))).resolve()
+        mt_mp4 = (REPO_ROOT / item.get("retail_mt_mp4", item["retail_mp4"])).resolve() if mode == "3way" else opt_mp4
 
         segments.append(
             SegmentSpec(
@@ -1314,12 +1659,13 @@ def load_manifest(manifest_path: Path) -> tuple[list[SegmentSpec], list[dict[str
                 opti_mt_dir=opt_dir,
                 retail_offset=int(item.get("retail_offset", 0)),
                 retail_mt_offset=int(item.get("retail_mt_offset", 0)),
-                opti_mt_offset=int(item.get("opti_mt_offset", 0)),
+                opti_mt_offset=int(item.get("opti_offset", item.get("opti_mt_offset", 0))),
                 duration_sec=float(item.get("duration_sec", 30.0)),
                 ft_max_ms=item.get("ft_max_ms"),
                 fps_max=item.get("fps_max"),
                 dc_max=item.get("dc_max"),
                 cpu_max_ms=item.get("cpu_max_ms"),
+                mode=mode,
             )
         )
 
@@ -1371,10 +1717,29 @@ def main() -> int:
         return 2
 
     segments, outro_rows, manifest_data = load_manifest(Path(args.manifest))
-    intro_title = args.title or manifest_data.get("intro_title", "IMPROVED MT + FIXES SHOWCASE")
+    mode = str(manifest_data.get("mode", "3way"))
+    opti_title = str(manifest_data.get("opti_label", "PR OPTI + INSTANCING"))
+    intro_title = args.title or manifest_data.get(
+        "intro_title",
+        "PR OPTI + HARDWARE INSTANCING" if mode == "2way" else "IMPROVED MT + FIXES SHOWCASE",
+    )
     intro_subtitle = manifest_data.get(
         "intro_subtitle",
-        "30-Second 100-Player Battle Flyovers  ·  1440p60 High  ·  3-Way Split Comparison",
+        "35-Second 100-Player Battle Flyovers  ·  1440p60 High  ·  2-Way Split Comparison"
+        if mode == "2way"
+        else "30-Second 100-Player Battle Flyovers  ·  1440p60 High  ·  3-Way Split Comparison",
+    )
+    intro_tiers = (
+        [
+            ("RETAIL", "Unmodified retail PR:BF2 v1.9.0.1 engine & maps", C_RETAIL),
+            (opti_title, "100% client-side MT renderer, fixes & SM 3.0 instancing", C_OPTI_MT),
+        ]
+        if mode == "2way"
+        else [
+            ("RETAIL", "Unmodified retail engine & map assets", C_RETAIL),
+            ("RETAIL + MT", "Multithreaded renderer + engine fixes", C_RETAIL_MT),
+            ("OPTI + MT", "Offline asset optimization + MT + fixes", C_OPTI_MT),
+        ]
     )
     out_path = Path(args.out).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1477,18 +1842,19 @@ def main() -> int:
                 eyebrow="PROJECT REALITY: BF2  ·  REFRACTOR 2 ENGINE",
                 title=intro_title,
                 subtitle=intro_subtitle,
-                tiers=[
-                    ("RETAIL", "Unmodified retail engine & map assets", C_RETAIL),
-                    ("RETAIL + MT", "Multithreaded renderer + engine fixes", C_RETAIL_MT),
-                    ("OPTI + MT", "Offline asset optimization + MT + fixes", C_OPTI_MT),
-                ],
+                tiers=intro_tiers,
                 footer="100% retail PRBF2.exe compatible  ·  zero-overlay benchmark telemetry  ·  in-engine HUD hidden",
                 fade=fade,
             )
             write_frame()
 
-        # 2. 3-way split hotzone flyover segments
+        # 2. Split-screen hotzone flyover segments
         for seg_idx, spec in enumerate(segments):
+            trans_footer = (
+                f"{spec.duration_sec:.0f}s 1440p60 2-way split  ·  LEFT: Retail  ·  RIGHT: {opti_title}"
+                if mode == "2way"
+                else f"{spec.duration_sec:.0f}s 1440p60 3-way split  ·  LEFT: Retail  ·  CENTER: Retail + MT  ·  RIGHT: Opti + MT"
+            )
             for i in range(trans_n):
                 fade = min(1.0, i / 16.0, (trans_n - 1 - i) / 16.0)
                 render_intro_slate(
@@ -1497,23 +1863,28 @@ def main() -> int:
                     title=spec.title,
                     subtitle=spec.transition_sub,
                     tiers=[],
-                    footer=f"{spec.duration_sec:.0f}s 1440p60 3-way split  ·  LEFT: Retail  ·  CENTER: Retail + MT  ·  RIGHT: Opti + MT",
+                    footer=trans_footer,
                     fade=fade,
                 )
                 write_frame()
 
             n_seg_frames = int(round(spec.duration_sec * FPS))
             t_ret = load_telemetry(spec.retail_dir)
-            t_mt = load_telemetry(spec.retail_mt_dir)
             t_opt = load_telemetry(spec.opti_mt_dir)
             d_ret = resample_to_video_fps(t_ret, n_seg_frames, vid_fps=float(FPS))
-            d_mt = resample_to_video_fps(t_mt, n_seg_frames, vid_fps=float(FPS))
             d_opt = resample_to_video_fps(t_opt, n_seg_frames, vid_fps=float(FPS))
 
             r_ret = open_video_reader(spec.retail_mp4, skip_frames=spec.retail_offset)
-            same_mt = (spec.retail_mt_mp4 == spec.retail_mp4 and spec.retail_mt_offset == spec.retail_offset)
-            r_mt = None if same_mt else open_video_reader(spec.retail_mt_mp4, skip_frames=spec.retail_mt_offset)
             r_opt = open_video_reader(spec.opti_mt_mp4, skip_frames=spec.opti_mt_offset)
+            if mode == "2way":
+                r_mt = None
+                t_mt = t_opt
+                d_mt = d_opt
+            else:
+                t_mt = load_telemetry(spec.retail_mt_dir)
+                d_mt = resample_to_video_fps(t_mt, n_seg_frames, vid_fps=float(FPS))
+                same_mt = (spec.retail_mt_mp4 == spec.retail_mp4 and spec.retail_mt_offset == spec.retail_offset)
+                r_mt = None if same_mt else open_video_reader(spec.retail_mt_mp4, skip_frames=spec.retail_mt_offset)
             try:
                 seg_frames = 0
                 for f_idx in range(n_seg_frames):
@@ -1523,26 +1894,42 @@ def main() -> int:
                     if raw_r is None or raw_m is None or raw_o is None:
                         break
                     arr_r = np.frombuffer(raw_r, dtype=np.uint8).reshape((H, W, 4))
-                    arr_m = np.frombuffer(raw_m, dtype=np.uint8).reshape((H, W, 4))
                     arr_o = np.frombuffer(raw_o, dtype=np.uint8).reshape((H, W, 4))
                     fade = min(1.0, f_idx / 20.0, (n_seg_frames - 1 - f_idx) / 20.0)
-                    composite_3way_frame(
-                        frame_buf,
-                        retail_frame=arr_r,
-                        mt_frame=arr_m,
-                        opti_frame=arr_o,
-                        retail_data=d_ret,
-                        mt_data=d_mt,
-                        opti_data=d_opt,
-                        retail_track=t_ret,
-                        mt_track=t_mt,
-                        opti_track=t_opt,
-                        frame_idx=f_idx,
-                        total_frames=n_seg_frames,
-                        spec=spec,
-                        right_graph=args.right_graph,
-                        fade=fade,
-                    )
+                    if mode == "2way":
+                        composite_2way_frame(
+                            frame_buf,
+                            retail_frame=arr_r,
+                            opti_frame=arr_o,
+                            retail_data=d_ret,
+                            opti_data=d_opt,
+                            retail_track=t_ret,
+                            opti_track=t_opt,
+                            frame_idx=f_idx,
+                            total_frames=n_seg_frames,
+                            spec=spec,
+                            opti_title=opti_title,
+                            alpha_scale=fade,
+                        )
+                    else:
+                        arr_m = np.frombuffer(raw_m, dtype=np.uint8).reshape((H, W, 4))
+                        composite_3way_frame(
+                            frame_buf,
+                            retail_frame=arr_r,
+                            mt_frame=arr_m,
+                            opti_frame=arr_o,
+                            retail_data=d_ret,
+                            mt_data=d_mt,
+                            opti_data=d_opt,
+                            retail_track=t_ret,
+                            mt_track=t_mt,
+                            opti_track=t_opt,
+                            frame_idx=f_idx,
+                            total_frames=n_seg_frames,
+                            spec=spec,
+                            right_graph=args.right_graph,
+                            fade=fade,
+                        )
                     write_frame()
                     seg_frames += 1
                     if seg_frames % 300 == 0:
@@ -1558,7 +1945,10 @@ def main() -> int:
         # 3. Outro summary (6.5s = 390 frames)
         for i in range(outro_n):
             fade = min(1.0, i / 20.0, (outro_n - 1 - i) / 24.0)
-            render_outro_frame(frame_buf, outro_rows, progress=i / float(outro_n - 1), fade=fade)
+            if mode == "2way":
+                render_outro_frame_2way(frame_buf, outro_rows, progress=i / float(outro_n - 1), fade=fade, opti_label=opti_title)
+            else:
+                render_outro_frame(frame_buf, outro_rows, progress=i / float(outro_n - 1), fade=fade)
             write_frame()
     finally:
         enc.stdin.close()
