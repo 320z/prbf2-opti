@@ -1721,8 +1721,8 @@ impl ManagerApp {
                     changed |= setting_toggle(
                         ui,
                         &mut self.ini_cfg.tex_prefetch,
-                        "Parallel ZIP DDS inflate prefetch during load",
-                        "Decompresses texture archives asynchronously ahead of D3D9 upload.",
+                        "Parallel ZIP asset inflate prefetch during load",
+                        "Decompresses textures, meshes, and audio asynchronously ahead of upload.",
                         "tex_prefetch",
                     );
                     row_spacer(ui);
@@ -1732,6 +1732,30 @@ impl ManagerApp {
                         "O(1) HUD texture & NameTree cache",
                         "Eliminates quadratic HUD template and texture lookups at map start.",
                         "fast_hud_init",
+                    );
+                    row_spacer(ui);
+                    changed |= setting_toggle(
+                        ui,
+                        &mut self.ini_cfg.fast_cpu_probe,
+                        "Fast startup CPU frequency probe",
+                        "Shortens the 1000ms startup CPU MHz Sleep probe to 20ms (~1.0s saved).",
+                        "fast_cpu_probe",
+                    );
+                    row_spacer(ui);
+                    changed |= setting_toggle(
+                        ui,
+                        &mut self.ini_cfg.shader_fx_cache,
+                        "Persistent binary .fx shader cache",
+                        "Caches compiled D3DX .fx shaders on disk to cut startup black screen by ~4.4s.",
+                        "shader_fx_cache",
+                    );
+                    row_spacer(ui);
+                    changed |= setting_toggle(
+                        ui,
+                        &mut self.ini_cfg.fast_ui_tex_load,
+                        "Fast Swiff/UI texture loader",
+                        "Skips unnecessary CPU mipmap generation and dithering on UI textures (~1.2s saved).",
+                        "fast_ui_tex_load",
                     );
                     row_spacer(ui);
                     changed |= setting_toggle(

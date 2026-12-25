@@ -33,6 +33,9 @@ pub struct PrOptiConfig {
     pub fast_console: bool,
     pub tex_prefetch: bool,
     pub fast_hud_init: bool,
+    pub fast_cpu_probe: bool,
+    pub shader_fx_cache: bool,
+    pub fast_ui_tex_load: bool,
 
     /// Extra unrecognized `key=value` lines preserved on round-trip save.
     pub extra_lines: Vec<String>,
@@ -78,6 +81,9 @@ impl PrOptiConfig {
             fast_console: true,
             tex_prefetch: true,
             fast_hud_init: true,
+            fast_cpu_probe: true,
+            shader_fx_cache: true,
+            fast_ui_tex_load: true,
             extra_lines: Vec::new(),
         }
     }
@@ -167,6 +173,9 @@ impl PrOptiConfig {
                 "fast_console" | "l6" => cfg.fast_console = parse_bool(v),
                 "tex_prefetch" | "l7" => cfg.tex_prefetch = parse_bool(v),
                 "fast_hud_init" | "l8" => cfg.fast_hud_init = parse_bool(v),
+                "fast_cpu_probe" | "l9" => cfg.fast_cpu_probe = parse_bool(v),
+                "shader_fx_cache" | "l10" => cfg.shader_fx_cache = parse_bool(v),
+                "fast_ui_tex_load" | "l11" => cfg.fast_ui_tex_load = parse_bool(v),
                 "threads" | "workers" => {
                     if let Ok(n) = v.parse::<i32>() {
                         cfg.threads = n.clamp(0, 16);
@@ -217,6 +226,9 @@ impl PrOptiConfig {
         out.push_str(&format!("fast_console={}\n", b(self.fast_console)));
         out.push_str(&format!("tex_prefetch={}\n", b(self.tex_prefetch)));
         out.push_str(&format!("fast_hud_init={}\n", b(self.fast_hud_init)));
+        out.push_str(&format!("fast_cpu_probe={}\n", b(self.fast_cpu_probe)));
+        out.push_str(&format!("shader_fx_cache={}\n", b(self.shader_fx_cache)));
+        out.push_str(&format!("fast_ui_tex_load={}\n", b(self.fast_ui_tex_load)));
 
         if !self.extra_lines.is_empty() {
             out.push_str("\n# Custom / preserved keys\n");
@@ -265,6 +277,7 @@ mod tests {
         cfg.hud_render = false;
         cfg.threads = 6;
         cfg.deferred_shaders = true;
+        cfg.shader_fx_cache = false;
         cfg.extra_lines.push("custom_flag=42".to_string());
         let text = cfg.serialize();
         let parsed = PrOptiConfig::parse(&text);
@@ -281,12 +294,15 @@ mod tests {
         assert!(!cfg.terrain);
         assert!(!cfg.hud_render);
         assert!(cfg.fast_archive_index);
+        assert!(cfg.fast_cpu_probe);
+        assert!(cfg.shader_fx_cache);
+        assert!(cfg.fast_ui_tex_load);
     }
 
     #[test]
     fn parses_cpp_aliases() {
         let parsed = PrOptiConfig::parse(
-            "\u{FEFF}enable=1 # master switch\n1a=0 ; disable cull\nw8_terrain=0 # off\nfast_hud_render=no ; off\n2b=0\nl2c=yes\nworkers=20\n",
+            "\u{FEFF}enable=1 # master switch\n1a=0 ; disable cull\nw8_terrain=0 # off\nfast_hud_render=no ; off\n2b=0\nl2c=yes\nl9=0\nl10=no\nl11=false\nworkers=20\n",
         );
         assert!(parsed.enabled);
         assert!(!parsed.cull);
@@ -294,6 +310,9 @@ mod tests {
         assert!(!parsed.hud_render);
         assert!(!parsed.mt_enqueue);
         assert!(parsed.deferred_shaders);
+        assert!(!parsed.fast_cpu_probe);
+        assert!(!parsed.shader_fx_cache);
+        assert!(!parsed.fast_ui_tex_load);
         assert_eq!(parsed.threads, 16);
         assert!(parsed.extra_lines.is_empty());
     }

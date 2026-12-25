@@ -379,8 +379,10 @@ void installLoadHooks() {
         if (patchSingletonSlot(exeBase, 0x608F5C, 0x74 / 4, kLoadPreCacheObjects)) ++count;
 
         // FileManager (ds:0x9FFCA8 = exeBase + 0x5FFCA8)
-        // In sample mode, skip FileManager hooks so pr_opti L5/L7 install unmodified.
-        if (!g_sampleMode) {
+        // Skip FileManager hooks when pr_opti.dll is active (or in sample mode) so L5/L7 install unmodified.
+        const char* optDllEnv = std::getenv("PRBENCH_OPT_DLL");
+        const bool optActive = (optDllEnv && optDllEnv[0]) || GetModuleHandleA("pr_opti.dll") != nullptr;
+        if (!g_sampleMode && !optActive) {
             if (patchSingletonSlot(exeBase, 0x5FFCA8, 0x18 / 4, kLoadFileMgrOpen)) ++count;
             if (patchSingletonSlot(exeBase, 0x5FFCA8, 0x1C / 4, kLoadFileMgrExists)) ++count;
             if (patchSingletonSlot(exeBase, 0x5FFCA8, 0x2C / 4, kLoadFileMgrReadFile)) ++count;

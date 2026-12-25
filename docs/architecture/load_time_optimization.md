@@ -1,6 +1,6 @@
-# Load-Time & Benchmark Iteration Optimization (`L1`–`L8`)
+# Load-Time & Benchmark Iteration Optimization (`L1`–`L11`)
 
-Architecture and measured results for reducing retail **PR:BF2** cold startup and map load time from **80.00 s → 25.97 s (`3.1×` faster)** via client-side `runtime/pr_opti/pr_opti.dll`, plus benchmark-only timedemo fast-forward acceleration (`~300 s → ~76 s`, `4.0×` faster) in `bench/hook/d3d9.dll`.
+Architecture and measured results for reducing retail **PR:BF2** cold startup and map load time from **80.00 s → 19.72 s (`4.06×` faster)** — and cutting the initial black screen (`frame=0_Present`) from **~45 s retail / 8.18 s (`L1`–`L8`) → 2.70 s (`3.0×` faster than `L1`–`L8`, `16.6×` faster than retail)** — via client-side `runtime/pr_opti/pr_opti.dll`, plus benchmark-only timedemo fast-forward acceleration (`~300 s → ~76 s`, `4.0×` faster) in `bench/hook/d3d9.dll`.
 
 ---
 
@@ -44,10 +44,17 @@ All client-side passes live in `runtime/pr_opti/src/` (individually toggleable i
   - `L2a`: Clears the redundant first-load shader wipe flag (`RendDX9.dll + 0x238248`) when the active shader archive has not changed.
   - `L2b`: Eliminates the shipped `EffectManager::compileEffect` double-read bug on warm `.cfx` cache hits using a pre-scanned directory cache and single Win32 read into `D3DXCreateBuffer`.
   - `L2c`: Optional `GSDeferredShaderPermutation` toggle — **disabled by default** (`defer_shaders = 0`) to guarantee zero first-encounter `flushWorld` compile hitches during gameplay.
-- **`L5` — Unified O(1) Archive Hash Index (`file_index_opt.cpp`, `optFastArchiveIndex`):** Hooks `FileManager` mount/open/exists/info with a single case-insensitive FNV-1a open-addressed hash table preserving exact mount precedence, plus a negative loose-file cache. Cuts `FileManager::open` from `2,272 ms → 381 ms`.
-- **`L6` — `OldConsole` Fast-Path Parser & O(1) `ConsoleObjects` Cache (`console_opt.cpp`, `optFastConsole`):** Flat hash index for `(objectName, methodName)` lookup (including `get`/`set` aliases), zero-allocation line splitting, reusable VC7.1-ABI scratch strings for common `object.method` lines, and lazy `v_arg1..v_arg8` map insertion. Cuts `OldConsole::run` from `21.65 s → 13.54 s` (`loadAllConFiles` `12.16 s → 5.85 s`).
-- **`L7` — Parallel ZIP DDS Texture Prefetch (`tex_prefetch_opt.cpp`, `optTexPrefetch`):** Hooks `TextureManager::sweepPass2()` to inflate `.dds` payloads in parallel across worker threads into a bounded prefetch buffer (respecting 32-bit VA limits) while keeping all D3D9 `CreateTexture`/`LockRect` uploads strictly single-threaded on the main thread. Cuts `TextureMgr::sweep` from `4.06 s → 1.19 s` (`3.4×`).
-- **`L8` — O(1) HUD Registry & Texture Cache (`hud_opt.cpp`, `optFastHudInit`):** Replaces linear `BFMeme::NameTreeContainer` and `Ref2System::loadTexture` scans during `HudManager::init()`. Cuts `HudManager::init` from `5,815.5 ms → 238.1 ms` (**`24.4×` faster**).
+- **`L5` / `L5v2` — Unified O(1) Archive Hash Index & Path Cache (`file_index_opt.cpp`, `optFastArchiveIndex`):** Hooks `FileManager` mount/open/exists/info with a single case-insensitive FNV-1a open-addressed hash table preserving exact mount precedence, plus a negative loose-file cache. `L5v2` extends this to `FileManager::getFilePath` (`+0xB0`) with epoch-invalidated archive, loose-hit, and loose-miss caches (separating `ignoreArchives` lookups). Cuts `FileManager::open` from `2,272 ms → 381 ms`.
+- **`L6` / `L6v2` — `OldConsole` Fast-Path Parser, C++ Control-Flow & Multi-Entry `ConsoleObjects` Mirror (`console_opt.cpp`, `optFastConsole`):** Mirrors `ConsoleObjects` (`+0x0C`) as a multi-entry O(1) hash table (rebuilt automatically on `_Mysize` changes), executes `beginRem`/`endRem`/`beginNoExecution`/`endNoExecution`/`if`/`elseIf`/`else`/`endIf`/`return` natively in C++, skips unknown commands when `!outputError` (`~100.5K` calls), and dispatches remaining complex lines directly to `OldConsole::handleCommand` (`0x69EC30`) bypassing `executeLine`'s double `std::istringstream` construction. Reduces `L6` fallbacks by `92.4%` (`379K → 28.8K`), cutting `OldConsole::run` from `21.65 s → 6.96 s` and `GameLogic::loadAllConFiles` from `12.16 s → 5.12 s`.
+- **`L7` / `L7v2` — Multi-Phase Parallel ZIP Asset Prefetch & Persistent CD Cache (`tex_prefetch_opt.cpp`, `optTexPrefetch`):** Maintains an in-memory ZIP Central Directory index and dispatches 4 worker threads (bounded by a 48 MB 32-bit VA cap) across four load phases while keeping all D3D9/OpenAL uploads strictly on the main thread:
+  1. `BfSound::handleEvent(5, 3)` — prefetches `.wav`/`.ogg` payloads captured from `.con`/`.tweak` script arguments.
+  2. `GeometryTemplateManager::loadUsedTemplates` — prefetches `.staticmesh`/`.bundledmesh`/`.skinnedmesh` payloads for all marked-used templates.
+  3. `TextureManager::sweep(postLoad)` and `TextureManager::sweepPass2` — prefetches `.dds` textures ahead of D3D9 upload.
+  Inflates `~2,400` assets (`~1.09 GB`) in parallel with zero failures, cutting `TextureMgr::sweep(postLoad)` from `4.06 s → 0.81 s` (`5.0×`) and `ResourceMgr::postLoadLevel` from `11.19 s → 4.95 s`.
+- **`L8` — O(1) HUD Registry & Texture Cache (`hud_opt.cpp`, `optFastHudInit`):** Replaces linear `BFMeme::NameTreeContainer` and `Ref2System::loadTexture` scans during `HudManager::init()`. Cuts `HudManager::init` from `5,815.5 ms → 249.2 ms` (**`23.3×` faster**).
+- **`L9` — Fast Startup CPU Frequency Probe (`load_opt.cpp`, `optFastCpuProbe`):** Patches `RendDX9.dll` CPU MHz calibration `Sleep(1000)` (`RendDX9+0xED8F`) to `Sleep(20)` while scaling the elapsed RDTSC delta proportionally. **Saves ~0.98 s** before the first vertex shader even compiles.
+- **`L10` — Persistent Binary `.fx` Shader Cache (`load_opt.cpp`, `optShaderFxCache`):** Hooks `ShaderManager` and `DiceEffect` D3DX `.fx` compiles to cache compiled binary `ID3DXBuffer` blobs in `%USERPROFILE%\Documents\ProjectReality\mods\bf2\cache\pr_opti_fx_cache_v1.bin` keyed by source content hash + preprocessor defines + `d3dx9_43.dll` PE timestamp (`41` entries, `835 KB`). Cuts `.fx` compilation across startup + `loadInitFile` from **`4,223 ms` (cold) → `89.8 ms` (warm, `47×` faster)**, saving **`~4.1–4.4 s`** and slashing `first_BeginScene` (`3.52 s → 0.88 s`, `4.0×`).
+- **`L11` — Fast Swiff/UI Texture Loader (`load_opt.cpp`, `optFastUiTexLoad`):** Hooks `RendDX9.dll` Swiff/UI `D3DXCreateTextureFromFileInMemoryEx` (`RendDX9+0x1BA720`) to pass `MipLevels = 1` and `D3DX_FILTER_NONE` on 2D UI textures, eliminating redundant CPU mipmap generation and dithering. Cuts `GameLogic::beginLoadStats` from `2,141 ms → 918 ms` (**`-1.22 s`**).
 
 ### Benchmark-Only Passes (`bench/hook/d3d9.dll`)
 - **`L3` — Full CPU-Render + RagDoll + Sound Skip During Timedemo Fast-Forward:** During `isFastForwarding()` (ending strictly before the 150-tick full-render warmup pre-roll), skips `bf2Render->render`, `RagDollManager::update`, and `BfSound::update` while running full simulation ticks untouched — cutting 19,650-frame battle hotzone fast-forward from `162.5 s → ~45 s` (`3.6×`) with bit-identical draw calls, triangles, and VRAM at recording start.
@@ -66,24 +73,30 @@ All client-side passes live in `runtime/pr_opti/src/` (individually toggleable i
 | **Milestone B** (`L2a/b`, `L5`) | **40.98 s** | **-6.44 s** | **-48.8%** | `postLoadLevel` `11.19 s → 6.94 s`; `FileManager::open` `2,272 → 381 ms` (42,627 O(1) hits) |
 | **Milestone C** (`L6` + auto-ready) | **33.22 s** | **-7.76 s** | **-58.5% (2.4×)** | `OldConsole::run` `21.65 s → 13.54 s`; `loadAllConFiles` `12.16 s → 5.85 s` |
 | **Milestone D** (`L8` HUD + `L7` DDS) | **25.97 s** | **-7.25 s** | **-67.5% (3.1×)** | `HudManager::init` **`5.82 s → 0.24 s` (24.4×)**; `TextureMgr::sweep` **`4.06 s → 1.19 s` (3.4×)** |
+| **Milestone E** (`L9`–`L11`, `L5v2`, `L6v2`, `L7v2`, cold FX cache) | **24.20 s** | **-1.77 s** | **-69.8% (3.3×)** | First-ever boot builds `835 KB` L10 FX cache (`41` shaders); `frame=0_Present` `5.64 s` |
+| **Milestone E** (`L9`–`L11`, `L5v2`, `L6v2`, `L7v2`, **warm FX cache**) | **19.72 s** | **-6.25 s vs D** | **-75.3% (4.06×)** | **`frame=0_Present` `8.18 s → 2.70 s` (`3.0×`)**; `first_BeginScene` `3.52 s → 0.88 s` (`4.0×`); `L10` `4.22 s → 0.09 s` (`47×`); `loadAllConFiles` `5.12 s`; `TextureMgr::sweep` `0.81 s` (`5.0×`) |
+
+Cross-map verification with the full client stack (`pr_opti.dll` + `Memory.dll` + `pr_qol.dll`):
+- **`omaha_beach` (64p CQ, warm):** `pre_d3d9 = 1.89 s`, `frame=0_Present = 2.70 s`, `3D_scene_active = 17.83 s`, **`total_wall = 19.72 s`** (`42/42` L10 hits in `89.8 ms`, `2,339` L7v2 prefetched assets / `1,087 MB` with `0` failures).
+- **`fallujah_west` (64p INS, warm):** `pre_d3d9 = 1.94 s`, `frame=0_Present = 2.73 s`, `3D_scene_active = 18.42 s`, **`total_wall = 20.36 s`** (`42/42` L10 hits in `90.3 ms`, `2,188` L7v2 prefetched assets / `1,058 MB` with `0` failures).
 
 ### B. 100-Player Battle Hotzone Benchmark Iteration (`omaha_beach`, `skip=19,650`)
 
-| Metric | Baseline | Milestone A (`L1+L3+L4`) | Milestone C+D (`L1–L8`) |
-|---|---:|---:|---:|
-| Fast-Forward (`19,650` frames) | 162.5 s | 45.6 s (`3.6×`) | ~45 s (`19,610` renders skipped) |
-| **Total Wall Time** | **~300 s** | **~100 s** | **~76 s (~4.0× faster)** |
-| Parity (DCs / Tris / Unique Tex / VRAM) | 4,219 / 754.5K / 462 / 965.3+527.2 MB | Exact match | Exact match |
+| Metric | Baseline | Milestone A (`L1+L3+L4`) | Milestone C+D (`L1–L8`) | Milestone E (`L1–L11 + v2`) |
+|---|---:|---:|---:|---:|
+| Cold Startup + Map Load | 80.00 s | 47.42 s | 25.97 s | **19.72 s (`4.06×`)** |
+| Fast-Forward (`19,650` frames) | 162.5 s | 45.6 s (`3.6×`) | ~45 s (`19,610` renders skipped) | ~45 s (`19,610` renders skipped) |
+| **Total Wall Time** | **~300 s** | **~100 s** | **~76 s (~4.0×)** | **~69 s (~4.3× faster)** |
+| Parity (DCs / Tris / Unique Tex / Geom VRAM) | 4,219 / 754.5K / 462 / 527.2 MB | Exact match | Exact match | Exact match |
 
-### C. Remaining Startup Breakdown (`25.97 s`)
-- Proton/Wine startup (`pre_d3d9`): **2.38 s**
-- `CreateDevice` + `Renderer::initialize` (initial shaders): **3.39 s**
-- `CEPreLoad` + shaders: **1.62 s**
-- `GameLogic::beginLoadStats` (SwiffPlayer loading screen): **2.09 s**
-- Remaining `.con` template execution (`loadAllConFiles` + `loadInitFile`): **7.29 s**
-- `BfSound::handleEvent` (audio load): **1.13 s**
-- `ResourceMgr::postLoadLevel` (mesh buffers + `TextureMgr::sweep` 1.19 s): **4.11 s**
-- Remaining `GameClient::load` self + 3D transition: **~3.96 s**
+### C. Remaining Startup Breakdown (`19.72 s` Warm, `omaha_beach`)
+- Wine boot + archive mounting (`pre_d3d9`): **1.89 s**
+- `CreateDevice` + `Renderer::initialize` (with `L9` + `L10` warm): **0.88 s** (`first_BeginScene`)
+- `HudManager::init` (`L8`) + `CEPreLoad` + `GameLogic::beginLoadStats` (`L11`): **1.83 s** (`frame=0_Present = 2.70 s`!)
+- `.con`/`.tweak` template execution (`loadAllConFiles` 5.12 s + `loadInitFile` 0.86 s + `loadVoiceMessages`/`preCacheObjects` 0.14 s): **6.48 s**
+- `BfSound::handleEvent` (audio decode + OpenAL upload with `L7v2` sound prefetch): **1.34 s**
+- `ResourceMgr::postLoadLevel` (mesh parse/VB+IB upload + `TextureMgr::sweep` 0.81 s with `L7v2` geom/tex prefetch): **4.95 s**
+- Remaining `GameClient::load` self + 3D scene transition: **~2.35 s**
 
 ---
 
