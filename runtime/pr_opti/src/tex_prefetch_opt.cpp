@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "file_index_opt.h"
@@ -29,6 +30,12 @@ struct ZipCdEntry {
 
 struct ZipCdCache {
     std::unordered_map<std::string, ZipCdEntry> entries;
+};
+
+struct PendingFile {
+    std::string normPath;
+    std::string zipPath;
+    std::string entryName;
 };
 
 struct PrefetchJob {
@@ -57,8 +64,15 @@ constexpr size_t kMaxInflightBytes = 48u * 1024u * 1024u;
 constexpr int kNumPrefetchWorkers = 4;
 
 using FnSweep = void(__thiscall*)(void* texMgr);
+using FnGeomLoadUsed = void(__thiscall*)(void* gtm);
+using FnSoundHandleEvent = void(__thiscall*)(void* self, int cat, int id, void* a3, void* a4);
 
+uintptr_t g_rendBase = 0;
 FnSweep g_origSweepPostLoad = nullptr;
+FnSweep g_origSweepPass2 = nullptr;
+FnGeomLoadUsed g_origGeomLoadUsed = nullptr;
+FnSoundHandleEvent g_origSoundHandleEvent = nullptr;
+
 bool g_installed = false;
 int g_workerCount = kNumPrefetchWorkers;
 
@@ -71,24 +85,58 @@ CONDITION_VARIABLE g_cvReady;
 CONDITION_VARIABLE g_cvSpace;
 bool g_syncInit = false;
 
+// Persistent ZIP CD cache across sound/geom/tex/tex2 phases (cleared on archive mount/unmount/level reset)
+std::unordered_map<std::string, ZipCdCache> g_zipCdCaches;
+// Sound path hints recorded by L6 during .con/.tweak loading before BfSound::handleEvent(5, 3)
+std::unordered_set<std::string> g_soundHintSet;
+std::vector<std::string> g_soundHints;
+
 std::vector<PrefetchJob> g_jobs;
 std::unordered_map<std::string, size_t> g_pathToJob;
 std::vector<PrefetchSlot> g_slots;
 size_t g_inflightBytes = 0;
 
 std::atomic<uint64_t> g_sweeps{0};
+std::atomic<uint64_t> g_soundBatches{0};
+std::atomic<uint64_t> g_geomBatches{0};
+std::atomic<uint64_t> g_tex2Batches{0};
 std::atomic<uint64_t> g_jobsQueued{0};
 std::atomic<uint64_t> g_inflatedOk{0};
 std::atomic<uint64_t> g_inflatedFail{0};
 std::atomic<uint64_t> g_streamHits{0};
 std::atomic<uint64_t> g_streamWaits{0};
 std::atomic<uint64_t> g_bytesServed{0};
+std::atomic<uint64_t> g_soundHits{0};
+std::atomic<uint64_t> g_geomHits{0};
+std::atomic<uint64_t> g_texHits{0};
+
+enum class ActiveScope : uint8_t {
+    None = 0,
+    Sound = 1,
+    Geom = 2,
+    Tex = 3,
+};
+std::atomic<uint8_t> g_activeScope{0};
 
 bool readVc71StdString(const VC71String* s, std::string& out) {
     char buf[4097];
     if (!readVc71String(s, buf, sizeof(buf))) return false;
     out.assign(buf, s->size);
     return true;
+}
+
+void normalizeSlashLower(const char* src, size_t len, std::string& out) {
+    out.clear();
+    out.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        if (c == '\\') c = '/';
+        else if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        if (c == '/' && !out.empty() && out.back() == '/') continue;
+        out.push_back(static_cast<char>(c));
+    }
+    while (out.size() >= 2 && out[0] == '.' && out[1] == '/') out.erase(0, 2);
+    while (!out.empty() && out[0] == '/') out.erase(0, 1);
 }
 
 void releaseInflightBytes(size_t n) {
@@ -101,7 +149,7 @@ void releaseInflightBytes(size_t n) {
 }
 
 // Lightweight INonlinearStream implementation matching PRBF2.exe vtable layout (+0x00 .. +0x38).
-// Owned by TextureManager's EngineStream; releases its buffer immediately on final release().
+// Owned by engine callers; releases its buffer immediately on final release().
 class PrefetchMemStream {
 public:
     explicit PrefetchMemStream(std::vector<uint8_t>&& buf)
@@ -297,17 +345,18 @@ bool parseZipCentralDirectory(const std::string& zipPath, ZipCdCache& out) {
         uint32_t localOff = rd32(cd.data() + pos + 42);
         if (pos + 46 + nameLen > cdSize) break;
 
-        name.clear();
-        name.reserve(nameLen);
-        for (uint16_t k = 0; k < nameLen; ++k) {
-            unsigned char c = cd[pos + 46 + k];
-            if (c == '\\') c = '/';
-            else if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
-            name.push_back(static_cast<char>(c));
-        }
-
-        if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".dds") == 0) {
-            out.entries.emplace(std::move(name), ZipCdEntry{localOff, compSize, uncompSize, method});
+        if (uncompSize > 0 && uncompSize <= 32u * 1024u * 1024u && (method == 0 || method == 8)) {
+            name.clear();
+            name.reserve(nameLen);
+            for (uint16_t k = 0; k < nameLen; ++k) {
+                unsigned char c = cd[pos + 46 + k];
+                if (c == '\\') c = '/';
+                else if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+                name.push_back(static_cast<char>(c));
+            }
+            if (!name.empty() && name.back() != '/') {
+                out.entries.emplace(std::move(name), ZipCdEntry{localOff, compSize, uncompSize, method});
+            }
         }
         pos += 46u + nameLen + extraLen + commentLen;
     }
@@ -409,130 +458,74 @@ DWORD WINAPI prefetchWorkerProc(LPVOID /*param*/) {
     return 0;
 }
 
-void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
-    if (!texMgr || !g_origSweepPostLoad) return;
-    if (g_prefetchActive.load(std::memory_order_acquire)) {
-        g_origSweepPostLoad(texMgr);
+template <typename Fn>
+void runPrefetchScope(const std::vector<PendingFile>& pending, ActiveScope scope, Fn&& body) {
+    if (pending.size() < 8 || g_prefetchActive.load(std::memory_order_acquire)) {
+        body();
         return;
     }
 
-    auto* tmBytes = reinterpret_cast<uint8_t*>(texMgr);
-    const auto* texMap = reinterpret_cast<const Vc71MapHead*>(tmBytes + proffsets::renddx9::kTexMgr_TexturesOff);
-    if (!isReadable(texMap, sizeof(Vc71MapHead)) || texMap->size < 16) {
-        g_origSweepPostLoad(texMgr);
-        return;
-    }
-
-    std::string suffix;
-    const auto* sufStr = reinterpret_cast<const VC71String*>(tmBytes + proffsets::renddx9::kTexMgr_FileSuffixOff);
-    if (isReadable(sufStr, sizeof(VC71String))) {
-        readVc71StdString(sufStr, suffix);
-    }
-
-    struct PendingTex {
-        std::string normPath;
-        std::string zipPath;
-        std::string entryName;
-    };
-    std::vector<PendingTex> pending;
-    pending.reserve(texMap->size);
-
-    std::string key;
-    std::string cand;
-    std::string zipPath;
-    std::string entryName;
-
-    walkVc71Tree(texMap, 65536u, [&](Vc71TreeNode* node) {
-        auto* nb = reinterpret_cast<uint8_t*>(node);
-        if (!isReadable(nb, 0x2C)) return;
-        const auto* keyStr = reinterpret_cast<const VC71String*>(nb + 0x0C);
-        void* tex = *reinterpret_cast<void**>(nb + 0x28);
-        if (!tex || !isReadable(tex, 0x80)) return;
-        auto* tb = reinterpret_cast<uint8_t*>(tex);
-        int32_t refCount = *reinterpret_cast<int32_t*>(tb + 0x04);
-        void* baseTex = *reinterpret_cast<void**>(tb + 0x08);
-        if (refCount <= 1 || baseTex != nullptr) return;
-        if (!readVc71StdString(keyStr, key) || key.empty()) return;
-
-        // Normalize key to lowercase forward-slash
-        cand.clear();
-        cand.reserve(key.size() + suffix.size() + 6);
-        for (unsigned char c : key) {
-            if (c == '\\') c = '/';
-            else if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
-            cand.push_back(static_cast<char>(c));
-        }
-
-        bool usedSuf = (tb[0x78] != 0);
-        if (usedSuf && !suffix.empty()) {
-            std::string sufCand = cand + "_" + suffix + ".dds";
-            for (char& ch : sufCand) {
-                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-            }
-            if (lookupArchiveEntry(sufCand, zipPath, entryName)) {
-                pending.push_back(PendingTex{std::move(sufCand), zipPath, entryName});
-                return;
-            }
-        }
-        cand += ".dds";
-        if (lookupArchiveEntry(cand, zipPath, entryName)) {
-            pending.push_back(PendingTex{cand, zipPath, entryName});
-        }
-    });
-
-    if (pending.size() < 8) {
-        g_origSweepPostLoad(texMgr);
-        return;
-    }
-
-    // Parse ZIP central directories once per unique archive referenced by this sweep
-    std::unordered_map<std::string, ZipCdCache> cdCaches;
-    for (const auto& pt : pending) {
-        if (cdCaches.find(pt.zipPath) == cdCaches.end()) {
-            ZipCdCache cache;
-            parseZipCentralDirectory(pt.zipPath, cache);
-            cdCaches.emplace(pt.zipPath, std::move(cache));
+    // Ensure ZIP central directories are parsed once per unique archive (reused across phases)
+    std::vector<std::string> missingZips;
+    EnterCriticalSection(&g_cs);
+    for (const auto& pf : pending) {
+        if (g_zipCdCaches.find(pf.zipPath) == g_zipCdCaches.end()) {
+            missingZips.push_back(pf.zipPath);
+            g_zipCdCaches.emplace(pf.zipPath, ZipCdCache{});
         }
     }
+    LeaveCriticalSection(&g_cs);
 
+    for (const auto& zp : missingZips) {
+        ZipCdCache parsed;
+        parseZipCentralDirectory(zp, parsed);
+        EnterCriticalSection(&g_cs);
+        g_zipCdCaches[zp] = std::move(parsed);
+        LeaveCriticalSection(&g_cs);
+    }
+
+    EnterCriticalSection(&g_cs);
     g_jobs.clear();
     g_pathToJob.clear();
     g_jobs.reserve(pending.size());
     g_pathToJob.reserve(pending.size() * 2);
 
-    for (const auto& pt : pending) {
-        if (g_pathToJob.find(pt.normPath) != g_pathToJob.end()) continue;
-        auto cit = cdCaches.find(pt.zipPath);
-        if (cit == cdCaches.end()) continue;
-        auto eit = cit->second.entries.find(pt.entryName);
+    for (const auto& pf : pending) {
+        if (g_pathToJob.find(pf.normPath) != g_pathToJob.end()) continue;
+        auto cit = g_zipCdCaches.find(pf.zipPath);
+        if (cit == g_zipCdCaches.end()) continue;
+        auto eit = cit->second.entries.find(pf.entryName);
         if (eit == cit->second.entries.end()) continue;
         size_t idx = g_jobs.size();
-        g_pathToJob.emplace(pt.normPath, idx);
+        g_pathToJob.emplace(pf.normPath, idx);
         g_jobs.push_back(PrefetchJob{
-            pt.normPath, pt.zipPath,
+            pf.normPath, pf.zipPath,
             eit->second.localHeaderOffset,
             eit->second.compSize,
             eit->second.uncompSize,
             eit->second.method
         });
     }
-    cdCaches.clear();
+    size_t jobCount = g_jobs.size();
+    LeaveCriticalSection(&g_cs);
 
-    if (g_jobs.size() < 8) {
+    if (jobCount < 8) {
+        EnterCriticalSection(&g_cs);
         g_jobs.clear();
         g_pathToJob.clear();
-        g_origSweepPostLoad(texMgr);
+        LeaveCriticalSection(&g_cs);
+        body();
         return;
     }
 
     g_slots.clear();
-    g_slots.resize(g_jobs.size());
+    g_slots.resize(jobCount);
     g_inflightBytes = 0;
     g_nextJobIdx.store(0, std::memory_order_relaxed);
     g_cancel.store(false, std::memory_order_relaxed);
+    g_activeScope.store(static_cast<uint8_t>(scope), std::memory_order_relaxed);
     g_prefetchActive.store(true, std::memory_order_release);
-    g_sweeps.fetch_add(1, std::memory_order_relaxed);
-    g_jobsQueued.fetch_add(g_jobs.size(), std::memory_order_relaxed);
+    g_jobsQueued.fetch_add(jobCount, std::memory_order_relaxed);
 
     int nw = g_workerCount;
     if (nw < 1) nw = 1;
@@ -544,11 +537,12 @@ void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
         if (t) threads[started++] = t;
     }
 
-    // Run unmodified retail TextureManager::sweep() on the main thread
-    g_origSweepPostLoad(texMgr);
+    // Run unmodified retail loader on the main thread
+    body();
 
     // Tear down workers and release any unused prefetched buffers (0 steady-state RAM)
     g_prefetchActive.store(false, std::memory_order_release);
+    g_activeScope.store(static_cast<uint8_t>(ActiveScope::None), std::memory_order_relaxed);
     g_cancel.store(true, std::memory_order_release);
     EnterCriticalSection(&g_cs);
     WakeAllConditionVariable(&g_cvSpace);
@@ -566,12 +560,231 @@ void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
     g_pathToJob.clear();
     g_inflightBytes = 0;
     LeaveCriticalSection(&g_cs);
+}
 
+// ---------------------------------------------------------------------------
+// Scope 1: BfSound::handleEvent(5, 3) parallel .wav/.ogg prefetch
+// ---------------------------------------------------------------------------
+void __fastcall hookSoundHandleEvent(void* self, void* /*edx*/, int cat, int id, void* a3, void* a4) {
+    if (!g_origSoundHandleEvent) return;
+    if (cat != 5 || id != 3 || g_prefetchActive.load(std::memory_order_acquire)) {
+        g_origSoundHandleEvent(self, cat, id, a3, a4);
+        return;
+    }
+
+    std::vector<std::string> hints;
+    EnterCriticalSection(&g_cs);
+    hints.swap(g_soundHints);
+    g_soundHintSet.clear();
+    LeaveCriticalSection(&g_cs);
+
+    std::vector<PendingFile> pending;
+    pending.reserve(hints.size());
+    std::string zipPath;
+    std::string entryName;
+    for (const auto& h : hints) {
+        if (lookupArchiveEntry(h, zipPath, entryName)) {
+            pending.push_back(PendingFile{h, zipPath, entryName});
+        }
+    }
+
+    if (pending.size() >= 8) {
+        g_soundBatches.fetch_add(1, std::memory_order_relaxed);
+    }
+    runPrefetchScope(pending, ActiveScope::Sound, [&]() {
+        g_origSoundHandleEvent(self, cat, id, a3, a4);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Scope 2: GeometryTemplateManager::loadUsedTemplates parallel mesh prefetch
+// ---------------------------------------------------------------------------
+void __fastcall hookGeomLoadUsed(void* gtm, void* /*edx*/) {
+    if (!gtm || !g_origGeomLoadUsed) return;
+    if (g_prefetchActive.load(std::memory_order_acquire)) {
+        g_origGeomLoadUsed(gtm);
+        return;
+    }
+
+    auto* gtmBytes = reinterpret_cast<uint8_t*>(gtm);
+    const auto* tmplMap = reinterpret_cast<const Vc71MapHead*>(gtmBytes + 0x08);
+    if (!isReadable(tmplMap, sizeof(Vc71MapHead)) || tmplMap->size < 8) {
+        g_origGeomLoadUsed(gtm);
+        return;
+    }
+
+    std::string meshSubdir = "meshes/";
+    if (g_rendBase) {
+        const auto* subStr = reinterpret_cast<const VC71String*>(g_rendBase + proffsets::renddx9::kGlobal_MeshSubdirStr);
+        std::string tmp;
+        if (isReadable(subStr, sizeof(VC71String)) && readVc71StdString(subStr, tmp) && !tmp.empty()) {
+            meshSubdir = std::move(tmp);
+        }
+    }
+
+    std::vector<PendingFile> pending;
+    pending.reserve(tmplMap->size);
+
+    std::string gName;
+    std::string gPath;
+    std::string rawBase;
+    std::string normBase;
+    std::string cand;
+    std::string zipPath;
+    std::string entryName;
+
+    walkVc71Tree(tmplMap, 65536u, [&](Vc71TreeNode* node) {
+        auto* nb = reinterpret_cast<uint8_t*>(node);
+        if (!isReadable(nb, 0x2C)) return;
+        void* gt = *reinterpret_cast<void**>(nb + 0x28);
+        if (!gt || !isReadable(gt, 0x50)) return;
+        auto* gb = reinterpret_cast<uint8_t*>(gt);
+        if (gb[0x04] == 0 || gb[0x4C] != 0) return; // !isUsed || isLoaded
+
+        const auto* nameStr = reinterpret_cast<const VC71String*>(gb + 0x14);
+        const auto* pathStr = reinterpret_cast<const VC71String*>(gb + 0x30);
+        if (!readVc71StdString(nameStr, gName) || gName.empty()) return;
+        if (!readVc71StdString(pathStr, gPath) || gPath.empty()) return;
+
+        rawBase.clear();
+        rawBase.reserve(gPath.size() + meshSubdir.size() + gName.size() + 2);
+        rawBase.append(gPath);
+        rawBase.push_back('/');
+        rawBase.append(meshSubdir);
+        rawBase.push_back('/');
+        rawBase.append(gName);
+        normalizeSlashLower(rawBase.data(), rawBase.size(), normBase);
+
+        static const char* kExts[3] = {".staticmesh", ".bundledmesh", ".skinnedmesh"};
+        for (const char* ext : kExts) {
+            cand = normBase;
+            cand += ext;
+            if (lookupArchiveEntry(cand, zipPath, entryName)) {
+                pending.push_back(PendingFile{cand, zipPath, entryName});
+                break;
+            }
+        }
+    });
+
+    if (pending.size() >= 8) {
+        g_geomBatches.fetch_add(1, std::memory_order_relaxed);
+    }
+    runPrefetchScope(pending, ActiveScope::Geom, [&]() {
+        g_origGeomLoadUsed(gtm);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Scope 3 & 4: TextureManager::sweep(postLoad) & sweepPass2 parallel DDS prefetch
+// ---------------------------------------------------------------------------
+void collectTexSweepPending(void* texMgr, bool pass2, std::vector<PendingFile>& pending) {
+    auto* tmBytes = reinterpret_cast<uint8_t*>(texMgr);
+    const auto* texMap = reinterpret_cast<const Vc71MapHead*>(tmBytes + proffsets::renddx9::kTexMgr_TexturesOff);
+    if (!isReadable(texMap, sizeof(Vc71MapHead)) || texMap->size < 8) return;
+
+    std::string suffix;
+    const auto* sufStr = reinterpret_cast<const VC71String*>(tmBytes + proffsets::renddx9::kTexMgr_FileSuffixOff);
+    if (isReadable(sufStr, sizeof(VC71String))) {
+        readVc71StdString(sufStr, suffix);
+    }
+
+    pending.reserve(texMap->size);
+    std::string key;
+    std::string cand;
+    std::string zipPath;
+    std::string entryName;
+
+    walkVc71Tree(texMap, 65536u, [&](Vc71TreeNode* node) {
+        auto* nb = reinterpret_cast<uint8_t*>(node);
+        if (!isReadable(nb, 0x2C)) return;
+        const auto* keyStr = reinterpret_cast<const VC71String*>(nb + 0x0C);
+        void* tex = *reinterpret_cast<void**>(nb + 0x28);
+        if (!tex || !isReadable(tex, 0x80)) return;
+        auto* tb = reinterpret_cast<uint8_t*>(tex);
+
+        if (!pass2) {
+            int32_t refCount = *reinterpret_cast<int32_t*>(tb + 0x04);
+            void* baseTex = *reinterpret_cast<void**>(tb + 0x08);
+            if (refCount <= 1 || baseTex != nullptr) return;
+        } else {
+            if (suffix.empty() && tb[0x78] == 0) return;
+        }
+        if (!readVc71StdString(keyStr, key) || key.empty()) return;
+
+        normalizeSlashLower(key.data(), key.size(), cand);
+
+        bool trySuf = pass2 ? !suffix.empty() : (tb[0x78] != 0 && !suffix.empty());
+        if (trySuf) {
+            std::string sufCand = cand + "_" + suffix + ".dds";
+            for (char& ch : sufCand) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            if (lookupArchiveEntry(sufCand, zipPath, entryName)) {
+                pending.push_back(PendingFile{std::move(sufCand), zipPath, entryName});
+                return;
+            }
+            if (pass2 && tb[0x78] == 0) return;
+        }
+        cand += ".dds";
+        if (lookupArchiveEntry(cand, zipPath, entryName)) {
+            pending.push_back(PendingFile{cand, zipPath, entryName});
+        }
+    });
+}
+
+void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
+    if (!texMgr || !g_origSweepPostLoad) return;
+    std::vector<PendingFile> pending;
+    collectTexSweepPending(texMgr, false, pending);
+    if (pending.size() >= 8) {
+        g_sweeps.fetch_add(1, std::memory_order_relaxed);
+    }
+    runPrefetchScope(pending, ActiveScope::Tex, [&]() {
+        g_origSweepPostLoad(texMgr);
+    });
     // Persist newly compiled L10 binary FX shaders right after level load finishes
     flushLoadOptCaches();
 }
 
+void __fastcall hookSweepPass2(void* texMgr, void* /*edx*/) {
+    if (!texMgr || !g_origSweepPass2) return;
+    auto* tmBytes = reinterpret_cast<uint8_t*>(texMgr);
+    if (tmBytes[proffsets::renddx9::kTexMgr_NeedPass2Off] == 0) {
+        g_origSweepPass2(texMgr);
+        return;
+    }
+    std::vector<PendingFile> pending;
+    collectTexSweepPending(texMgr, true, pending);
+    if (pending.size() >= 8) {
+        g_tex2Batches.fetch_add(1, std::memory_order_relaxed);
+    }
+    runPrefetchScope(pending, ActiveScope::Tex, [&]() {
+        g_origSweepPass2(texMgr);
+    });
+}
+
 } // namespace
+
+void recordSoundPrefetchHint(const char* path, size_t len) {
+    if (!g_installed || !path || len < 5u || len > 512u) return;
+    std::string norm;
+    normalizeSlashLower(path, len, norm);
+    if (norm.empty()) return;
+    EnterCriticalSection(&g_cs);
+    if (g_soundHints.size() < 8192u && g_soundHintSet.insert(norm).second) {
+        g_soundHints.push_back(std::move(norm));
+    }
+    LeaveCriticalSection(&g_cs);
+}
+
+void invalidatePrefetchCdCache() {
+    if (!g_syncInit) return;
+    EnterCriticalSection(&g_cs);
+    g_zipCdCaches.clear();
+    g_soundHints.clear();
+    g_soundHintSet.clear();
+    LeaveCriticalSection(&g_cs);
+}
 
 void* tryTakePrefetchedTextureStream(const std::string& normPath) {
     if (!g_prefetchActive.load(std::memory_order_acquire)) return nullptr;
@@ -608,10 +821,14 @@ void* tryTakePrefetchedTextureStream(const std::string& normPath) {
 
     g_streamHits.fetch_add(1, std::memory_order_relaxed);
     g_bytesServed.fetch_add(buf.size(), std::memory_order_relaxed);
+    const uint8_t sc = g_activeScope.load(std::memory_order_relaxed);
+    if (sc == static_cast<uint8_t>(ActiveScope::Sound)) g_soundHits.fetch_add(1, std::memory_order_relaxed);
+    else if (sc == static_cast<uint8_t>(ActiveScope::Geom)) g_geomHits.fetch_add(1, std::memory_order_relaxed);
+    else if (sc == static_cast<uint8_t>(ActiveScope::Tex)) g_texHits.fetch_add(1, std::memory_order_relaxed);
     return new PrefetchMemStream(std::move(buf));
 }
 
-bool installTexPrefetchHooks(HMODULE rendMod, const Config& cfg, TexPrefetchLogFn logFn) {
+bool installTexPrefetchHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, TexPrefetchLogFn logFn) {
     if (!cfg.optTexPrefetch || !cfg.optFastArchiveIndex || !rendMod || g_installed) return false;
 
     if (!g_syncInit) {
@@ -622,8 +839,8 @@ bool installTexPrefetchHooks(HMODULE rendMod, const Config& cfg, TexPrefetchLogF
     }
     g_workerCount = (cfg.workerThreads > 0) ? cfg.workerThreads : kNumPrefetchWorkers;
 
-    uintptr_t rendBase = reinterpret_cast<uintptr_t>(rendMod);
-    uint8_t* callSite = reinterpret_cast<uint8_t*>(rendBase + proffsets::renddx9::kCallSite_TexSweepPostLoad);
+    g_rendBase = reinterpret_cast<uintptr_t>(rendMod);
+    uint8_t* callSite = reinterpret_cast<uint8_t*>(g_rendBase + proffsets::renddx9::kCallSite_TexSweepPostLoad);
     void* orig = nullptr;
     if (!patchRel32Call(callSite, 0u, reinterpret_cast<const void*>(&hookSweepPostLoad),
                         &orig, logFn, "L7 tex_prefetch")) {
@@ -631,23 +848,57 @@ bool installTexPrefetchHooks(HMODULE rendMod, const Config& cfg, TexPrefetchLogF
     }
     g_origSweepPostLoad = reinterpret_cast<FnSweep>(orig);
 
+    // L7v2 Scope 4: TextureMgr::sweepPass2
+    uint8_t* pass2Site = reinterpret_cast<uint8_t*>(g_rendBase + proffsets::renddx9::kCallSite_TexSweepPass2);
+    void* origPass2 = nullptr;
+    bool pass2Ok = patchRel32Call(pass2Site, g_rendBase + proffsets::renddx9::kFn_TexMgr_SweepPass2,
+                                  reinterpret_cast<const void*>(&hookSweepPass2),
+                                  &origPass2, logFn, "L7v2 sweepPass2");
+    if (pass2Ok) g_origSweepPass2 = reinterpret_cast<FnSweep>(origPass2);
+
+    // L7v2 Scope 2: GeometryTemplateManager::loadUsedTemplates (vtable slot 15 +0x3C)
+    void** gtmVt = reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kVtable_GeomTmplMgr);
+    void* origGeom = nullptr;
+    bool geomOk = patchVtableSlot(gtmVt, 0x3C / 4, g_rendBase + proffsets::renddx9::kFn_GeomTmplMgr_LoadUsed,
+                                  reinterpret_cast<const void*>(&hookGeomLoadUsed),
+                                  &origGeom, logFn, "L7v2 geom_prefetch");
+    if (geomOk) g_origGeomLoadUsed = reinterpret_cast<FnGeomLoadUsed>(origGeom);
+
+    // L7v2 Scope 1: BfSound::handleEvent (vtable 0x93C000 slot 0; chain existing hook if load_profiler active)
+    bool soundOk = false;
+    if (exeMod) {
+        uintptr_t exeBase = reinterpret_cast<uintptr_t>(exeMod);
+        void** sndVt = reinterpret_cast<void**>(exeBase + proffsets::exe::kVtable_BF2Sound_Event);
+        void* origSnd = nullptr;
+        soundOk = patchVtableSlot(sndVt, 0, 0u,
+                                  reinterpret_cast<const void*>(&hookSoundHandleEvent),
+                                  &origSnd, logFn, "L7v2 sound_prefetch");
+        if (soundOk) g_origSoundHandleEvent = reinterpret_cast<FnSoundHandleEvent>(origSnd);
+    }
+
     g_installed = true;
     if (logFn) {
-        logFn("L7 tex_prefetch installed at %p (chained=%p, workers=%d, cap=%uMB)",
-              callSite, orig, g_workerCount,
-              static_cast<unsigned>(kMaxInflightBytes / (1024 * 1024)));
+        logFn("L7v2 prefetch installed: tex=1(chained=%p) tex2=%d geom=%d sound=%d workers=%d cap=%uMB",
+              orig, pass2Ok ? 1 : 0, geomOk ? 1 : 0, soundOk ? 1 : 0,
+              g_workerCount, static_cast<unsigned>(kMaxInflightBytes / (1024 * 1024)));
     }
     return true;
 }
 
 void logTexPrefetchStats(TexPrefetchLogFn logFn) {
     if (!logFn || !g_installed) return;
-    logFn("L7 tex_prefetch stats: sweeps=%llu queued=%llu inflated(ok=%llu fail=%llu) served=%llu waits=%llu bytes=%.1fMB",
+    logFn("L7v2 prefetch stats: batches(snd=%llu geom=%llu tex=%llu tex2=%llu) queued=%llu inflated(ok=%llu fail=%llu) served=%llu(snd=%llu geom=%llu tex=%llu) waits=%llu bytes=%.1fMB",
+          static_cast<unsigned long long>(g_soundBatches.load()),
+          static_cast<unsigned long long>(g_geomBatches.load()),
           static_cast<unsigned long long>(g_sweeps.load()),
+          static_cast<unsigned long long>(g_tex2Batches.load()),
           static_cast<unsigned long long>(g_jobsQueued.load()),
           static_cast<unsigned long long>(g_inflatedOk.load()),
           static_cast<unsigned long long>(g_inflatedFail.load()),
           static_cast<unsigned long long>(g_streamHits.load()),
+          static_cast<unsigned long long>(g_soundHits.load()),
+          static_cast<unsigned long long>(g_geomHits.load()),
+          static_cast<unsigned long long>(g_texHits.load()),
           static_cast<unsigned long long>(g_streamWaits.load()),
           static_cast<double>(g_bytesServed.load()) / (1024.0 * 1024.0));
 }

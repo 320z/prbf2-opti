@@ -21,6 +21,7 @@ namespace {
 
 using FnOpen = void*(__thiscall*)(void* self, const VC71String* name, int mode, int access, uint32_t a6);
 using FnFileExists = bool(__thiscall*)(void* self, const VC71String* name);
+using FnGetFilePath = VC71String*(__thiscall*)(void* self, VC71String* outRet, const VC71String* inPath, bool ignoreArchives);
 using FnDeleteFile = bool(__thiscall*)(void* self, const VC71String* name);
 using FnMoveFile = bool(__thiscall*)(void* self, const VC71String* from, const VC71String* to);
 using FnCopyFile = bool(__thiscall*)(void* self, const VC71String* from, const VC71String* to, bool overwrite);
@@ -31,9 +32,12 @@ using FnUnmountAll = void(__thiscall*)(void* self);
 using FnAddPath = void(__thiscall*)(void* self, const VC71String* path);
 using FnRemovePath = void(__thiscall*)(void* self, const VC71String* path);
 using FnRemoveAllPaths = void(__thiscall*)(void* self);
+using FnStrCtor = void(__thiscall*)(VC71String* s);
+using FnStrCtorCStr = void(__thiscall*)(VC71String* s, const char* cstr);
 
 FnOpen g_origOpen = nullptr;
 FnFileExists g_origFileExists = nullptr;
+FnGetFilePath g_origGetFilePath = nullptr;
 FnDeleteFile g_origDeleteFile = nullptr;
 FnMoveFile g_origMoveFile = nullptr;
 FnCopyFile g_origCopyFile = nullptr;
@@ -44,6 +48,8 @@ FnUnmountAll g_origUnmountAll = nullptr;
 FnAddPath g_origAddPath = nullptr;
 FnRemovePath g_origRemovePath = nullptr;
 FnRemoveAllPaths g_origRemoveAllPaths = nullptr;
+FnStrCtor g_fnStrCtor = nullptr;
+FnStrCtorCStr g_fnStrCtorCStr = nullptr;
 
 CRITICAL_SECTION g_cs;
 bool g_csInit = false;
@@ -101,6 +107,9 @@ struct ArcIndexEntry {
 void* g_fileMgr = nullptr;
 std::unordered_map<std::string, ArcIndexEntry> g_archiveIndex;
 std::unordered_set<std::string> g_looseMissCache;
+std::unordered_map<std::string, std::string> g_looseHitCache;
+std::unordered_set<std::string> g_looseOnlyMissCache;
+std::unordered_map<std::string, std::string> g_looseOnlyHitCache;
 
 std::atomic<uint64_t> g_rebuilds{0};
 std::atomic<uint64_t> g_indexedEntries{0};
@@ -110,6 +119,10 @@ std::atomic<uint64_t> g_openFallbacks{0};
 std::atomic<uint64_t> g_existsArcHits{0};
 std::atomic<uint64_t> g_existsNegHits{0};
 std::atomic<uint64_t> g_existsFallbacks{0};
+std::atomic<uint64_t> g_pathArcHits{0};
+std::atomic<uint64_t> g_pathLooseHits{0};
+std::atomic<uint64_t> g_pathNegHits{0};
+std::atomic<uint64_t> g_pathFallbacks{0};
 
 bool readVc71StdString(const VC71String* s, std::string& out) {
     char buf[4097];
@@ -185,6 +198,9 @@ void rebuildIndexLocked(void* fileMgr) {
     if (!fileMgr || fileMgr != g_fileMgr) return;
     g_archiveIndex.clear();
     g_looseMissCache.clear();
+    g_looseHitCache.clear();
+    g_looseOnlyMissCache.clear();
+    g_looseOnlyHitCache.clear();
     ++g_looseEpoch;
     g_indexDirty = false;
     g_rebuilds.fetch_add(1, std::memory_order_relaxed);
@@ -252,14 +268,21 @@ void invalidateAll() {
     EnterCriticalSection(&g_cs);
     g_archiveIndex.clear();
     g_looseMissCache.clear();
+    g_looseHitCache.clear();
+    g_looseOnlyMissCache.clear();
+    g_looseOnlyHitCache.clear();
     g_indexDirty = true;
     ++g_looseEpoch;
     LeaveCriticalSection(&g_cs);
+    invalidatePrefetchCdCache();
 }
 
 void invalidateLooseOnly() {
     EnterCriticalSection(&g_cs);
     g_looseMissCache.clear();
+    g_looseHitCache.clear();
+    g_looseOnlyMissCache.clear();
+    g_looseOnlyHitCache.clear();
     ++g_looseEpoch;
     LeaveCriticalSection(&g_cs);
 }
@@ -400,6 +423,101 @@ bool __fastcall hookFileExists(void* self, void* /*edx*/, const VC71String* name
     return exists;
 }
 
+VC71String* __fastcall hookGetFilePath(
+    void* self, void* /*edx*/, VC71String* outRet, const VC71String* inPath, bool ignoreArchives) {
+    if (!outRet || !inPath || !g_fnStrCtor || !g_fnStrCtorCStr ||
+        self != g_fileMgr || t_arcExclDepth > 0) {
+        g_pathFallbacks.fetch_add(1, std::memory_order_relaxed);
+        return g_origGetFilePath(self, outRet, inPath, ignoreArchives);
+    }
+
+    const char* raw = (inPath->size <= 4096u && inPath->capacity <= 65536u) ? inPath->c_str() : nullptr;
+    std::string norm;
+    bool canArc = false;
+    if (!raw || !normalizeVirtualPath(raw, inPath->size, norm, canArc) || !canArc) {
+        g_pathFallbacks.fetch_add(1, std::memory_order_relaxed);
+        return g_origGetFilePath(self, outRet, inPath, ignoreArchives);
+    }
+
+    bool hitArc = false;
+    bool negHit = false;
+    bool looseHit = false;
+    std::string resolved;
+    uint64_t epoch = 0;
+    {
+        ArcSharedGuard arcGuard;
+        EnterCriticalSection(&g_cs);
+        if (g_indexDirty) {
+            rebuildIndexLocked(self);
+        }
+        epoch = g_looseEpoch;
+        if (ignoreArchives) {
+            if (g_looseOnlyMissCache.find(norm) != g_looseOnlyMissCache.end()) {
+                negHit = true;
+            } else {
+                auto lit = g_looseOnlyHitCache.find(norm);
+                if (lit != g_looseOnlyHitCache.end()) {
+                    resolved = lit->second;
+                    looseHit = true;
+                }
+            }
+        } else {
+            if (g_archiveIndex.find(norm) != g_archiveIndex.end()) {
+                hitArc = true;
+            } else if (g_looseMissCache.find(norm) != g_looseMissCache.end()) {
+                negHit = true;
+            } else {
+                auto lit = g_looseHitCache.find(norm);
+                if (lit != g_looseHitCache.end()) {
+                    resolved = lit->second;
+                    looseHit = true;
+                }
+            }
+        }
+        LeaveCriticalSection(&g_cs);
+    }
+
+    if (hitArc) {
+        g_fnStrCtorCStr(outRet, norm.c_str());
+        g_pathArcHits.fetch_add(1, std::memory_order_relaxed);
+        return outRet;
+    }
+    if (negHit) {
+        g_fnStrCtor(outRet);
+        g_pathNegHits.fetch_add(1, std::memory_order_relaxed);
+        return outRet;
+    }
+    if (looseHit) {
+        g_fnStrCtorCStr(outRet, resolved.c_str());
+        g_pathLooseHits.fetch_add(1, std::memory_order_relaxed);
+        return outRet;
+    }
+
+    g_pathFallbacks.fetch_add(1, std::memory_order_relaxed);
+    VC71String* ret = g_origGetFilePath(self, outRet, inPath, ignoreArchives);
+    if (ret) {
+        if (ret->size == 0) {
+            EnterCriticalSection(&g_cs);
+            if (g_looseEpoch == epoch) {
+                auto& missSet = ignoreArchives ? g_looseOnlyMissCache : g_looseMissCache;
+                if (missSet.size() < 65536) missSet.insert(norm);
+            }
+            LeaveCriticalSection(&g_cs);
+        } else if (ret->size < 1024u) {
+            std::string diskPath;
+            if (readVc71StdString(ret, diskPath) && !diskPath.empty()) {
+                EnterCriticalSection(&g_cs);
+                if (g_looseEpoch == epoch) {
+                    auto& hitMap = ignoreArchives ? g_looseOnlyHitCache : g_looseHitCache;
+                    if (hitMap.size() < 65536) hitMap.emplace(norm, std::move(diskPath));
+                }
+                LeaveCriticalSection(&g_cs);
+            }
+        }
+    }
+    return ret;
+}
+
 bool __fastcall hookDeleteFile(void* self, void* /*edx*/, const VC71String* name) {
     invalidateLooseOnly();
     bool r = g_origDeleteFile(self, name);
@@ -522,7 +640,14 @@ void installFileIndexHooks(HMODULE exeMod, const Config& cfg, FileIndexLogFn log
         }
     }
 
-    // Phase 2: patch all 12 verified slots.
+    auto readIat = [&](uintptr_t rva) -> void* {
+        void** slot = reinterpret_cast<void**>(exeBase + rva);
+        return isReadable(slot, sizeof(void*)) ? *slot : nullptr;
+    };
+    g_fnStrCtor       = reinterpret_cast<FnStrCtor>(readIat(proffsets::exe::kIat_Vc71Str_Ctor));
+    g_fnStrCtorCStr   = reinterpret_cast<FnStrCtorCStr>(readIat(proffsets::exe::kIat_Vc71Str_CtorCStr));
+
+    // Phase 2: patch all 12 core verified slots + L5v2 GetFilePath (+0xB0).
     int ok = 0;
     for (const auto& s : kSlots) {
         const uintptr_t expectedFn = exeBase + s.expectedRva;
@@ -531,8 +656,20 @@ void installFileIndexHooks(HMODULE exeMod, const Config& cfg, FileIndexLogFn log
         }
     }
 
+    int extraOk = 0;
+    if (g_fnStrCtor && g_fnStrCtorCStr) {
+        if (patchVtableSlot(vt, 0xB0 / 4, exeBase + kFn_FileMgr_GetFilePath,
+                            reinterpret_cast<const void*>(&hookGetFilePath),
+                            reinterpret_cast<void**>(&g_origGetFilePath), logFn, "GetFilePath")) {
+            ++extraOk;
+        }
+    }
+
     g_installed = (ok == 12);
-    if (logFn) logFn("L5 fast_archive_index installed: %d/12 FileManager vtable slots (fm=%p vt=%p)", ok, *fmGlobal, vt);
+    if (logFn) {
+        logFn("L5 fast_archive_index installed: %d/12 core + %d/1 path slot (fm=%p vt=%p)",
+              ok, extraOk, *fmGlobal, vt);
+    }
 }
 
 bool lookupArchiveEntry(const std::string& normPath, std::string& outZipDiskPath, std::string& outEntryName) {
@@ -568,7 +705,7 @@ bool lookupArchiveEntry(const std::string& normPath, std::string& outZipDiskPath
 
 void logFileIndexStats(FileIndexLogFn logFn) {
     if (!logFn || !g_installed) return;
-    logFn("L5 fast_archive_index stats: rebuilds=%llu indexed=%llu | open(arcHit=%llu negHit=%llu fb=%llu) | exists(arcHit=%llu negHit=%llu fb=%llu)",
+    logFn("L5 fast_archive_index stats: rebuilds=%llu indexed=%llu | open(arcHit=%llu negHit=%llu fb=%llu) | exists(arcHit=%llu negHit=%llu fb=%llu) | path(arc=%llu loose=%llu neg=%llu fb=%llu)",
           static_cast<unsigned long long>(g_rebuilds.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_indexedEntries.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_openArcHits.load(std::memory_order_relaxed)),
@@ -576,7 +713,11 @@ void logFileIndexStats(FileIndexLogFn logFn) {
           static_cast<unsigned long long>(g_openFallbacks.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_existsArcHits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_existsNegHits.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_existsFallbacks.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_existsFallbacks.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_pathArcHits.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_pathLooseHits.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_pathNegHits.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_pathFallbacks.load(std::memory_order_relaxed)));
 }
 
 } // namespace propti

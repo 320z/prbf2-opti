@@ -172,7 +172,7 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     propti::installFileIndexHooks(exeMod, g_cfg, &logLine);
     propti::installConsoleOptHooks(exeMod, g_cfg, &logLine);
     propti::installHudOptHooks(exeMod, g_cfg, &logLine);
-    propti::installTexPrefetchHooks(rendMod, g_cfg, &logLine);
+    propti::installTexPrefetchHooks(exeMod, rendMod, g_cfg, &logLine);
 
     if (rendMod && (g_cfg.mtCullPrep || g_cfg.mtEnqueue || g_cfg.mtOverGrowth)) {
         int workers = g_cfg.workerThreads;
@@ -264,6 +264,7 @@ void notifyLevelReset() {
     resetSimCaches();
     resetFrameCaches();
     invalidateConsoleCache();
+    invalidatePrefetchCdCache();
 }
 
 void notifyDeviceReset() {

@@ -11,6 +11,7 @@
 #include "pr_offsets.h"
 #include "pr_patch.h"
 #include "pr_vc71.h"
+#include "tex_prefetch_opt.h"
 #include "timing.h"
 
 namespace propti {
@@ -617,9 +618,32 @@ bool tryFastDispatchLine(
     auto fnMaxArgs = reinterpret_cast<FnCoGetInt>(coVt[0x28 / 4]);
     if (argCount < fnMinArgs(co) || argCount > fnMaxArgs(co)) { g_fbOther.fetch_add(1, std::memory_order_relaxed); return false; }
 
-    // Populate reusable VC7.1 argument strings
+    // Populate reusable VC7.1 argument strings & capture .wav/.ogg hints for L7v2 sound prefetch
     for (int a = 0; a < argCount; ++a) {
-        assignVc71(frame.args[a], argSpans[a].p, argSpans[a].n);
+        const size_t an = argSpans[a].n;
+        const char* ap = argSpans[a].p;
+        if (an >= 5u && ap[an - 4] == '.') {
+            unsigned char c1 = toLowerAscii(ap[an - 3]);
+            unsigned char c2 = toLowerAscii(ap[an - 2]);
+            unsigned char c3 = toLowerAscii(ap[an - 1]);
+            if ((c1 == 'w' && c2 == 'a' && c3 == 'v') || (c1 == 'o' && c2 == 'g' && c3 == 'g')) {
+                recordSoundPrefetchHint(ap, an);
+                const auto* curDir = reinterpret_cast<const VC71String*>(
+                    selfBytes + proffsets::exe::kOldConsole_CurDirOff);
+                if (curDir->size > 0 && curDir->size < 256u) {
+                    const char* cd = curDir->c_str();
+                    if (cd && curDir->size + an + 2u < 512u) {
+                        char joined[512];
+                        std::memcpy(joined, cd, curDir->size);
+                        size_t pos = curDir->size;
+                        if (joined[pos - 1] != '/' && joined[pos - 1] != '\\') joined[pos++] = '/';
+                        std::memcpy(joined + pos, ap, an);
+                        recordSoundPrefetchHint(joined, pos + an);
+                    }
+                }
+            }
+        }
+        assignVc71(frame.args[a], ap, an);
     }
 
     // Set active console global (matches PRBF2.exe 0x69FF98) and invoke ConsoleObject::execute

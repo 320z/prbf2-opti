@@ -194,6 +194,10 @@ constexpr uintptr_t kFn_FileMgr_DeleteFile      = 0x298F00;
 constexpr uintptr_t kFn_FileMgr_MoveFile        = 0x298F50;
 constexpr uintptr_t kFn_FileMgr_CopyFile        = 0x298FC0;
 constexpr uintptr_t kFn_FileMgr_WriteFile       = 0x299040;
+constexpr uintptr_t kFn_FileMgr_FindFile        = 0x29AF80; // slot 14 (+0x38)
+constexpr uintptr_t kFn_FileMgr_GetFilePath     = 0x29AA80; // slot 44 (+0xB0)
+constexpr uintptr_t kVtable_BF2Sound_Event      = 0x53C000; // 0x0093C000 (IEventListener slot 0 = 0x7DFF60)
+constexpr uintptr_t kFn_BF2Sound_HandleEvent    = 0x3DFF60; // 0x007DFF60
 constexpr uintptr_t kFn_FileMgr_MountArchive    = 0x29C300;
 constexpr uintptr_t kFn_FileMgr_UnmountArchive  = 0x29A140;
 constexpr uintptr_t kFn_FileMgr_UnmountAll      = 0x29C6F0;
@@ -227,6 +231,7 @@ constexpr uintptr_t kIat_Vc71Str_AssignCStr     = 0x47F388; // MSVCP71!operator=
 constexpr uintptr_t kIat_Vc71Str_AppendStr      = 0x47F1F0; // MSVCP71!operator+=(const string&)
 constexpr int       kSlot_OldConsole_ExecLine   = 0x08 / 4;
 constexpr uintptr_t kOldConsole_CompilerOff     = 0x08;
+constexpr uintptr_t kOldConsole_CurDirOff       = 0x108;
 constexpr uintptr_t kOldConsole_AccessOff       = 0x144;
 constexpr uintptr_t kOldConsole_EchoOff         = 0x2AE;
 constexpr uintptr_t kOldConsole_LineCountOff    = 0x2CC;
@@ -419,10 +424,16 @@ constexpr uintptr_t kFn_QueryWaitDone           = 0x0040C0;
 constexpr uintptr_t kCallSite_GeomStreamTick    = 0x031530;
 constexpr uintptr_t kFn_GeomStreamTick          = 0x02E6D0;
 
-// L7 TextureManager::sweep(postLoad) RVAs (RendDX9.dll)
+// L7/L7v2 Parallel ZIP Prefetch RVAs (RendDX9.dll)
 constexpr uintptr_t kCallSite_TexSweepPostLoad  = 0x00DAEF; // inside ResourceManager::postLoadLevel
+constexpr uintptr_t kCallSite_TexSweepPass2     = 0x00DB3F; // call TextureManager::sweepPass2 in postLoadLevel
+constexpr uintptr_t kFn_TexMgr_SweepPass2       = 0x019A60;
+constexpr uintptr_t kVtable_GeomTmplMgr         = 0x218E48; // GeometryTemplateManager vtable (slot 15 +0x3C)
+constexpr uintptr_t kFn_GeomTmplMgr_LoadUsed    = 0x15DCD0;
+constexpr uintptr_t kGlobal_MeshSubdirStr       = 0x263DD4; // VC71String "meshes/"
 constexpr uintptr_t kTexMgr_TexturesOff         = 0x10;     // VC7.1 std::map<string, EngineTexture*>
 constexpr uintptr_t kTexMgr_FileSuffixOff       = 0xBC;     // VC7.1 std::string m_fileSuffix
+constexpr uintptr_t kTexMgr_NeedPass2Off        = 0xD8;     // bool m_needPass2
 
 // Global singleton pointer RVAs
 constexpr uintptr_t kVtable_Renderer            = 0x1E0478;
