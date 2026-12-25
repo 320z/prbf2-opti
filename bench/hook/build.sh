@@ -60,7 +60,7 @@ i686-w64-mingw32-g++ -shared -m32 \
   -Wl,--enable-stdcall-fixup -Wl,--kill-at \
   "${OBJS[@]}" /hook/d3d9.def \
   -o /out/d3d9.dll \
-  -lgdi32 -luser32 -ldwmapi -luuid
+  -lgdi32 -luser32 -ldwmapi -luuid -lpsapi
 i686-w64-mingw32-strip --strip-unneeded /out/d3d9.dll
 i686-w64-mingw32-objdump -p /out/d3d9.dll | grep -E "DLL Name:|Direct3DCreate9|D3DPERF_"
 ls -lh /out/d3d9.dll

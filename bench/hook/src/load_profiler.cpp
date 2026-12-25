@@ -1,12 +1,14 @@
 #include "load_profiler.h"
 
 #include <windows.h>
+#include <psapi.h>
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace prbench {
@@ -77,9 +79,20 @@ struct VtablePatch {
 };
 
 bool g_enabled = false;
+bool g_sampleMode = false;
 volatile bool g_active = false;
 bool g_hooksInstalled = false;
 DWORD g_mainTid = 0;
+HANDLE g_mainThread = nullptr;
+HANDLE g_samplerThread = nullptr;
+volatile bool g_samplerStop = false;
+
+struct RawSample {
+    float tMs;
+    uint32_t eip;
+    uint32_t callers[4];
+};
+std::vector<RawSample> g_samples;
 int64_t g_qpcFreq = 1;
 int64_t g_d3dCreateQpc = 0;
 int64_t g_createDevQpc = 0;
@@ -366,11 +379,14 @@ void installLoadHooks() {
         if (patchSingletonSlot(exeBase, 0x608F5C, 0x74 / 4, kLoadPreCacheObjects)) ++count;
 
         // FileManager (ds:0x9FFCA8 = exeBase + 0x5FFCA8)
-        if (patchSingletonSlot(exeBase, 0x5FFCA8, 0x18 / 4, kLoadFileMgrOpen)) ++count;
-        if (patchSingletonSlot(exeBase, 0x5FFCA8, 0x1C / 4, kLoadFileMgrExists)) ++count;
-        if (patchSingletonSlot(exeBase, 0x5FFCA8, 0x2C / 4, kLoadFileMgrReadFile)) ++count;
-        if (patchSingletonSlot(exeBase, 0x5FFCA8, 0x34 / 4, kLoadFileMgrFindFiles)) ++count;
-        if (patchSingletonSlot(exeBase, 0x5FFCA8, 0x7C / 4, kLoadFileMgrMountArc)) ++count;
+        // In sample mode, skip FileManager hooks so pr_opti L5/L7 install unmodified.
+        if (!g_sampleMode) {
+            if (patchSingletonSlot(exeBase, 0x5FFCA8, 0x18 / 4, kLoadFileMgrOpen)) ++count;
+            if (patchSingletonSlot(exeBase, 0x5FFCA8, 0x1C / 4, kLoadFileMgrExists)) ++count;
+            if (patchSingletonSlot(exeBase, 0x5FFCA8, 0x2C / 4, kLoadFileMgrReadFile)) ++count;
+            if (patchSingletonSlot(exeBase, 0x5FFCA8, 0x34 / 4, kLoadFileMgrFindFiles)) ++count;
+            if (patchSingletonSlot(exeBase, 0x5FFCA8, 0x7C / 4, kLoadFileMgrMountArc)) ++count;
+        }
 
         // OldConsole (ds:0x978F14 = exeBase + 0x578F14), run = +0x24, runFullAccess = +0x28
         if (patchSingletonSlot(exeBase, 0x578F14, 0x24 / 4, kLoadConsoleRun)) ++count;
@@ -406,6 +422,148 @@ void uninstallLoadHooks() {
     g_vtablePatches.clear();
 }
 
+struct ModSpan {
+    uintptr_t base;
+    uintptr_t end;
+    std::string name;
+};
+
+DWORD WINAPI samplerThreadProc(LPVOID) {
+    while (!g_samplerStop) {
+        Sleep(2);
+        if (g_samplerStop || !g_mainThread) break;
+        if (SuspendThread(g_mainThread) != static_cast<DWORD>(-1)) {
+            CONTEXT ctx{};
+            ctx.ContextFlags = CONTEXT_CONTROL;
+            if (GetThreadContext(g_mainThread, &ctx)) {
+                RawSample s{};
+                s.tMs = static_cast<float>(ticksToMs(readQpc() - g_d3dCreateQpc));
+                s.eip = ctx.Eip;
+                uint32_t ebp = ctx.Ebp;
+                for (int k = 0; k < 4; ++k) {
+                    if (ebp < 0x10000u || (ebp & 3u) != 0) break;
+                    const uint32_t* frame = reinterpret_cast<const uint32_t*>(ebp);
+                    if (!isReadableRange(frame, 8)) break;
+                    s.callers[k] = frame[1];
+                    uint32_t nextEbp = frame[0];
+                    if (nextEbp <= ebp || nextEbp - ebp > 0x100000u) break;
+                    ebp = nextEbp;
+                }
+                if (g_samples.size() < 30000) g_samples.push_back(s);
+            }
+            ResumeThread(g_mainThread);
+        }
+    }
+    return 0;
+}
+
+void dumpSamples() {
+    if (g_samples.empty()) return;
+
+    std::vector<ModSpan> mods;
+    HMODULE hMods[256];
+    DWORD needed = 0;
+    if (EnumProcessModules(GetCurrentProcess(), hMods, sizeof(hMods), &needed)) {
+        DWORD n = needed / sizeof(HMODULE);
+        if (n > 256) n = 256;
+        for (DWORD i = 0; i < n; ++i) {
+            MODULEINFO mi{};
+            char name[MAX_PATH] = {};
+            if (GetModuleInformation(GetCurrentProcess(), hMods[i], &mi, sizeof(mi)) &&
+                GetModuleBaseNameA(GetCurrentProcess(), hMods[i], name, MAX_PATH)) {
+                uintptr_t b = reinterpret_cast<uintptr_t>(mi.lpBaseOfDll);
+                mods.push_back(ModSpan{b, b + mi.SizeOfImage, std::string(name)});
+            }
+        }
+    }
+
+    auto resolve = [&](uint32_t addr) -> std::string {
+        for (const auto& m : mods) {
+            if (addr >= m.base && addr < m.end) {
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "%s+0x%X", m.name.c_str(),
+                              static_cast<unsigned>(addr - m.base));
+                return std::string(buf);
+            }
+        }
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned>(addr));
+        return std::string(buf);
+    };
+
+    auto resolveMod = [&](uint32_t addr) -> std::string {
+        for (const auto& m : mods) {
+            if (addr >= m.base && addr < m.end) return m.name;
+        }
+        return "unknown";
+    };
+
+    // Define chronological windows matching startup phases
+    struct Win { const char* label; float t0; float t1; };
+    const Win wins[] = {
+        {"0.0-1.6s (Init pre-VS)",   0.0f,    1600.0f},
+        {"1.6-3.2s (Init shaders)",  1600.0f, 3200.0f},
+        {"3.2-5.0s (HUD+CEPreLoad)", 3200.0f, 5050.0f},
+        {"5.0-7.2s (beginLoadStats)",5050.0f, 7200.0f},
+        {"7.2-14.0s (loadAllCon)",   7200.0f, 14000.0f},
+        {"14.0-16.5s (loadInit)",    14000.0f,16500.0f},
+        {"16.5-19.5s (Sound+Gap)",   16500.0f,19500.0f},
+        {"19.5-24.0s (postLoad1)",   19500.0f,24000.0f},
+        {"24.0-30.0s (Tex+Tail)",    24000.0f,30000.0f},
+    };
+
+    logLine("=== EIP Sample Profile (%zu samples @ ~2ms) ===", g_samples.size());
+    for (const auto& w : wins) {
+        std::unordered_map<std::string, int> modCnt;
+        std::unordered_map<uint32_t, int> eipCnt;
+        std::unordered_map<uint32_t, int> callerCnt;
+        int total = 0;
+        for (const auto& s : g_samples) {
+            if (s.tMs < w.t0 || s.tMs >= w.t1) continue;
+            ++total;
+            modCnt[resolveMod(s.eip)]++;
+            eipCnt[s.eip & ~0x3Fu]++; // 64-byte bucket
+            for (int k = 0; k < 4; ++k) {
+                if (s.callers[k]) callerCnt[s.callers[k] & ~0x3Fu]++;
+            }
+        }
+        if (total == 0) continue;
+        std::vector<std::pair<int, std::string>> mvec;
+        for (auto& kv : modCnt) mvec.push_back({kv.second, kv.first});
+        std::sort(mvec.begin(), mvec.end(), [](auto& a, auto& b){ return a.first > b.first; });
+        std::string mstr;
+        for (size_t i = 0; i < mvec.size() && i < 6; ++i) {
+            char b[96];
+            std::snprintf(b, sizeof(b), "%s=%d(%.0f%%) ", mvec[i].second.c_str(), mvec[i].first,
+                          100.0 * mvec[i].first / total);
+            mstr += b;
+        }
+        logLine("  WIN %-24s n=%4d | mods: %s", w.label, total, mstr.c_str());
+
+        std::vector<std::pair<int, uint32_t>> evec;
+        for (auto& kv : eipCnt) evec.push_back({kv.second, kv.first});
+        std::sort(evec.begin(), evec.end(), [](auto& a, auto& b){ return a.first > b.first; });
+        std::string estr;
+        for (size_t i = 0; i < evec.size() && i < 5; ++i) {
+            char b[128];
+            std::snprintf(b, sizeof(b), "%s=%d ", resolve(evec[i].second).c_str(), evec[i].first);
+            estr += b;
+        }
+        logLine("      topEIP: %s", estr.c_str());
+
+        std::vector<std::pair<int, uint32_t>> cvec;
+        for (auto& kv : callerCnt) cvec.push_back({kv.second, kv.first});
+        std::sort(cvec.begin(), cvec.end(), [](auto& a, auto& b){ return a.first > b.first; });
+        std::string cstr;
+        for (size_t i = 0; i < cvec.size() && i < 6; ++i) {
+            char b[128];
+            std::snprintf(b, sizeof(b), "%s=%d ", resolve(cvec[i].second).c_str(), cvec[i].first);
+            cstr += b;
+        }
+        logLine("      topStk: %s", cstr.c_str());
+    }
+}
+
 } // namespace
 
 void LoadProfiler::initAtDirect3DCreate9() {
@@ -415,10 +573,17 @@ void LoadProfiler::initAtDirect3DCreate9() {
 
     const char* env = std::getenv("PRBENCH_LOAD_PROFILE");
     if (!env || std::atoi(env) == 0) return;
+    const char* sampEnv = std::getenv("PRBENCH_LOAD_SAMPLE");
+    g_sampleMode = (sampEnv && std::atoi(sampEnv) != 0);
 
     g_enabled = true;
     g_active = true;
     g_mainTid = GetCurrentThreadId();
+    if (g_sampleMode) {
+        g_samples.reserve(20000);
+        g_mainThread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, g_mainTid);
+        g_samplerStop = false;
+    }
     if (!g_auxCsInit) {
         InitializeCriticalSection(&g_auxCs);
         g_auxCsInit = true;
@@ -449,6 +614,9 @@ void LoadProfiler::initAtDirect3DCreate9() {
     }
 
     installLoadHooks();
+    if (g_sampleMode && g_mainThread) {
+        g_samplerThread = CreateThread(nullptr, 0, &samplerThreadProc, nullptr, 0, nullptr);
+    }
 }
 
 void LoadProfiler::onCreateDevice() {
@@ -474,6 +642,17 @@ void LoadProfiler::onScene3dActive() {
     int64_t now = readQpc();
     g_active = false;
     double totalPostD3dMs = ticksToMs(now - g_d3dCreateQpc);
+
+    if (g_samplerThread) {
+        g_samplerStop = true;
+        WaitForSingleObject(g_samplerThread, 2000);
+        CloseHandle(g_samplerThread);
+        g_samplerThread = nullptr;
+    }
+    if (g_mainThread) {
+        CloseHandle(g_mainThread);
+        g_mainThread = nullptr;
+    }
 
     uninstallLoadHooks();
 
@@ -503,6 +682,9 @@ void LoadProfiler::onScene3dActive() {
         logLine("  %-28s incl=%8.1fms  self=%8.1fms  calls=%7llu  avg=%7.1fus",
             kMeta[r.id].name, r.inclMs, r.selfMs,
             static_cast<unsigned long long>(r.calls), avgUs);
+    }
+    if (g_sampleMode) {
+        dumpSamples();
     }
 }
 
