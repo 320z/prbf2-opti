@@ -40,8 +40,18 @@ std::atomic<bool> g_statsLogged{false};
 std::atomic<uint32_t> g_levelResetCount{0};
 std::atomic<uint32_t> g_deviceResetCount{0};
 
+using FnStateMgrOnLostDevice = void (__attribute__((thiscall)) *)(void* self);
+FnStateMgrOnLostDevice g_origStateMgrOnLostDevice = nullptr;
+
 using FnStateMgrOnResetDevice = void (__attribute__((thiscall)) *)(void* self);
 FnStateMgrOnResetDevice g_origStateMgrOnResetDevice = nullptr;
+
+void __attribute__((thiscall)) hookStateMgrOnLostDevice(void* self) {
+    propti::resetRaShaderCaches();
+    if (g_origStateMgrOnLostDevice) {
+        g_origStateMgrOnLostDevice(self);
+    }
+}
 
 void __attribute__((thiscall)) hookStateMgrOnResetDevice(void* self) {
     propti::notifyDeviceReset();
@@ -104,7 +114,7 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
 #define PR_OPTI_GIT_SHA_STR "unknown"
 #endif
 
-    logLine("loaded: version=%s git=%s enabled=%d crash_dumps=%d allow_unverified=%d cull=%d sim=%d light_fast=%d rashader=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d l9=%d l10=%d l11=%d threads=%d",
+    logLine("loaded: version=%s git=%s enabled=%d crash_dumps=%d allow_unverified=%d cull=%d sim=%d light_fast=%d rashader=%d instancing=%d terrain=%d hud_render=%d mt_cull=%d mt_enq=%d mt_ovl=%d mt_og=%d l1_gsi=%d l2a=%d l2b=%d l2c=%d l5=%d l6=%d l7=%d l8=%d l9=%d l10=%d l11=%d threads=%d",
             PR_OPTI_VERSION_STR,
             PR_OPTI_GIT_SHA_STR,
             g_cfg.enabled ? 1 : 0,
@@ -114,6 +124,7 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
             g_cfg.optSimOpt ? 1 : 0,
             g_cfg.optLightFast ? 1 : 0,
             g_cfg.optRaShader ? 1 : 0,
+            g_cfg.optInstancing ? 1 : 0,
             g_cfg.optTerrain ? 1 : 0,
             g_cfg.optFastHudRender ? 1 : 0,
             g_cfg.mtCullPrep ? 1 : 0,
@@ -222,6 +233,15 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
 bool installStateMgrResetVtableHook(HMODULE rendMod) {
     if (!rendMod) return false;
     auto* rendBase = reinterpret_cast<uint8_t*>(rendMod);
+    void** lostSlot = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnLostDevice);
+    const uintptr_t expectedLost = reinterpret_cast<uintptr_t>(rendBase + proffsets::renddx9::kFn_StateMgr_OnLostDevice);
+    void* origLost = nullptr;
+    if (propti::patchVtableSlotAt(lostSlot, expectedLost,
+                                  reinterpret_cast<const void*>(&hookStateMgrOnLostDevice),
+                                  &origLost, &logLine, "StateManager::onLostDevice")) {
+        g_origStateMgrOnLostDevice = reinterpret_cast<FnStateMgrOnLostDevice>(origLost);
+    }
+
     void** slot = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kVtableSlot_StateMgr_OnResetDevice);
     const uintptr_t expected = reinterpret_cast<uintptr_t>(rendBase + proffsets::renddx9::kFn_StateMgr_OnResetDevice);
     void* orig = nullptr;
@@ -231,7 +251,8 @@ bool installStateMgrResetVtableHook(HMODULE rendMod) {
         return false;
     }
     g_origStateMgrOnResetDevice = reinterpret_cast<FnStateMgrOnResetDevice>(orig);
-    logLine("StateManager::onResetDevice vtable hook installed (slot=%p orig=%p)", slot, orig);
+    logLine("StateManager device lifecycle vtable hooks installed (onLost=%d onReset=1)",
+            g_origStateMgrOnLostDevice ? 1 : 0);
     return true;
 }
 

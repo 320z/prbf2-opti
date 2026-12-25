@@ -14,6 +14,7 @@ pub struct PrOptiConfig {
     pub sim: bool,
     pub light_fast: bool,
     pub rashader: bool,
+    pub instancing: bool,
     pub terrain: bool,
     pub hud_render: bool,
 
@@ -66,6 +67,7 @@ impl PrOptiConfig {
             sim: true,
             light_fast: true,
             rashader: true,
+            instancing: true,
             terrain: true,
             hud_render: true,
             mt_cull: true,
@@ -103,6 +105,7 @@ impl PrOptiConfig {
         c.sim = false;
         c.light_fast = false;
         c.rashader = false;
+        c.instancing = false;
         c.terrain = false;
         c.hud_render = false;
         c
@@ -157,6 +160,7 @@ impl PrOptiConfig {
                 "sim" | "sim_opt" | "w5" => cfg.sim = parse_bool(v),
                 "light_fast" | "1b_light" => cfg.light_fast = parse_bool(v),
                 "rashader" | "1c" => cfg.rashader = parse_bool(v),
+                "instancing" | "hw_instancing" | "1f" => cfg.instancing = parse_bool(v),
                 "terrain" | "terrain_opt" | "w8_terrain" => cfg.terrain = parse_bool(v),
                 "hud_render" | "fast_hud_render" | "w8_hud" => cfg.hud_render = parse_bool(v),
                 "mt_cull" | "2a" => cfg.mt_cull = parse_bool(v),
@@ -204,6 +208,7 @@ impl PrOptiConfig {
         out.push_str(&format!("sim={}\n", b(self.sim)));
         out.push_str(&format!("light_fast={}\n", b(self.light_fast)));
         out.push_str(&format!("rashader={}\n", b(self.rashader)));
+        out.push_str(&format!("instancing={}\n", b(self.instancing)));
         out.push_str(&format!("terrain={}\n", b(self.terrain)));
         out.push_str(&format!("hud_render={}\n\n", b(self.hud_render)));
 
@@ -273,6 +278,7 @@ mod tests {
     #[test]
     fn round_trip_preserves_values_and_extras() {
         let mut cfg = PrOptiConfig::safe_single_thread();
+        cfg.instancing = false;
         cfg.terrain = false;
         cfg.hud_render = false;
         cfg.threads = 6;
@@ -291,6 +297,7 @@ mod tests {
         assert!(!cfg.sim);
         assert!(!cfg.light_fast);
         assert!(!cfg.rashader);
+        assert!(!cfg.instancing);
         assert!(!cfg.terrain);
         assert!(!cfg.hud_render);
         assert!(cfg.fast_archive_index);
@@ -302,10 +309,11 @@ mod tests {
     #[test]
     fn parses_cpp_aliases() {
         let parsed = PrOptiConfig::parse(
-            "\u{FEFF}enable=1 # master switch\n1a=0 ; disable cull\nw8_terrain=0 # off\nfast_hud_render=no ; off\n2b=0\nl2c=yes\nl9=0\nl10=no\nl11=false\nworkers=20\n",
+            "\u{FEFF}enable=1 # master switch\n1a=0 ; disable cull\n1f=0 ; disable instancing\nw8_terrain=0 # off\nfast_hud_render=no ; off\n2b=0\nl2c=yes\nl9=0\nl10=no\nl11=false\nworkers=20\n",
         );
         assert!(parsed.enabled);
         assert!(!parsed.cull);
+        assert!(!parsed.instancing);
         assert!(!parsed.terrain);
         assert!(!parsed.hud_render);
         assert!(!parsed.mt_enqueue);

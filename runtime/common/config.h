@@ -15,6 +15,7 @@ struct Config {
     bool optSimOpt = true;       // Wave 5: flat ObjectMgr::updateObjects + dormant EffectBundle skip + flat PhysicsNodeMgr + fast FrameInterp::update
     bool optLightFast = true;    // Phase 1B: skip gatherLightsForGeometry when visibleLights empty
     bool optRaShader = true;     // Phase 1C: direct D3D9 constant binding bypassing ID3DXEffect
+    bool optInstancing = true;   // Phase 1F: D3D9 SM 3.0 hardware instancing for static/overgrowth buckets
     bool optTerrain = true;      // Wave 8B: Terrain drawDetailPass fast path + Effect::setTechnique cache + param dedup
     bool optFastHudRender = true;// Wave 8C: H1-H4 per-frame Ref2/HudManager/SplitNode/CullNode optimizations
 

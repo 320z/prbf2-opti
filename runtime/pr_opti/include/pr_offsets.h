@@ -661,6 +661,8 @@ constexpr uintptr_t kThunk_D3DXCreateTexFromMem       = 0x1C5194;
 constexpr uintptr_t kFn_GpuInfo_IsNvidia           = 0x0011C0; // 0x100011C0 (cmp dword ptr [ecx+0x558], 0x10de)
 constexpr uintptr_t kPatch_VideoOpt_DynOptCrash    = 0x00FAA0; // 0x1000FAA0 (Unknown DynamicOption value fatal path)
 constexpr uintptr_t kCallSite_AtocVendorCheck1     = 0x023D29; // 0x10023D29 (call 0x100011C0 for Alpha2Mask macro table)
+constexpr uintptr_t kVtableSlot_StateMgr_OnLostDevice  = 0x1DFE98; // holds 0x10026080 = kFn_StateMgr_OnLostDevice
+constexpr uintptr_t kFn_StateMgr_OnLostDevice      = 0x026080; // 0x10026080 (StateManager::onLostDevice)
 constexpr uintptr_t kVtableSlot_StateMgr_OnResetDevice = 0x1DFE9C; // holds 0x10026C20 = kFn_StateMgr_OnResetDevice
 constexpr uintptr_t kFn_StateMgr_OnResetDevice     = 0x026C20; // 0x10026C20 (StateManager::onResetDevice)
 constexpr uintptr_t kFn_StateMgr_RenderStateIssue  = 0x027A40; // 0x10027A40 (RenderStateBlock::issue -> SetRenderState)

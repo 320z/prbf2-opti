@@ -124,6 +124,7 @@ SRCS=(
   "$RT/pr_opti/src/object_drawer_opt.cpp"
   "$RT/pr_opti/src/overgrowth_opt.cpp"
   "$RT/pr_opti/src/overlap_opt.cpp"
+  "$RT/pr_opti/src/ra_instancing.cpp"
   "$RT/pr_opti/src/ra_shader_opt.cpp"
   "$RT/pr_opti/src/sim_opt.cpp"
   "$RT/pr_opti/src/terrain_opt.cpp"

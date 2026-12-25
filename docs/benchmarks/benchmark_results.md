@@ -282,3 +282,20 @@ Measured apples-to-apples with `--fps 60 --opt-dll runtime/build/pr_opti.dll --q
 - **Stage 3 — `OverGrowth` cached fast low-LOD cell builder (`overgrowth_opt.cpp`):**
   - Disassembled `OverGrowthCell::addMesh` (`0x100D2090`), `StaticMesh::getTemplate` (`0x101040D0`), and `OverGrowthBatch` (`0x10219498`) to build a zero-alloc, per-`(geomIdx, submesh)` cached atlas/submesh lookup with SSE2 16-byte vertex packing (parallelized across `g_pool` for `>= 2` dirty cells), partial-range `Lock(0, usedBytes, ..., 0)`, empty-batch lock skip, O(1) patch stamp deduplication, and split `lod[diff/reb/maxReb]` telemetry.
   - Hit rates: **59/61 (`96.7%`)** Omaha (`reb` `0.010 → 0.002 ms/f`, `maxReb` `0.76 → 0.13 ms`), **496/530 (`93.6%`)** Donbas (`reb` `0.082 → 0.017 ms/f`, `cells` `0.134 → 0.069 ms/f`); remaining fallbacks are strictly initial VC7.1 `lowLodInsts` capacity growth (`cap=2`/`34`, `geom=0`, `ovf=0`, `upl=0`).
+
+---
+
+## 10. Phase 1F: D3D9 SM 3.0 Hardware Instancing (`1920×1080`, Wine 11.23 + DXVK 3.2.1, `pr_opti.dll + pr_qol.dll`, 1,800 Frames)
+
+Call-level batched `SetStreamSourceFreq` hardware instancing (`runtime/pr_opti/src/ra_instancing.{h,cpp}` + `ra_shader_opt.cpp`, toggleable via `instancing=1`) targeting opaque `drawWalkNear` `stm*`, `leaf`, `trunkstmdetail`, and `trunkstmbase` shaders with generic `vs_3_0` bytecode rewriting, single `Lock/Unlock` per `drawWalkNear` call, zero pixel-shader patching, and `StateManager::onLostDevice` lifecycle cleanup:
+
+| Map (100p Battle) | Mode | Avg FPS | 1% Low FPS | 0.1% Low FPS | p99 (ms) | CPU Submit (ms) | GPU (ms) | Avg Draw Calls | `drawWalkNear` (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`omaha_beach`** *(AAS 64)* | `instancing=0` | 159.8 | 113.3 | 69.0 | 8.82 | 3.97 | 3.10 | 4,176 | 3,336.2 |
+| | **`instancing=1`** | **173.6 (+8.6%)** | **123.8 (+9.2%)** | **109.3 (+58.5%)** | **8.08 (-8.4%)** | **3.50 (-11.8%)** | **2.59 (-16.4%)** | **1,162 (-72.2%)** | **2,359.0 (-29.3%)** |
+| **`fallujah_west`** *(INS 64)* | `instancing=0` | 194.8 | 134.4 | 74.1 | 7.44 | 3.33 | 2.85 | 3,030 | 3,027.1 |
+| | **`instancing=1`** | **213.0 (+9.4%)** *(217.7 +11.8% V2)* | **149.5 (+11.3%)** | **128.6 (+73.6%)** | **6.69 (-10.1%)** | **2.91 (-12.8%)** | **2.16 (-24.3%)** | **932 (-69.2%)** | **2,252.3 (-25.6%)** |
+| **`donbas`** *(AAS 64)* | `instancing=0` | 317.2 | 199.3 | 167.6 | 5.02 | 1.77 | 1.51 | 1,856 | 1,187.5 |
+| | **`instancing=1`** | **328.3 (+3.5%)** | **210.8 (+5.7%)** | **179.2 (+6.9%)** | **4.74 (-5.4%)** | **1.66 (-6.4%)** | **1.27 (-15.6%)** | **710 (-61.8%)** | **990.1 (-16.6%)** |
+
+- **Visual & Shader Verification:** `MAE = 0.000` (bit-for-bit identical screenshots on both `omaha_beach` and `donbas`), `vsBuilt = 10/14/7`, `vsFail = 0`, `fallbacks = 0`, `constWrites` slashed `-82.9%` to `-84.3%`. Gains above are measured under DXVK (fast lockless CS); native Windows D3D9 drivers with higher per-draw-call CPU overhead benefit even more from the `-62%` to `-72%` draw-call reduction.

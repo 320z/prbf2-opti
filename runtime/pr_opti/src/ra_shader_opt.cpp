@@ -17,6 +17,7 @@
 #include "pr_offsets.h"
 #include "pr_patch.h"
 #include "pr_vc71.h"
+#include "ra_instancing.h"
 #include "timing.h"
 
 namespace propti {
@@ -286,6 +287,51 @@ struct DirectOp {
     char debugName[48]{};      // bounded copy of bp.desc.Name for telemetry
 };
 
+enum class InstPackKind : uint8_t {
+    Mat4T4,       // SSE transpose4x4 -> 4 float4s
+    Mat4T3,       // SSE transpose4x3 -> 3 float4s
+    Mat4Raw4,     // 4 float4s copy
+    Mat4Raw3,     // 3 float4s copy
+    Mat4RowT,     // single transposed column rowIdx -> 1 float4
+    Mat4RowRaw,   // single raw row rowIdx -> 1 float4
+    Vec4,         // 16B copy -> 1 float4
+    FloatSplat,   // {f, f, f, f} -> 1 float4
+    LightPos,     // {f[0], f[1], f[2], 0} -> 1 float4
+    LightDir,     // {f[3], f[4], f[5], 0} -> 1 float4
+    LightColor    // {f[6], f[7], f[8], f[9]} -> 1 float4
+};
+
+struct InstPackStep {
+    InstPackKind kind;
+    uint8_t blockIdx;
+    uint8_t rowIdx;       // for Mat4Row*
+    uint16_t dstFloats;   // float offset into per-instance record
+    uint32_t byteOffset;  // holder offset inside block (+4 is payload)
+};
+
+struct InstVsRegSource {
+    uint16_t vsReg = 0;
+    InstPackKind kind = InstPackKind::Vec4;
+    uint8_t blockIdx = 0;
+    uint8_t rowIdx = 0;
+    uint8_t transpose = 0;
+    uint8_t matCount = 0; // total rows (3 or 4) for Mat4 coalescing
+    uint32_t byteOffset = 0;
+};
+
+struct InstStmWorldPsFixup {
+    bool active = false;
+    uint8_t worldBlockIdx = 0;
+    uint8_t worldPsTranspose = 1;
+    int16_t worldPsReg = -1;
+    uint16_t worldPsCount = 0;
+    uint32_t worldByteOffset = 0;
+    uint8_t lightsBlockIdx = 0;
+    int16_t lightsPsReg = -1;
+    uint16_t lightsPsCount = 0;
+    uint32_t lightsByteOffset = 0;
+};
+
 struct PassPlan {
     RaShaderRaw* shader = nullptr;
     ID3DXEffect* effect = nullptr;
@@ -296,6 +342,15 @@ struct PassPlan {
     std::vector<DirectOp> directConstOps;      // Direct D3D9 instance const/tex ops run AFTER preDrawApply()
     bool hasTemplateBytesOp = false;
     bool hasConstBytesOp = false;
+    bool instanceFallbackOnlyRs = false;       // true iff instanceFallbackOps contains only RenderStateBool/Int ops
+    // Hardware instancing plan (Phase 1F)
+    bool instEligible = false;
+    bool instIsLeaf = false;
+    std::vector<InstVsRegSource> instVsSources;
+    std::vector<DirectOp> instBatchSharedOps;  // Texture, RenderState, and constant PS ops applied once per instanced batch
+    InstStmWorldPsFixup instStmPsFixup;
+    mutable InstancedVsProgram instProg;
+    mutable std::vector<InstPackStep> instPackSteps;
     // Instancing sizing probe metadata (populated only when PR_OPTI_INST_PROBE=1)
     std::string shaderName;
     uint32_t vsVersion = 0;
@@ -878,6 +933,571 @@ void parseLiveShaderCtab(IDirect3DDevice9* dev,
     }
 }
 
+bool g_optInstancing = false;
+bool g_instCapsChecked = false;
+bool g_instCapsOk = false;
+InstDeclCache g_instDeclCache;
+InstanceBufferRing g_instVbRing;
+uint64_t g_statInstShadersBuilt = 0;
+uint64_t g_statInstShadersFailed = 0;
+uint64_t g_statInstBatches = 0;
+uint64_t g_statInstInstances = 0;
+uint64_t g_statInstDrawsSaved = 0;
+uint64_t g_statInstFallbacks = 0;
+
+struct InstSortEntry {
+    uint64_t key;
+    uint32_t origIdx;
+    RenderQueueEntryRaw* e;
+};
+struct InstBucketRange {
+    uint32_t start = 0;
+    uint32_t count = 0;
+    bool eligible = false;
+};
+std::vector<InstSortEntry> g_instBucketBuf;
+std::vector<InstBucketRange> g_instBucketRanges;
+
+void buildInstancingPlan(PassPlan& plan,
+                         const std::string& shaderName,
+                         bool isStmShader,
+                         uint32_t vsVer) {
+    plan.instEligible = false;
+    if (!g_optInstancing || !plan.canBypass || vsVer != 0xFFFE0300u) return;
+    if (!plan.instanceFallbackOps.empty() && !plan.instanceFallbackOnlyRs) return;
+    if (plan.hasConstBytesOp) return;
+
+    const bool isPointLight = (shaderName.find("pointlight") != std::string::npos);
+    const bool isShadowed   = (shaderName.find("shadow") != std::string::npos);
+    if (isPointLight || isShadowed) return;
+
+    const bool isLeaf  = (shaderName == "leaf");
+    const bool isTrunk = (shaderName == "trunkstmdetail" || shaderName == "trunkstmbase");
+    if (!isStmShader && !isLeaf && !isTrunk) return;
+
+    plan.instIsLeaf = isLeaf;
+    plan.instVsSources.clear();
+    plan.instBatchSharedOps.clear();
+    plan.instStmPsFixup = InstStmWorldPsFixup{};
+
+    bool hasWorldPs = false;
+    bool hasLightsPs = false;
+
+    auto addMatVsRegs = [&](uint8_t blk, uint32_t byteOff, int16_t vsReg, uint16_t vsCnt, uint8_t vsTrans) {
+        for (uint16_t r = 0; r < vsCnt; ++r) {
+            InstVsRegSource src{};
+            src.vsReg = static_cast<uint16_t>(vsReg + r);
+            src.kind = vsTrans ? InstPackKind::Mat4RowT : InstPackKind::Mat4RowRaw;
+            src.blockIdx = blk;
+            src.rowIdx = static_cast<uint8_t>(r);
+            src.transpose = vsTrans;
+            src.matCount = static_cast<uint8_t>(vsCnt);
+            src.byteOffset = byteOff;
+            plan.instVsSources.push_back(src);
+        }
+    };
+
+    for (const DirectOp& op : plan.directConstOps) {
+        switch (op.kind) {
+        case HolderKind::FusedMat4Pair: {
+            if (op.vsReg < 0 || op.vsCount == 0 || op.vsCount2 == 0) return;
+            addMatVsRegs(op.blockIdx, op.byteOffset, op.vsReg, op.vsCount, op.vsTranspose);
+            addMatVsRegs(op.blockIdx2, op.byteOffset2,
+                         static_cast<int16_t>(op.vsReg + op.vsCount), op.vsCount2, op.vsTranspose2);
+            if (op.psReg >= 0) {
+                if (!isStmShader || hasWorldPs || op.psCount < 3 || op.psCount > 4) return;
+                hasWorldPs = true;
+                plan.instStmPsFixup.worldBlockIdx = op.blockIdx;
+                plan.instStmPsFixup.worldByteOffset = op.byteOffset;
+                plan.instStmPsFixup.worldPsReg = op.psReg;
+                plan.instStmPsFixup.worldPsCount = op.psCount;
+                plan.instStmPsFixup.worldPsTranspose = op.psTranspose;
+            }
+            if (op.psReg2 >= 0) {
+                if (!isStmShader || hasWorldPs || op.psCount2 < 3 || op.psCount2 > 4) return;
+                hasWorldPs = true;
+                plan.instStmPsFixup.worldBlockIdx = op.blockIdx2;
+                plan.instStmPsFixup.worldByteOffset = op.byteOffset2;
+                plan.instStmPsFixup.worldPsReg = op.psReg2;
+                plan.instStmPsFixup.worldPsCount = op.psCount2;
+                plan.instStmPsFixup.worldPsTranspose = op.psTranspose2;
+            }
+            break;
+        }
+        case HolderKind::Mat4: {
+            if (op.vsReg >= 0 && op.vsCount > 0) {
+                addMatVsRegs(op.blockIdx, op.byteOffset, op.vsReg, op.vsCount, op.vsTranspose);
+            }
+            if (op.psReg >= 0) {
+                if (!isStmShader || hasWorldPs || op.psCount < 3 || op.psCount > 4) return;
+                hasWorldPs = true;
+                plan.instStmPsFixup.worldBlockIdx = op.blockIdx;
+                plan.instStmPsFixup.worldByteOffset = op.byteOffset;
+                plan.instStmPsFixup.worldPsReg = op.psReg;
+                plan.instStmPsFixup.worldPsCount = op.psCount;
+                plan.instStmPsFixup.worldPsTranspose = op.psTranspose;
+            }
+            break;
+        }
+        case HolderKind::Vec4: {
+            if (op.vsReg >= 0 && op.psReg < 0) {
+                InstVsRegSource src{};
+                src.vsReg = static_cast<uint16_t>(op.vsReg);
+                src.kind = InstPackKind::Vec4;
+                src.blockIdx = op.blockIdx;
+                src.byteOffset = op.byteOffset;
+                plan.instVsSources.push_back(src);
+            } else if (op.vsReg < 0 && op.psReg >= 0) {
+                plan.instBatchSharedOps.push_back(op);
+            } else {
+                return;
+            }
+            break;
+        }
+        case HolderKind::Float:
+        case HolderKind::FloatSplat: {
+            if (op.vsReg >= 0 && op.psReg < 0) {
+                InstVsRegSource src{};
+                src.vsReg = static_cast<uint16_t>(op.vsReg);
+                src.kind = InstPackKind::FloatSplat;
+                src.blockIdx = op.blockIdx;
+                src.byteOffset = op.byteOffset;
+                plan.instVsSources.push_back(src);
+            } else if (op.vsReg < 0 && op.psReg >= 0) {
+                plan.instBatchSharedOps.push_back(op);
+            } else {
+                return;
+            }
+            break;
+        }
+        case HolderKind::LightRecordPtr: {
+            if (op.vsReg >= 0) {
+                if (op.vsCount >= 1) {
+                    InstVsRegSource s{};
+                    s.vsReg = static_cast<uint16_t>(op.vsReg + 0);
+                    s.kind = InstPackKind::LightPos;
+                    s.blockIdx = op.blockIdx;
+                    s.byteOffset = op.byteOffset;
+                    plan.instVsSources.push_back(s);
+                }
+                if (op.vsCount >= 2) {
+                    InstVsRegSource s{};
+                    s.vsReg = static_cast<uint16_t>(op.vsReg + 1);
+                    s.kind = InstPackKind::LightDir;
+                    s.blockIdx = op.blockIdx;
+                    s.byteOffset = op.byteOffset;
+                    plan.instVsSources.push_back(s);
+                }
+                if (op.vsCount >= 3) {
+                    InstVsRegSource s{};
+                    s.vsReg = static_cast<uint16_t>(op.vsReg + 2);
+                    s.kind = InstPackKind::LightColor;
+                    s.blockIdx = op.blockIdx;
+                    s.byteOffset = op.byteOffset;
+                    plan.instVsSources.push_back(s);
+                }
+            }
+            if (op.psReg >= 0) {
+                if (isStmShader) {
+                    if (hasLightsPs || op.psCount < 3 || op.psCount > 5) return;
+                    hasLightsPs = true;
+                    plan.instStmPsFixup.lightsBlockIdx = op.blockIdx;
+                    plan.instStmPsFixup.lightsByteOffset = op.byteOffset;
+                    plan.instStmPsFixup.lightsPsReg = op.psReg;
+                    plan.instStmPsFixup.lightsPsCount = op.psCount;
+                } else if (isLeaf) {
+                    // Non-pointlight PS_Leaf only reads Lights[0].color (c2), never object-space pos/dir.
+                    plan.instBatchSharedOps.push_back(op);
+                } else {
+                    return;
+                }
+            }
+            break;
+        }
+        case HolderKind::Texture:
+        case HolderKind::EngineTexture: {
+            plan.instBatchSharedOps.push_back(op);
+            break;
+        }
+        default:
+            return;
+        }
+    }
+
+    if (hasWorldPs != hasLightsPs) return;
+    if (hasWorldPs) {
+        plan.instStmPsFixup.active = true;
+    }
+    if (plan.instVsSources.empty() || plan.instVsSources.size() > 12) return;
+    plan.instEligible = true;
+}
+
+bool ensureInstancedProgram(const PassPlan* plan,
+                            IDirect3DDevice9* dev,
+                            IDirect3DVertexShader9* origVs) {
+    if (plan->instProg.attempted) {
+        return plan->instProg.valid && plan->instProg.origVs == origVs;
+    }
+    if (!g_instCapsChecked) {
+        g_instCapsChecked = true;
+        D3DCAPS9 caps{};
+        if (SUCCEEDED(dev->GetDeviceCaps(&caps))) {
+            g_instCapsOk = ((caps.VertexShaderVersion & 0xFFFFu) >= 0x0300u);
+        }
+    }
+    if (!g_instCapsOk) {
+        plan->instProg.attempted = true;
+        return false;
+    }
+
+    uint16_t cand[16];
+    const size_t nCand = std::min<size_t>(plan->instVsSources.size(), 16u);
+    for (size_t i = 0; i < nCand; ++i) cand[i] = plan->instVsSources[i].vsReg;
+
+    if (!buildInstancedVs(dev, origVs, cand, nCand, plan->instProg)) {
+        ++g_statInstShadersFailed;
+        return false;
+    }
+
+    // Compile coalesced SSE2 pack steps matching plan->instProg.slots
+    plan->instPackSteps.clear();
+    const auto& slots = plan->instProg.slots;
+    const size_t nSlots = slots.size();
+
+    auto findSrc = [&](uint16_t vsReg) -> const InstVsRegSource* {
+        for (const auto& s : plan->instVsSources) {
+            if (s.vsReg == vsReg) return &s;
+        }
+        return nullptr;
+    };
+
+    size_t k = 0;
+    while (k < nSlots) {
+        const InstVsRegSource* s0 = findSrc(slots[k].vsReg);
+        if (!s0) {
+            plan->instProg.release();
+            plan->instProg.attempted = true;
+            ++g_statInstShadersFailed;
+            return false;
+        }
+        // Coalesce contiguous 3- or 4-row Mat4 reads into one SSE2 transpose/copy step
+        if ((s0->kind == InstPackKind::Mat4RowT || s0->kind == InstPackKind::Mat4RowRaw) &&
+            s0->rowIdx == 0 && (s0->matCount == 3 || s0->matCount == 4) &&
+            k + s0->matCount <= nSlots) {
+            bool contiguous = true;
+            for (uint8_t r = 1; r < s0->matCount; ++r) {
+                const InstVsRegSource* sr = findSrc(slots[k + r].vsReg);
+                if (!sr || sr->kind != s0->kind || sr->blockIdx != s0->blockIdx ||
+                    sr->byteOffset != s0->byteOffset || sr->rowIdx != r) {
+                    contiguous = false;
+                    break;
+                }
+            }
+            if (contiguous) {
+                InstPackStep st{};
+                if (s0->kind == InstPackKind::Mat4RowT) {
+                    st.kind = (s0->matCount == 4) ? InstPackKind::Mat4T4 : InstPackKind::Mat4T3;
+                } else {
+                    st.kind = (s0->matCount == 4) ? InstPackKind::Mat4Raw4 : InstPackKind::Mat4Raw3;
+                }
+                st.blockIdx = s0->blockIdx;
+                st.byteOffset = s0->byteOffset;
+                st.dstFloats = static_cast<uint16_t>(k * 4u);
+                plan->instPackSteps.push_back(st);
+                k += s0->matCount;
+                continue;
+            }
+        }
+        InstPackStep st{};
+        st.kind = s0->kind;
+        st.blockIdx = s0->blockIdx;
+        st.rowIdx = s0->rowIdx;
+        st.byteOffset = s0->byteOffset;
+        st.dstFloats = static_cast<uint16_t>(k * 4u);
+        plan->instPackSteps.push_back(st);
+        ++k;
+    }
+
+    ++g_statInstShadersBuilt;
+    return true;
+}
+
+inline uint64_t fnvMixBytes(uint64_t h, const void* ptr, size_t n);
+inline uint64_t fnvMixU64(uint64_t h, uint64_t v);
+inline void transpose4x4(const float src[16], float dst[16]);
+inline void transpose4x3(const float src[16], float dst[12]);
+void executeDirectOps(IDirect3DDevice9* dev,
+                      ID3DXEffect* effect,
+                      RenderQueueEntryRaw* entry,
+                      const std::vector<DirectOp>& ops,
+                      bool hasBytesOp);
+
+inline uint64_t fastMixU64(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 11400714819323198485ULL;
+    return h ^ (h >> 33);
+}
+
+inline uint64_t computeInstBatchKey(const PassPlan* plan,
+                                    RenderQueueEntryRaw* e,
+                                    uint8_t* globalConstBlk) {
+    uint64_t h = 0x9E3779B97F4A7C15ULL;
+    uint8_t* const blocks[5] = {
+        static_cast<uint8_t*>(e->materialParameters),
+        static_cast<uint8_t*>(e->objectParameters),
+        globalConstBlk,
+        e->lighting,
+        e->lightArray
+    };
+
+    for (const DirectOp& op : plan->instanceFallbackOps) {
+        uint8_t* blk = blocks[op.blockIdx];
+        if (!blk) continue;
+        const uint8_t* payload = blk + op.byteOffset + 4;
+        uint64_t v = (op.kind == HolderKind::RenderStateBool)
+            ? ((*payload != 0) ? 1ULL : 0ULL)
+            : static_cast<uint32_t>(*reinterpret_cast<const int32_t*>(payload));
+        h = fastMixU64(h, (static_cast<uint64_t>(op.rsD3dState) << 32) | v);
+    }
+
+    for (const DirectOp& op : plan->instBatchSharedOps) {
+        uint8_t* blk = blocks[op.blockIdx];
+        if (!blk) continue;
+        const uint8_t* payload = blk + op.byteOffset + 4;
+        switch (op.kind) {
+        case HolderKind::Texture: {
+            void* tex = *reinterpret_cast<void* const*>(payload);
+            h = fastMixU64(h, reinterpret_cast<uintptr_t>(tex));
+            break;
+        }
+        case HolderKind::EngineTexture: {
+            const uint8_t* engTex = *reinterpret_cast<const uint8_t* const*>(payload);
+            void* tex = engTex ? *reinterpret_cast<void* const*>(engTex + 0x08) : nullptr;
+            h = fastMixU64(h, reinterpret_cast<uintptr_t>(tex));
+            break;
+        }
+        case HolderKind::Vec4: {
+            uint64_t lo, hi;
+            std::memcpy(&lo, payload, 8);
+            std::memcpy(&hi, payload + 8, 8);
+            h = fastMixU64(fastMixU64(h, lo), hi);
+            break;
+        }
+        case HolderKind::Float:
+        case HolderKind::FloatSplat: {
+            uint32_t v;
+            std::memcpy(&v, payload, 4);
+            h = fastMixU64(h, v);
+            break;
+        }
+        case HolderKind::LightRecordPtr: {
+            const float* f = *reinterpret_cast<const float* const*>(payload);
+            if (f) {
+                uint64_t lo, hi;
+                std::memcpy(&lo, f + 6, 8);
+                std::memcpy(&hi, f + 8, 8);
+                h = fastMixU64(fastMixU64(h, lo), hi);
+            } else {
+                h = fastMixU64(h, 0ULL);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    if (plan->instStmPsFixup.active) {
+        uint8_t* blk = blocks[plan->instStmPsFixup.lightsBlockIdx];
+        if (blk) {
+            const float* f = *reinterpret_cast<const float* const*>(blk + plan->instStmPsFixup.lightsByteOffset + 4);
+            if (f) {
+                uint64_t lo, hi;
+                std::memcpy(&lo, f + 6, 8);
+                std::memcpy(&hi, f + 8, 8);
+                h = fastMixU64(fastMixU64(h, lo), hi);
+            } else {
+                h = fastMixU64(h, 0ULL);
+            }
+        }
+    }
+    return h;
+}
+
+inline void uploadInstBatchSharedState(IDirect3DDevice9* dev,
+                                       ID3DXEffect* eff,
+                                       const PassPlan* plan,
+                                       RenderQueueEntryRaw* e,
+                                       bool& ioWorldPsUploaded,
+                                       bool& ioLightsPsUploaded,
+                                       uint32_t ioLastSunColor[4]) {
+    if (!plan->instBatchSharedOps.empty()) {
+        executeDirectOps(dev, eff, e, plan->instBatchSharedOps, false);
+    }
+    if (plan->instStmPsFixup.active) {
+        const auto& fx = plan->instStmPsFixup;
+        if (!ioWorldPsUploaded) {
+            alignas(16) static constexpr float kIdentity4x4[16] = {
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 1.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 1.0f
+            };
+            dev->SetPixelShaderConstantF(static_cast<UINT>(fx.worldPsReg), kIdentity4x4, fx.worldPsCount);
+            ++g_statConstWrites;
+            ioWorldPsUploaded = true;
+        }
+
+        uint8_t* const blocks[5] = {
+            static_cast<uint8_t*>(e->materialParameters),
+            static_cast<uint8_t*>(e->objectParameters),
+            g_raShaderConstantsPtr ? static_cast<uint8_t*>(*g_raShaderConstantsPtr) : nullptr,
+            e->lighting,
+            e->lightArray
+        };
+        uint8_t* wBlk = blocks[fx.worldBlockIdx];
+        uint8_t* lBlk = blocks[fx.lightsBlockIdx];
+        if (wBlk && lBlk) {
+            const float* f = *reinterpret_cast<const float* const*>(lBlk + fx.lightsByteOffset + 4);
+            if (f) {
+                const uint32_t* cb = reinterpret_cast<const uint32_t*>(f + 6);
+                const bool sameColor = ioLightsPsUploaded &&
+                    (((cb[0] ^ ioLastSunColor[0]) | (cb[1] ^ ioLastSunColor[1]) |
+                      (cb[2] ^ ioLastSunColor[2]) | (cb[3] ^ ioLastSunColor[3])) == 0u);
+                if (!sameColor) {
+                    const float* m = reinterpret_cast<const float*>(wBlk + fx.worldByteOffset + 4);
+                    const float dx = f[3], dy = f[4], dz = f[5];
+                    float wx, wy, wz;
+                    if (fx.worldPsTranspose) {
+                        wx = dx * m[0] + dy * m[4] + dz * m[8];
+                        wy = dx * m[1] + dy * m[5] + dz * m[9];
+                        wz = dx * m[2] + dy * m[6] + dz * m[10];
+                    } else {
+                        wx = dx * m[0] + dy * m[1] + dz * m[2];
+                        wy = dx * m[4] + dy * m[5] + dz * m[6];
+                        wz = dx * m[8] + dy * m[9] + dz * m[10];
+                    }
+                    alignas(16) float lregs[5][4] = {};
+                    lregs[1][0] = wx;   lregs[1][1] = wy;   lregs[1][2] = wz;   lregs[1][3] = 0.0f;
+                    lregs[2][0] = f[6]; lregs[2][1] = f[7]; lregs[2][2] = f[8]; lregs[2][3] = f[9];
+                    if (fx.lightsPsCount >= 4) {
+                        lregs[3][0] = f[10]; lregs[3][1] = f[11]; lregs[3][2] = f[12]; lregs[3][3] = f[13];
+                    }
+                    if (fx.lightsPsCount >= 5) {
+                        lregs[4][0] = f[14];
+                    }
+                    dev->SetPixelShaderConstantF(static_cast<UINT>(fx.lightsPsReg), &lregs[0][0], fx.lightsPsCount);
+                    ++g_statConstWrites;
+                    ioLastSunColor[0] = cb[0]; ioLastSunColor[1] = cb[1];
+                    ioLastSunColor[2] = cb[2]; ioLastSunColor[3] = cb[3];
+                    ioLightsPsUploaded = true;
+                    g_lastDirectLightsRegs = 0; // Synthetic world-space sun dir
+                } else {
+                    ++g_statConstSkipped;
+                }
+            }
+        }
+    }
+}
+
+inline void packInstancesToVb(float* dstBase,
+                              uint32_t strideFloats,
+                              const std::vector<InstPackStep>& steps,
+                              const InstSortEntry* entries,
+                              uint32_t count) {
+    const InstPackStep* stepArr = steps.data();
+    const size_t nSteps = steps.size();
+    uint8_t* const globalConstBlk = g_raShaderConstantsPtr ? static_cast<uint8_t*>(*g_raShaderConstantsPtr) : nullptr;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        if (i + 2u < count) {
+            RenderQueueEntryRaw* ne = entries[i + 2u].e;
+            __builtin_prefetch(ne, 0, 1);
+            if (ne->objectParameters) __builtin_prefetch(ne->objectParameters, 0, 1);
+        }
+        RenderQueueEntryRaw* e = entries[i].e;
+        uint8_t* const blocks[5] = {
+            static_cast<uint8_t*>(e->materialParameters),
+            static_cast<uint8_t*>(e->objectParameters),
+            globalConstBlk,
+            e->lighting,
+            e->lightArray
+        };
+        float* const out = dstBase + static_cast<size_t>(i) * strideFloats;
+
+        for (size_t s = 0; s < nSteps; ++s) {
+            const InstPackStep& st = stepArr[s];
+            uint8_t* blk = blocks[st.blockIdx];
+            float* dst = out + st.dstFloats;
+            if (!blk) {
+                std::memset(dst, 0, 16);
+                continue;
+            }
+            const uint8_t* payload = blk + st.byteOffset + 4;
+            switch (st.kind) {
+            case InstPackKind::Mat4T4: {
+                transpose4x4(reinterpret_cast<const float*>(payload), dst);
+                break;
+            }
+            case InstPackKind::Mat4T3: {
+                transpose4x3(reinterpret_cast<const float*>(payload), dst);
+                break;
+            }
+            case InstPackKind::Mat4Raw4: {
+                const float* m = reinterpret_cast<const float*>(payload);
+                _mm_storeu_ps(dst + 0,  _mm_loadu_ps(m + 0));
+                _mm_storeu_ps(dst + 4,  _mm_loadu_ps(m + 4));
+                _mm_storeu_ps(dst + 8,  _mm_loadu_ps(m + 8));
+                _mm_storeu_ps(dst + 12, _mm_loadu_ps(m + 12));
+                break;
+            }
+            case InstPackKind::Mat4Raw3: {
+                const float* m = reinterpret_cast<const float*>(payload);
+                _mm_storeu_ps(dst + 0, _mm_loadu_ps(m + 0));
+                _mm_storeu_ps(dst + 4, _mm_loadu_ps(m + 4));
+                _mm_storeu_ps(dst + 8, _mm_loadu_ps(m + 8));
+                break;
+            }
+            case InstPackKind::Mat4RowT: {
+                const float* m = reinterpret_cast<const float*>(payload);
+                const uint8_t r = st.rowIdx;
+                _mm_storeu_ps(dst, _mm_set_ps(m[r + 12], m[r + 8], m[r + 4], m[r]));
+                break;
+            }
+            case InstPackKind::Mat4RowRaw: {
+                const float* m = reinterpret_cast<const float*>(payload) + static_cast<size_t>(st.rowIdx) * 4u;
+                _mm_storeu_ps(dst, _mm_loadu_ps(m));
+                break;
+            }
+            case InstPackKind::Vec4: {
+                _mm_storeu_ps(dst, _mm_loadu_ps(reinterpret_cast<const float*>(payload)));
+                break;
+            }
+            case InstPackKind::FloatSplat: {
+                const float v = *reinterpret_cast<const float*>(payload);
+                _mm_storeu_ps(dst, _mm_set1_ps(v));
+                break;
+            }
+            case InstPackKind::LightPos: {
+                const float* f = *reinterpret_cast<const float* const*>(payload);
+                _mm_storeu_ps(dst, f ? _mm_set_ps(0.0f, f[2], f[1], f[0]) : _mm_setzero_ps());
+                break;
+            }
+            case InstPackKind::LightDir: {
+                const float* f = *reinterpret_cast<const float* const*>(payload);
+                _mm_storeu_ps(dst, f ? _mm_set_ps(0.0f, f[5], f[4], f[3]) : _mm_setzero_ps());
+                break;
+            }
+            case InstPackKind::LightColor: {
+                const float* f = *reinterpret_cast<const float* const*>(payload);
+                _mm_storeu_ps(dst, f ? _mm_loadu_ps(f + 6) : _mm_setzero_ps());
+                break;
+            }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Opt-in Hardware Instancing Sizing Probe (PR_OPTI_INST_PROBE=1)
 // ---------------------------------------------------------------------------
@@ -1381,6 +2001,14 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
             for (const auto& op : plan.directConstOps) {
                 if (op.kind == HolderKind::Bytes) { plan.hasConstBytesOp = true; break; }
             }
+            plan.instanceFallbackOnlyRs = !plan.instanceFallbackOps.empty();
+            for (const auto& op : plan.instanceFallbackOps) {
+                if (op.kind != HolderKind::RenderStateBool && op.kind != HolderKind::RenderStateInt) {
+                    plan.instanceFallbackOnlyRs = false;
+                    break;
+                }
+            }
+            buildInstancingPlan(plan, shaderName, isStmShader, vsVer);
             if (g_instProbeEnabled) {
                 std::string s;
                 auto appendOps = [&](const std::vector<DirectOp>& ops, const char* prefix) {
@@ -2397,27 +3025,337 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
         (g_stateManagerPtr && *g_stateManagerPtr && g_stateMgrPreDraw &&
          canUseFastRaSlots(*reinterpret_cast<void***>(shader), shader));
 
+    // Phase 1F V2: Call-level batched hardware instancing (1 VB Lock/Unlock, 1 SetVertexShader,
+    // deduped VDecl / StreamSourceFreq / World_PS / Lights_PS across ALL buckets in this drawWalkNear call).
+    bool callInstActive = false;
+    bool bucket0PreApplied = false;
+    const PassPlan* callPlan = nullptr;
+    IDirect3DVertexShader9* callOrigVs = nullptr;
+    uint32_t callVbBaseOffset = 0;
+
+    if (g_optInstancing && fastRaSlotsOk && !g_instProbeEnabled && count > numBuckets && numBuckets > 0) {
+        const MatBucket& b0 = g_walkNearBuckets[0];
+        void* mat0 = b0.material;
+        void** mat0Vtbl = *reinterpret_cast<void***>(mat0);
+        if (reinterpret_cast<FnApplyStreams>(mat0Vtbl[0x04 / 4])(mat0, shader) != 0) {
+            bucket0PreApplied = true;
+            g_materialStateDirty = true;
+            g_cachedMat.material = nullptr;
+            RenderQueueEntryRaw* fe0 = items[b0.head];
+            shVtbl = *reinterpret_cast<void***>(shader);
+            reinterpret_cast<FnApplyTemplate>(shVtbl[0x14 / 4])(shader, fe0);
+
+            const PassPlan* plan0 = g_activePlan;
+            if (plan0 && plan0->canBypass && plan0->shader == shader && plan0->instEligible &&
+                (plan0->instanceFallbackOps.empty() || plan0->instanceFallbackOnlyRs)) {
+                auto* smBase = static_cast<uint8_t*>(*g_stateManagerPtr);
+                IDirect3DVertexShader9* origVs = *reinterpret_cast<IDirect3DVertexShader9**>(smBase + 0x1E80);
+                IDirect3DDevice9* const dev = shader->device;
+                if (origVs && ensureInstancedProgram(plan0, dev, origVs)) {
+                    // Pre-scan all buckets into one flat array so we do ONE VB Lock/Unlock for the whole call.
+                    g_instBucketBuf.clear();
+                    g_instBucketRanges.resize(numBuckets);
+                    uint32_t multiInstBuckets = 0;
+                    uint8_t* const globalConstBlk =
+                        g_raShaderConstantsPtr ? static_cast<uint8_t*>(*g_raShaderConstantsPtr) : nullptr;
+
+                    for (uint32_t b = 0; b < numBuckets; ++b) {
+                        const uint32_t startOff = static_cast<uint32_t>(g_instBucketBuf.size());
+                        bool clipOrTail = false;
+                        uint32_t ord = 0;
+                        uint64_t k0 = 0;
+                        bool allSameKey = true;
+
+                        for (uint32_t k = g_walkNearBuckets[b].head; k != 0xFFFFFFFFu; ) {
+                            const uint32_t nk = nextArr[k];
+                            if (nk != 0xFFFFFFFFu) {
+                                RenderQueueEntryRaw* ne = items[nk];
+                                __builtin_prefetch(ne, 0, 1);
+                                if (ne->objectParameters) __builtin_prefetch(ne->objectParameters, 0, 1);
+                            }
+                            RenderQueueEntryRaw* e = items[k];
+                            if (!e->clipPlanes.empty() || e->tail10C != 0) {
+                                clipOrTail = true;
+                                break;
+                            }
+                            const uint64_t key = computeInstBatchKey(plan0, e, globalConstBlk);
+                            if (ord == 0) k0 = key;
+                            else if (key != k0) allSameKey = false;
+                            g_instBucketBuf.push_back(InstSortEntry{key, ord++, e});
+                            k = nk;
+                        }
+
+                        if (clipOrTail || ord == 0) {
+                            g_instBucketBuf.resize(startOff);
+                            g_instBucketRanges[b] = InstBucketRange{startOff, 0, false};
+                        } else {
+                            if (!allSameKey && ord >= 2u) {
+                                std::sort(g_instBucketBuf.begin() + startOff,
+                                          g_instBucketBuf.begin() + startOff + ord,
+                                          [](const InstSortEntry& a, const InstSortEntry& c) {
+                                              if (a.key != c.key) return a.key < c.key;
+                                              return a.origIdx < c.origIdx;
+                                          });
+                            }
+                            if (ord >= 2u) ++multiInstBuckets;
+                            g_instBucketRanges[b] = InstBucketRange{startOff, ord, true};
+                        }
+                    }
+
+                    const uint32_t totalPacked = static_cast<uint32_t>(g_instBucketBuf.size());
+                    if (multiInstBuckets > 0 && totalPacked > 0) {
+                        const uint32_t strideBytes = plan0->instProg.strideBytes;
+                        const uint32_t totalBytes = totalPacked * strideBytes;
+                        void* mapped = g_instVbRing.map(dev, totalBytes, callVbBaseOffset);
+                        if (mapped) {
+                            packInstancesToVb(static_cast<float*>(mapped), strideBytes / 4u,
+                                              plan0->instPackSteps, g_instBucketBuf.data(), totalPacked);
+                            g_instVbRing.unmap();
+                            callInstActive = true;
+                            callPlan = plan0;
+                            callOrigVs = origVs;
+                        } else {
+                            ++g_statInstFallbacks;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Bucket 0 stream-bind failed; let normal loop handle failedBucket = 0
+            bucket0PreApplied = false;
+        }
+    }
+
     uint32_t failedBucket = numBuckets;
-    for (uint32_t b = 0; b < numBuckets; ++b) {
+    if (callInstActive) {
+        IDirect3DDevice9* const dev = shader->device;
+        ID3DXEffect* const eff = shader->effect;
+        auto* const smBase = static_cast<uint8_t*>(*g_stateManagerPtr);
+        const uint32_t strideBytes = callPlan->instProg.strideBytes;
+
+        bool instVsBound = false;
+        IDirect3DVertexDeclaration9* lastBoundInstDecl = nullptr;
+        IDirect3DVertexDeclaration9* lastOrigDecl = nullptr;
+        uint8_t activeInstStream = 0xFF;
+        uint32_t lastFreq0 = 0;
+        bool stmWorldPsUploaded = false;
+        bool stmLightsPsUploaded = false;
+        uint32_t lastSunColor[4] = {};
+        bool clipCleared = false;
+
+        auto restoreInstState = [&]() {
+            if (!instVsBound) return;
+            if (lastFreq0 != 0) {
+                dev->SetStreamSourceFreq(0, 1u);
+                lastFreq0 = 0;
+            }
+            if (activeInstStream != 0xFF) {
+                dev->SetStreamSourceFreq(activeInstStream, 1u);
+                dev->SetStreamSource(activeInstStream, nullptr, 0, 0);
+                activeInstStream = 0xFF;
+            }
+            if (lastOrigDecl) {
+                dev->SetVertexDeclaration(lastOrigDecl);
+            }
+            dev->SetVertexShader(callOrigVs);
+            instVsBound = false;
+            lastBoundInstDecl = nullptr;
+        };
+
+        for (uint32_t b = 0; b < numBuckets; ++b) {
+            const MatBucket& bucket = g_walkNearBuckets[b];
+            void* mat = bucket.material;
+            void** matVtbl = *reinterpret_cast<void***>(mat);
+            RenderQueueEntryRaw* firstEntry = items[bucket.head];
+
+            if (b > 0) {
+                const bool applied = reinterpret_cast<FnApplyStreams>(matVtbl[0x04 / 4])(mat, shader) != 0;
+                if (!applied) {
+                    restoreInstState();
+                    failedBucket = b;
+                    break;
+                }
+                g_materialStateDirty = true;
+                g_cachedMat.material = nullptr;
+                shVtbl = *reinterpret_cast<void***>(shader);
+                reinterpret_cast<FnApplyTemplate>(shVtbl[0x14 / 4])(shader, firstEntry);
+            }
+
+            const InstBucketRange& range = g_instBucketRanges[b];
+            MaterialDipParams dip{};
+            if (!fetchMaterialDip(mat, matVtbl, dip)) continue;
+
+            if (range.eligible && g_activePlan == callPlan) {
+                IDirect3DVertexDeclaration9* origDecl =
+                    *reinterpret_cast<IDirect3DVertexDeclaration9**>(smBase + 0x1E78);
+                uint8_t instStream = 0;
+                IDirect3DVertexDeclaration9* instDecl = origDecl
+                    ? g_instDeclCache.getOrCreate(dev, origDecl, callPlan->instProg, instStream)
+                    : nullptr;
+
+                if (instDecl) {
+                    if (!clipCleared) {
+                        applyClipPlanes(dev, g_instBucketBuf[range.start].e);
+                        clipCleared = true;
+                    }
+                    // If instStream changed, clear old stream freq & source BEFORE preDrawApply binds new streams.
+                    if (activeInstStream != 0xFF && activeInstStream != instStream) {
+                        dev->SetStreamSourceFreq(activeInstStream, 1u);
+                        dev->SetStreamSource(activeInstStream, nullptr, 0, 0);
+                        activeInstStream = 0xFF;
+                    }
+
+                    RenderQueueEntryRaw* rep0 = g_instBucketBuf[range.start].e;
+                    if (!callPlan->instanceFallbackOps.empty()) {
+                        executeDirectOps(dev, eff, rep0, callPlan->instanceFallbackOps);
+                    }
+                    // Suppress redundant StateManager::SetVertexDeclaration(origDecl) and SetVertexShader(origVs).
+                    *reinterpret_cast<uint32_t*>(smBase + 0x1E7C) = 0u;
+                    *reinterpret_cast<uint32_t*>(smBase + 0x1E84) = 0u;
+                    flushPreDrawApply(*g_stateManagerPtr, eff);
+
+                    if (g_templateDirectDirty) {
+                        if (!callPlan->directTemplateOps.empty()) {
+                            executeDirectOps(dev, eff, rep0, callPlan->directTemplateOps, callPlan->hasTemplateBytesOp);
+                        }
+                        g_templateDirectDirty = false;
+                    }
+
+                    lastOrigDecl = origDecl;
+                    if (!instVsBound) {
+                        dev->SetVertexShader(callPlan->instProg.instVs);
+                        instVsBound = true;
+                    }
+                    if (instDecl != lastBoundInstDecl) {
+                        dev->SetVertexDeclaration(instDecl);
+                        lastBoundInstDecl = instDecl;
+                    }
+                    if (activeInstStream != instStream) {
+                        dev->SetStreamSourceFreq(instStream, D3DSTREAMSOURCE_INSTANCEDATA | 1u);
+                        activeInstStream = instStream;
+                    }
+
+                    const uint32_t rangeEnd = range.start + range.count;
+                    uint32_t runStart = range.start;
+                    while (runStart < rangeEnd) {
+                        uint32_t runEnd = runStart + 1;
+                        const uint64_t rKey = g_instBucketBuf[runStart].key;
+                        while (runEnd < rangeEnd && g_instBucketBuf[runEnd].key == rKey) ++runEnd;
+                        const uint32_t runLen = runEnd - runStart;
+                        RenderQueueEntryRaw* rep = g_instBucketBuf[runStart].e;
+
+                        if (runStart > range.start && !callPlan->instanceFallbackOps.empty()) {
+                            executeDirectOps(dev, eff, rep, callPlan->instanceFallbackOps);
+                            if (g_materialStateDirty) {
+                                *reinterpret_cast<uint32_t*>(smBase + 0x1E7C) = 0u;
+                                flushPreDrawApply(*g_stateManagerPtr, eff);
+                            }
+                        }
+
+                        uploadInstBatchSharedState(dev, eff, callPlan, rep,
+                                                   stmWorldPsUploaded, stmLightsPsUploaded, lastSunColor);
+
+                        dev->SetStreamSource(instStream, g_instVbRing.vb,
+                                             callVbBaseOffset + runStart * strideBytes, strideBytes);
+                        if (runLen != lastFreq0) {
+                            dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | runLen);
+                            lastFreq0 = runLen;
+                        }
+                        dev->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
+                                                  static_cast<UINT>(dip.minIndex),
+                                                  static_cast<UINT>(dip.numVertices),
+                                                  static_cast<UINT>(dip.startIndexBase),
+                                                  static_cast<UINT>(dip.primitiveCount));
+                        ++g_statInstBatches;
+                        g_statInstInstances += runLen;
+                        if (runLen > 1u) g_statInstDrawsSaved += (runLen - 1u);
+                        runStart = runEnd;
+                    }
+
+                    g_statBypassInstance += range.count;
+                    if (range.count > 1u) {
+                        g_statPreDrawSkipped += (range.count - 1u);
+                        g_statCommitSkipped  += (range.count - 1u);
+                    }
+                    continue;
+                }
+            }
+
+            // Rare ineligible bucket (e.g. clipPlanes / tail10C / decl miss): restore and run normal fast loop
+            restoreInstState();
+            stmWorldPsUploaded = false;
+            stmLightsPsUploaded = false;
+            clipCleared = false;
+            uint32_t idx = bucket.head;
+            uint64_t bucketCount = 0;
+            const PassPlan* plan = g_activePlan;
+            if (plan && plan->canBypass && plan->shader == shader &&
+                (plan->instanceFallbackOps.empty() || plan->instanceFallbackOnlyRs)) {
+                while (idx != 0xFFFFFFFFu) {
+                    const uint32_t nextIdx = nextArr[idx];
+                    RenderQueueEntryRaw* e = items[idx];
+                    applyClipPlanes(dev, e);
+                    if (!plan->instanceFallbackOps.empty()) {
+                        executeDirectOps(dev, eff, e, plan->instanceFallbackOps);
+                    }
+                    if (bucketCount == 0 || g_materialStateDirty) {
+                        flushPreDrawApply(*g_stateManagerPtr, eff);
+                    }
+                    if (g_templateDirectDirty) {
+                        if (!plan->directTemplateOps.empty()) {
+                            executeDirectOps(dev, eff, e, plan->directTemplateOps, plan->hasTemplateBytesOp);
+                        }
+                        g_templateDirectDirty = false;
+                    }
+                    executeDirectOps(dev, eff, e, plan->directConstOps, plan->hasConstBytesOp);
+                    const int startIndex = dip.startIndexBase + static_cast<int>(e->tail10C);
+                    dev->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
+                                              static_cast<UINT>(dip.minIndex), static_cast<UINT>(dip.numVertices),
+                                              static_cast<UINT>(startIndex), static_cast<UINT>(dip.primitiveCount));
+                    ++bucketCount;
+                    idx = nextIdx;
+                }
+                g_statBypassInstance += bucketCount;
+                if (bucketCount > 1) {
+                    g_statPreDrawSkipped += (bucketCount - 1);
+                    g_statCommitSkipped  += (bucketCount - 1);
+                }
+            } else {
+                g_inWalkNearBucket = true;
+                while (idx != 0xFFFFFFFFu) {
+                    RenderQueueEntryRaw* e = items[idx];
+                    reinterpret_cast<FnApplyInstance>(shVtbl[0x10 / 4])(shader, e);
+                    reinterpret_cast<FnDraw>(shVtbl[0x18 / 4])(shader, e);
+                    idx = nextArr[idx];
+                }
+                g_inWalkNearBucket = false;
+                g_cachedMat.material = nullptr;
+            }
+        }
+
+        restoreInstState();
+    } else for (uint32_t b = 0; b < numBuckets; ++b) {
         const MatBucket& bucket = g_walkNearBuckets[b];
         void* mat = bucket.material;
         void** matVtbl = *reinterpret_cast<void***>(mat);
-        const bool applied = reinterpret_cast<FnApplyStreams>(matVtbl[0x04 / 4])(mat, shader) != 0;
-        if (!applied) {
-            // Ultra-rare stream-bind failure: end pass and let retail drawWalkNear handle remaining buckets.
-            failedBucket = b;
-            break;
-        }
-        g_materialStateDirty = true;
-        g_cachedMat.material = nullptr;
         RenderQueueEntryRaw* firstEntry = items[bucket.head];
-        shVtbl = *reinterpret_cast<void***>(shader);
-        reinterpret_cast<FnApplyTemplate>(shVtbl[0x14 / 4])(shader, firstEntry);
+        if (!(b == 0 && bucket0PreApplied)) {
+            const bool applied = reinterpret_cast<FnApplyStreams>(matVtbl[0x04 / 4])(mat, shader) != 0;
+            if (!applied) {
+                // Ultra-rare stream-bind failure: end pass and let retail drawWalkNear handle remaining buckets.
+                failedBucket = b;
+                break;
+            }
+            g_materialStateDirty = true;
+            g_cachedMat.material = nullptr;
+            shVtbl = *reinterpret_cast<void***>(shader);
+            reinterpret_cast<FnApplyTemplate>(shVtbl[0x14 / 4])(shader, firstEntry);
+        }
 
         const PassPlan* plan = g_activePlan;
         const bool canFastLoop =
             (fastRaSlotsOk && plan && plan->canBypass && plan->shader == shader &&
-             plan->instanceFallbackOps.empty());
+             (plan->instanceFallbackOps.empty() || plan->instanceFallbackOnlyRs));
 
         if (canFastLoop) {
             // Fetch material DIP parameters ONCE for the entire bucket
@@ -2429,10 +3367,21 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
             uint32_t idx = bucket.head;
             uint64_t bucketCount = 0;
 
+            if (__builtin_expect(g_instProbeEnabled, 0)) {
+                if (!plan->instanceFallbackOps.empty()) {
+                    executeDirectOps(dev, eff, firstEntry, plan->instanceFallbackOps);
+                }
+                flushPreDrawApply(*g_stateManagerPtr, eff);
+                probeAnalyzeWalkNearBucket(plan, dev, items, nextArr, bucket.head, dip.primitiveCount);
+            }
+
             // Entry 0: flush StateManager::preDrawApply (skipping CommitChanges if !g_effectDirty) + template ops
             {
                 RenderQueueEntryRaw* e = firstEntry;
                 applyClipPlanes(dev, e);
+                if (!plan->instanceFallbackOps.empty()) {
+                    executeDirectOps(dev, eff, e, plan->instanceFallbackOps);
+                }
                 flushPreDrawApply(*g_stateManagerPtr, eff);
 
                 if (g_templateDirectDirty) {
@@ -2447,9 +3396,6 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
                 dev->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
                                           static_cast<UINT>(dip.minIndex), static_cast<UINT>(dip.numVertices),
                                           static_cast<UINT>(startIndex), static_cast<UINT>(dip.primitiveCount));
-                if (__builtin_expect(g_instProbeEnabled, 0)) {
-                    probeAnalyzeWalkNearBucket(plan, dev, items, nextArr, bucket.head, dip.primitiveCount);
-                }
                 ++bucketCount;
                 idx = nextArr[idx];
             }
@@ -2464,6 +3410,12 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
                     if (ne->objectParameters) __builtin_prefetch(ne->objectParameters, 0, 1);
                 }
                 applyClipPlanes(dev, e);
+                if (!plan->instanceFallbackOps.empty()) {
+                    executeDirectOps(dev, eff, e, plan->instanceFallbackOps);
+                    if (g_materialStateDirty) {
+                        flushPreDrawApply(*g_stateManagerPtr, eff);
+                    }
+                }
                 executeDirectOps(dev, eff, e, plan->directConstOps, plan->hasConstBytesOp);
 
                 const int startIndex = dip.startIndexBase + static_cast<int>(e->tail10C);
@@ -2932,6 +3884,8 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
         g_origDrawWalkDefault = reinterpret_cast<FnDrawWalkDefault>(origWalkDef);
     }
 
+    g_optInstancing = cfg.optInstancing;
+
     char probeEnv[16] = {};
     if (GetEnvironmentVariableA("PR_OPTI_INST_PROBE", probeEnv, sizeof(probeEnv)) > 0 &&
         probeEnv[0] == '1') {
@@ -2939,14 +3893,20 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     }
 
     if (logFn) {
-        logFn("RaShader Phase 1C/1D/1E hooks installed: %d/5 vtable slots, walkNear=%d walkDef=%d instProbe=%d",
-              ok, okWalk ? 1 : 0, okDef ? 1 : 0, g_instProbeEnabled ? 1 : 0);
+        logFn("RaShader Phase 1C/1D/1E/1F hooks installed: %d/5 vtable slots, walkNear=%d walkDef=%d instancing=%d instProbe=%d",
+              ok, okWalk ? 1 : 0, okDef ? 1 : 0, g_optInstancing ? 1 : 0, g_instProbeEnabled ? 1 : 0);
     }
     return ok == 5;
 }
 
 void resetRaShaderCaches() {
+    for (auto& kv : g_planCache) {
+        kv.second.instProg.release();
+    }
     g_planCache.clear();
+    g_instDeclCache.releaseAll();
+    g_instVbRing.release();
+    g_instCapsChecked = false;
     g_activePlan = nullptr;
     g_pendingShader = nullptr;
     g_cachedMat = CachedMaterialDip{};
@@ -2994,6 +3954,17 @@ void logRaShaderStats(LogFn logFn) {
               static_cast<double>(g_statWalkDefEntries) / static_cast<double>(g_statWalkDefCalls),
               static_cast<double>(g_statWalkDefShaderSwitches) / static_cast<double>(g_statWalkDefCalls),
               static_cast<double>(g_ticksWalkDef) * tickToMs);
+    }
+    if (g_statInstShadersBuilt > 0 || g_statInstShadersFailed > 0 || g_statInstBatches > 0) {
+        logFn("RaShader Phase 1F instancing stats: vsBuilt=%llu vsFail=%llu batches=%llu instances=%llu drawsSaved=%llu fallbacks=%llu vbLocks=%llu vbDiscards=%llu",
+              static_cast<unsigned long long>(g_statInstShadersBuilt),
+              static_cast<unsigned long long>(g_statInstShadersFailed),
+              static_cast<unsigned long long>(g_statInstBatches),
+              static_cast<unsigned long long>(g_statInstInstances),
+              static_cast<unsigned long long>(g_statInstDrawsSaved),
+              static_cast<unsigned long long>(g_statInstFallbacks),
+              static_cast<unsigned long long>(g_instVbRing.locks),
+              static_cast<unsigned long long>(g_instVbRing.discards));
     }
     if (!g_compiledPlanSummary.empty()) {
         std::string line = "RaShader plans:";

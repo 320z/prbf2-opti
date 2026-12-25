@@ -1600,6 +1600,14 @@ impl ManagerApp {
                     row_spacer(ui);
                     changed |= setting_toggle(
                         ui,
+                        &mut self.ini_cfg.instancing,
+                        "D3D9 SM 3.0 hardware instancing (StaticMesh & OverGrowth)",
+                        "Collapses repeated opaque static/foliage draws into single instanced draw calls (-62% to -72% DCs).",
+                        "instancing",
+                    );
+                    row_spacer(ui);
+                    changed |= setting_toggle(
+                        ui,
                         &mut self.ini_cfg.terrain,
                         "Terrain drawDetailPass & effect param dedup",
                         "Caches terrain effect techniques and deduplicates redundant parameter uploads.",

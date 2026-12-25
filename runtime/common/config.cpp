@@ -43,6 +43,7 @@ void applyKeyValue(Config& cfg, const std::string& rawKey, const std::string& ra
     else if (k == "sim" || k == "sim_opt" || k == "w5") cfg.optSimOpt = parseBool(v);
     else if (k == "light_fast" || k == "1b_light") cfg.optLightFast = parseBool(v);
     else if (k == "rashader" || k == "1c") cfg.optRaShader = parseBool(v);
+    else if (k == "instancing" || k == "hw_instancing" || k == "1f") cfg.optInstancing = parseBool(v);
     else if (k == "terrain" || k == "terrain_opt" || k == "w8_terrain") cfg.optTerrain = parseBool(v);
     else if (k == "hud_render" || k == "fast_hud_render" || k == "w8_hud") cfg.optFastHudRender = parseBool(v);
     else if (k == "mt_cull" || k == "2a") cfg.mtCullPrep = parseBool(v);
