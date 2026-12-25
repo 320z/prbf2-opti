@@ -57,6 +57,7 @@ using FnUdpSocketCreate = bool(__thiscall*)(void* thisPtr, bool blocking);
 using FnUdpSocketConnect = bool(__thiscall*)(void* thisPtr, const void* peerAddr, bool blocking);
 using FnSoldierSetPredState = void(__thiscall*)(void* thisPtr, void* soldier,
                                                 const void* update1, const void* update2, float fraction);
+using FnSoldierPredict = void(__thiscall*)(void* netObjThis, float now);
 using FnSoldierVoid = void(__thiscall*)(void* soldier);
 using FnRotBundlePredict = void(__thiscall*)(void* netObjThis, float now);
 using FnRotBundleSetState = void(__thiscall*)(void* bundle);
@@ -65,6 +66,7 @@ FnSetConnectionType g_origSetConnType = nullptr;
 FnUdpSocketCreate g_origUdpCreate = nullptr;
 FnUdpSocketConnect g_origUdpConnect = nullptr;
 FnSoldierSetPredState g_origSoldierSetPred = nullptr;
+FnSoldierPredict g_origSoldierPredict = nullptr;
 FnSoldierVoid g_fnSoldierUpdateTrans = nullptr;
 FnSoldierVoid g_fnSoldierUpdateCam = nullptr;
 FnRotBundlePredict g_origRotBundlePredict = nullptr;
@@ -98,6 +100,8 @@ std::atomic<uint32_t> g_qosFailures{0};
 std::atomic<uint32_t> g_tosTaggedSockets{0};
 std::atomic<uint64_t> g_remoteSoldierInterps{0};
 std::atomic<uint64_t> g_remoteSoldierSeamWraps{0};
+std::atomic<uint64_t> g_remoteSoldierExtraps{0};
+std::atomic<uint64_t> g_remoteSoldierSinkClamps{0};
 std::atomic<uint64_t> g_remoteTurretInterps{0};
 std::atomic<uint64_t> g_remoteTurretExtraps{0};
 std::atomic<uint64_t> g_remoteTurretSeamWraps{0};
@@ -593,6 +597,65 @@ void __fastcall hookRotBundlePredict(void* netObjThis, void* /*edx*/, float now)
     g_fnRotBundleSetState(bundle);
 }
 
+// SoldierNetworkable::predict (0x0062D130, thisPtr = INetworkableObject* at +0x3C):
+// On the server, SoldierPhysicsNode integrates gravity into m_positionalSpeed.y (~-0.324 m/s)
+// before SoldierResponsePhysics puts the canceling upward impulse into m_localLinearSpeed.y
+// (folded in next tick and omitted from ghost updates). When a remote soldier stands still and
+// stops triggering updates (stateMask == 0), predict() enters extrapolation and slides them down
+// into the floor at ~32 cm/s until extrapMs expires and snaps them back up to newest->absoluteTrans.
+// Clamping newest->positionalSpeed.y to >= 0 while grounded (UPDATE+0x98 responseByteFA != 0)
+// during extrapolation prevents floor sinking without affecting jumping, falling, or netcode.
+void __fastcall hookSoldierPredict(void* netObjThis, void* /*edx*/, float now) {
+    if (!g_origSoldierPredict) return;
+    if (!netObjThis || !g_exeBase || !std::isfinite(now)) {
+        g_origSoldierPredict(netObjThis, now);
+        return;
+    }
+
+    auto* edi = static_cast<uint8_t*>(netObjThis);
+    // Verified retail offsets relative to INetworkableObject* (0x0062D137..0x0062D26E):
+    //   -0x20 m_forceFullUpdate, -0x14 m_head, +0x18 m_updates (stride 0xA0)
+    if (*(edi - 0x20) != 0) {
+        g_origSoldierPredict(netObjThis, now);
+        return;
+    }
+
+    const uint32_t head = *reinterpret_cast<const uint32_t*>(edi - 0x14);
+    uint8_t* updates = *reinterpret_cast<uint8_t**>(edi + 0x18);
+    uint8_t* netMgr = *reinterpret_cast<uint8_t**>(g_exeBase + proffsets::exe::kGlobal_NetworkManager);
+    if (!updates || head >= 4u || !netMgr) {
+        g_origSoldierPredict(netObjThis, now);
+        return;
+    }
+
+    uint8_t* newest = updates + static_cast<size_t>(head) * 0xA0u;
+    const float newestTime = *reinterpret_cast<const float*>(newest + 0x00);
+    const float interpMs = static_cast<float>(*reinterpret_cast<const uint32_t*>(
+        netMgr + proffsets::exe::kNetMgr_InterpTimeOff));
+    const float extrapMs = static_cast<float>(*reinterpret_cast<const uint32_t*>(
+        netMgr + proffsets::exe::kNetMgr_ExtrapTimeOff));
+
+    const float predictTime = now - interpMs;
+    if (std::isfinite(predictTime) && std::isfinite(newestTime) && predictTime > newestTime) {
+        const float over = predictTime - newestTime;
+        if (std::isfinite(over) && over <= extrapMs) {
+            g_remoteSoldierExtraps.fetch_add(1, std::memory_order_relaxed);
+            const uint8_t grounded = *(newest + 0x98); // responseByteFA
+            float* pVy = reinterpret_cast<float*>(newest + 0x18); // positionalSpeed.y
+            const float savedVy = *pVy;
+            if (grounded != 0 && std::isfinite(savedVy) && savedVy < 0.0f) {
+                *pVy = 0.0f;
+                g_origSoldierPredict(netObjThis, now);
+                *pVy = savedVy;
+                g_remoteSoldierSinkClamps.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+
+    g_origSoldierPredict(netObjThis, now);
+}
+
 // SoldierNetworkable::setPredictedState (0x0062CF90): retail overwrites remote soldier facing and
 // look angles with un-interpolated update2 values and re-runs updateTransformation, snapping remote
 // infantry at 20 Hz and discarding smooth yaw (while predict() also lacked 360-deg angle wrap).
@@ -716,6 +779,18 @@ void installNetQol(uintptr_t exeBase, const QolConfig& cfg, LogFn logFn) {
         } else {
             if (logFn) logFn("fix_remote_soldier_interp: prologue mismatch at %p", target);
         }
+
+        // SoldierNetworkable::predict (0x0062D130): 55 8B EC 83 EC 74
+        static const uint8_t kSoldierPredExpected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x74};
+        void* predTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_SoldierNet_Predict);
+        void* predTramp = installDetour(predTarget, reinterpret_cast<const void*>(&hookSoldierPredict),
+                                        kSoldierPredExpected, sizeof(kSoldierPredExpected),
+                                        reinterpret_cast<void**>(&g_origSoldierPredict));
+        if (predTramp) {
+            if (logFn) logFn("fix_remote_soldier_sink: installed at %p", predTarget);
+        } else {
+            if (logFn) logFn("fix_remote_soldier_sink: prologue mismatch at %p", predTarget);
+        }
     }
 
     if (cfg.fixRemoteTurretInterp) {
@@ -777,7 +852,7 @@ void shutdownNetQol(bool underLoaderLock) {
 
 void logNetQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("net_stats: setConnectionType_calls=%u last_type=%d interp=%ums extrap=%ums tuned_sockets=%u qos_flows=%u qos_failures=%u tos_tagged=%u remote_soldier_interps=%llu soldier_wraps=%llu remote_turret_interps=%llu turret_extraps=%llu turret_wraps=%llu",
+    logFn("net_stats: setConnectionType_calls=%u last_type=%d interp=%ums extrap=%ums tuned_sockets=%u qos_flows=%u qos_failures=%u tos_tagged=%u remote_soldier_interps=%llu soldier_wraps=%llu soldier_extraps=%llu soldier_sink_clamps=%llu remote_turret_interps=%llu turret_extraps=%llu turret_wraps=%llu",
           g_setConnCalls.load(std::memory_order_relaxed),
           g_lastAppliedType.load(std::memory_order_relaxed),
           g_lastAppliedInterp.load(std::memory_order_relaxed),
@@ -788,6 +863,8 @@ void logNetQolStats(LogFn logFn) {
           g_tosTaggedSockets.load(std::memory_order_relaxed),
           static_cast<unsigned long long>(g_remoteSoldierInterps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_remoteSoldierSeamWraps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_remoteSoldierExtraps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_remoteSoldierSinkClamps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_remoteTurretInterps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_remoteTurretExtraps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_remoteTurretSeamWraps.load(std::memory_order_relaxed)));

@@ -368,6 +368,7 @@ constexpr uintptr_t kFn_UDPSocket_Connect          = 0x2AD5C0; // 0x006AD5C0 (__
 constexpr uintptr_t kFn_PlayerAction_Set           = 0x1BC890; // 0x005BC890 (__thiscall void(PlayerAction*, const PlayerInput&))
 constexpr uintptr_t kCallSite_SampleInput_ActSet   = 0x1C0361; // 0x005C0361 (call 0x005BC890 in GameClient::sampleInput)
 constexpr uintptr_t kFn_SoldierNet_SetPredState    = 0x22CF90; // 0x0062CF90 (__thiscall void(this, Soldier*, UPDATE*, UPDATE*, float))
+constexpr uintptr_t kFn_SoldierNet_Predict         = 0x22D130; // 0x0062D130 (__thiscall void(INetworkableObject*, float now))
 constexpr uintptr_t kFn_Soldier_UpdateTransform    = 0x1A7410; // 0x005A7410 (__thiscall void(Soldier*))
 constexpr uintptr_t kFn_Soldier_UpdateCamTransform = 0x1A8630; // 0x005A8630 (__thiscall void(Soldier*))
 constexpr uintptr_t kFn_RotBundleNet_Predict       = 0x231C80; // 0x00631C80 (__thiscall void(INetworkableObject*, float now))
