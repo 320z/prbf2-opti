@@ -74,6 +74,8 @@ static_assert(offsetof(RenderQueueEntryRaw, materialParameters) == 0x004, "mater
 static_assert(offsetof(RenderQueueEntryRaw, clipPlanes) == 0x104, "clipPlanes offset");
 static_assert(offsetof(RenderQueueEntryRaw, objectParameters) == 0x118, "objectParameters offset");
 static_assert(offsetof(RenderQueueEntryRaw, lightArray) == 0x11C, "lightArray offset");
+static_assert(sizeof(RenderQueueEntryRaw) == proffsets::renddx9::kRqEntry_ShaderOff,
+              "RenderQueueEntryRaw size must match kRqEntry_ShaderOff (+0x138)");
 
 // ---------------------------------------------------------------------------
 // Direct-binding ops (hot 32B DirectOp + cold parallel DirectOpMeta)

@@ -88,7 +88,7 @@ void snapshotWindManager(FrameSnapshot& snap, void* windMgr) {
 } // namespace
 
 void snapshotDynamicLights(FrameSnapshot& snap, uint8_t* lightMgr, bool& outNoDynamicLights) {
-    const auto& visibleLights = cfieldAt<VC71Vector<void*>>(lightMgr, 0x1D0);
+    const auto& visibleLights = cfieldAt<VC71Vector<void*>>(lightMgr, proffsets::renddx9::kLightMgr_VisibleLightsOff);
     snap.dynLightCount = 0u;
     snap.forceAllDynamicLights = false;
     if (!visibleLights.empty()) {
@@ -223,8 +223,8 @@ bool captureFrameSnapshot(FrameSnapshot& snap,
     snap.skmQualityMasksFirst = g_skinnedMeshQualityMasks ? g_skinnedMeshQualityMasks->first : nullptr;
     snap.skmQualityMasksCount = g_skinnedMeshQualityMasks ? static_cast<uint32_t>(g_skinnedMeshQualityMasks->size()) : 0u;
     snap.lightMgr = lightMgr;
-    snap.fnSampleShadow = reinterpret_cast<FnSampleShadowMap>(vtblOf(lightMgr)[0x2C4 / 4]);
-    snap.fnSampleShadowIO = reinterpret_cast<FnSampleShadowMap>(vtblOf(lightMgr)[0x2C8 / 4]);
+    snap.fnSampleShadow = reinterpret_cast<FnSampleShadowMap>(vtblOf(lightMgr)[proffsets::renddx9::kSlot_LightMgr_SampleShadow]);
+    snap.fnSampleShadowIO = reinterpret_cast<FnSampleShadowMap>(vtblOf(lightMgr)[proffsets::renddx9::kSlot_LightMgr_SampleShadowIO]);
 
     // Resolve local player's 1P vehicle root once per frame
     snap.localPlayer1PRoot = nullptr;

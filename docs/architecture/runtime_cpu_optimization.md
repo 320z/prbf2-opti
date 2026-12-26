@@ -146,6 +146,20 @@ AsyncLane:     [BfSound::update ------------------------------------------------
 
 ---
 
-## 6. Configuration (`pr_opti.ini`) & OpenBF2 Porting
+## 6. Tracks 1–4 Refactor, Untouched Hot-Paths & Modular TU Layout
 
-All passes are individually toggleable via `pr_opti.ini` (matching [`runtime/common/config.h`](../../runtime/common/config.h)) or `PR_OPTI_FLAGS` (e.g. `cull=1,sim=1,rashader=1,mt_cull=1,mt_enq=1,mt_ovl=1,mt_og=1,threads=4`), and `L1`–`L8` load-time optimizations are documented in [load_time_optimization.md](load_time_optimization.md). For direct C++ source integration into OpenBF2, see [`runtime/openbf2/README.md`](../../runtime/openbf2/README.md).
+Following Phase E (`24acdfa`), Tracks 1–4 landed correctness fixes, untouched runtime FPS wins, culling/enqueue/OverGrowth SSE2 polish, load-time wins, and clean TU modularization (`ad7f66f`, `d92e41a`, `b9ebb7d`, `a446a09`, plus Phase 4C):
+- **Track 1 (Correctness & Footprint):** `d3d9.dll` shrunk **`288 KB → 52 KB`** (dropped `libstdc++`, explicit default visibility on `.def` exports); fixed `ra_instancing.cpp` fallback-RS state & `InstanceBufferRing::map` order; pointer-stable flat `PassPlanCache` + 1-slot MRU; `ThreadPool` worker TID array (no static TLS) & `needed`-capped wakeups; complete map-transition resets; `pr_vc71.h` region-cached `walkVc71Tree`; `pr_patch.h` `ScopedProtect` + `writeRel32Instr`; `sim_opt` O(1) LIFO flat physics nodes; `interp_skel` 1-`sin` slerp & SSE2 compare; tear-free atomic `overlap_opt` shutdown stats.
+- **Track 2 (Zero-Light `soundLane` Gate & `gatherLightsForSphere` Short-Circuit):** Verified against retail `RendDX9.dll` (`0x100f3ff0`, vtable `0x21AAF0` slot 7) that `PSM::onPathDraw` has zero `ObjectManager` references outside `gatherLightsForSphere`, which exits immediately when `visibleLights` (`+0x1D4 == +0x1D8`) is empty. Bypassing the `soundLane` wait and short-circuiting empty-light sphere queries slashed **`ParticleMgr::draw` by `-30%` to `-42%`** across all 3 hotzone maps (`drawBypass=6087–6405`, `sphereSkips=37.8K–66.1K`).
+- **Track 3 (Culling, Enqueue, OverGrowth & Instancing):** Parallelized `cullerB` (`od_grid_cull.cpp`, 128-entry chunks), `_mm_prefetch` on `FlatBinLeaf` & `enqueueStaticMeshBatchImpl`, 4-wide SoA SSE2 occluders (`OccluderPlaneSoA4`, kept naturally aligned for 32-bit `std::vector` with `_mm_loadu_ps` + exact NaN-preserving `_mm_cmpnle_ps`), 64 B-aligned `g_hiddenFlags`, `FlatPtrMap` replacing `std::unordered_map`, dual-grain SkinnedMesh/StaticMesh enqueue, hoisted object-space frustum planes, fused `OverGrowth` cell loops with 96 B dual-cache-line prefetch & SSE2 `packFastRebuildJob`, and growable power-of-2 `RaShader` material hash table (kept singleton instancing active to avoid extra shader switches).
+- **Track 4C (Shared Helpers & Modular Splits):** Consolidated `nextPow2(n, minCap)`, `fnv1a64`, `ieqLit` into `pr_vc71.h`; `LightManager` offsets into `pr_offsets.h`; `InterpEntryRaw`, `FrameInterpRaw`, `fieldAt`/`cfieldAt`, `getRootParentInline`, `getObjAbsPosFast` into `pr_engine_abi.h`; `<d3d9.h>` `D3DRS_*` enums in `ra_shader_opt.cpp`/`ra_ctab_plan.cpp`; `ThrottleCache` in `anim_lod_opt.cpp`; and split oversized TUs cleanly:
+  - `sim_opt.cpp` → `sim_opt_internal.h`, `sim_phys_nodes.cpp`, `sim_interp_snap.cpp`
+  - `interp_skel_opt.cpp` → `interp_skel_internal.h`, `frame_interp_opt.cpp`, `skel_anim_opt.cpp`
+  - `load_opt.cpp` → `fx_cache.{h,cpp}` + `load_opt.cpp`
+  - `tex_prefetch_opt.cpp` → `prefetch_mem_stream.{h,cpp}`, `prefetch_zip.{h,cpp}` + `tex_prefetch_opt.cpp`
+
+---
+
+## 7. Configuration (`pr_opti.ini`) & OpenBF2 Porting
+
+All passes are individually toggleable via `pr_opti.ini` (matching [`runtime/common/config.h`](../../runtime/common/config.h)) or `PR_OPTI_FLAGS` (e.g. `cull=1,sim=1,rashader=1,mt_cull=1,mt_enq=1,mt_ovl=1,mt_og=1,threads=4`), and `L1`–`L11` load-time optimizations are documented in [load_time_optimization.md](load_time_optimization.md). For direct C++ source integration into OpenBF2, see [`runtime/openbf2/README.md`](../../runtime/openbf2/README.md).

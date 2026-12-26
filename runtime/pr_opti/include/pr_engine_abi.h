@@ -93,4 +93,49 @@ struct VC71SetNode {
 static_assert(offsetof(VC71SetNode, value) == 0x0C, "VC71SetNode::value offset");
 static_assert(offsetof(VC71SetNode, isNil) == 0x11, "VC71SetNode::isNil offset");
 
+// Retail BF2FrameInterpolator ABI (shared between sim_interp_snap.cpp and frame_interp_opt.cpp).
+struct InterpEntryRaw {
+    void* object;
+    Mat4 transform;
+};
+static_assert(sizeof(InterpEntryRaw) == 68, "BF2FrameInterpolator::Entry is 68 bytes");
+
+struct FrameInterpRaw {
+    uint8_t enabled;                         // +0x00
+    uint8_t pad01[3];
+    int32_t ticks;                           // +0x04
+    float fraction;                          // +0x08
+    VC71Vector<void*> objects;               // +0x0C
+    VC71Vector<InterpEntryRaw> entries;      // +0x1C
+};
+static_assert(offsetof(FrameInterpRaw, entries) == 0x1C, "FrameInterpRaw::entries offset");
+
+// Shared raw-offset field accessors & Object hierarchy/position inline helpers.
+template <typename T>
+inline T& fieldAt(void* base, uintptr_t off) noexcept {
+    return *reinterpret_cast<T*>(static_cast<uint8_t*>(base) + off);
+}
+
+template <typename T>
+inline const T& cfieldAt(const void* base, uintptr_t off) noexcept {
+    return *reinterpret_cast<const T*>(static_cast<const uint8_t*>(base) + off);
+}
+
+inline void* getRootParentInline(void* obj) noexcept {
+    while (obj) {
+        void* parent = cfieldAt<void*>(obj, 0x28);
+        if (!parent) break;
+        obj = parent;
+    }
+    return obj;
+}
+
+inline const Vec3& getObjAbsPosFast(void* obj, uint32_t flags, const void* expectedFn) {
+    if ((flags & 0x00080000u) == 0u && expectedFn && vtblOf(obj)[0x68 / 4] == expectedFn) {
+        return cfieldAt<Vec3>(obj, 0xB8);
+    }
+    using FnGetPos = const Vec3& (__attribute__((thiscall)) *)(void*);
+    return reinterpret_cast<FnGetPos>(vtblOf(obj)[0x68 / 4])(obj);
+}
+
 } // namespace propti

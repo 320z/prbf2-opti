@@ -13,6 +13,47 @@ namespace propti::frame {
 
 namespace {
 
+template <typename Slot, size_t Sets, size_t Ways, uint32_t KeyShift = 0u>
+struct ThrottleCache {
+    static_assert((Sets & (Sets - 1u)) == 0u, "Sets must be a power of 2");
+    static_assert(Sets > 0u && Ways > 0u, "Sets and Ways must be positive");
+    static constexpr uint32_t kHashShift = []() constexpr noexcept -> uint32_t {
+        uint32_t bits = 0u;
+        for (size_t s = Sets; s > 1u; s >>= 1u) ++bits;
+        return 32u - bits;
+    }();
+
+    Slot slots[Sets * Ways]{};
+
+    template <typename KeyPtr, KeyPtr Slot::*KeyMember>
+    inline Slot& lookup(KeyPtr key, uint32_t frame) noexcept {
+        const uint32_t setIdx =
+            ((static_cast<uint32_t>(reinterpret_cast<uintptr_t>(key) >> KeyShift) * 2654435761u) >> kHashShift) &
+            static_cast<uint32_t>(Sets - 1u);
+        Slot* base = &slots[setIdx * Ways];
+        uint32_t victim = 0u;
+        uint32_t oldestAge = 0u;
+        for (uint32_t w = 0u; w < Ways; ++w) {
+            if (base[w].*KeyMember == key) return base[w];
+            if (base[w].*KeyMember == nullptr) {
+                victim = w;
+                oldestAge = 0xFFFFFFFFu;
+            } else if (oldestAge != 0xFFFFFFFFu) {
+                const uint32_t age = frame - base[w].seenFrame;
+                if (age >= oldestAge) {
+                    oldestAge = age;
+                    victim = w;
+                }
+            }
+        }
+        return base[victim];
+    }
+
+    inline void reset() noexcept {
+        std::fill(std::begin(slots), std::end(slots), Slot{});
+    }
+};
+
 // ---------------------------------------------------------------------------
 // 6. Wave 3C: Distance & visibility-adaptive Soldier::updateAnimationSystems
 // ---------------------------------------------------------------------------
@@ -31,9 +72,7 @@ struct SoldierFrameAnimSlot {
     uint32_t seenFrame = 0;
     float accumDt = 0.0f;
 };
-constexpr uint32_t kSoldierFrameAnimSets = 64u;
-constexpr uint32_t kSoldierFrameAnimWays = 4u;
-SoldierFrameAnimSlot g_soldierFrameAnimCache[kSoldierFrameAnimSets * kSoldierFrameAnimWays];
+ThrottleCache<SoldierFrameAnimSlot, 64u, 4u, 0u> g_soldierFrameAnimCache;
 
 uint32_t g_soldFrameAnimCachedVisFrame = 0xFFFFFFFFu;
 void* g_soldFrameAnimLocalSoldier = nullptr;
@@ -46,24 +85,7 @@ uint64_t g_statSoldAnimSkip = 0;
 uint64_t g_statSoldAnimRagSkip = 0;
 
 inline SoldierFrameAnimSlot& lookupSoldierFrameAnimSlot(void* obj, uint32_t frame) {
-    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(obj) * 2654435761u) >> 26) & (kSoldierFrameAnimSets - 1u);
-    SoldierFrameAnimSlot* base = &g_soldierFrameAnimCache[setIdx * kSoldierFrameAnimWays];
-    uint32_t victim = 0u;
-    uint32_t oldestAge = 0u;
-    for (uint32_t w = 0u; w < kSoldierFrameAnimWays; ++w) {
-        if (base[w].soldier == obj) return base[w];
-        if (base[w].soldier == nullptr) {
-            victim = w;
-            oldestAge = 0xFFFFFFFFu;
-        } else if (oldestAge != 0xFFFFFFFFu) {
-            const uint32_t age = frame - base[w].seenFrame;
-            if (age >= oldestAge) {
-                oldestAge = age;
-                victim = w;
-            }
-        }
-    }
-    return base[victim];
+    return g_soldierFrameAnimCache.lookup<void*, &SoldierFrameAnimSlot::soldier>(obj, frame);
 }
 
 // ---------------------------------------------------------------------------
@@ -100,29 +122,10 @@ struct RagThrottleSlot {
     uint32_t seenFrame = 0;
     float accumDt = 0.0f;
 };
-constexpr uint32_t kRagThrottleSets = 64u;
-constexpr uint32_t kRagThrottleWays = 4u;
-RagThrottleSlot g_ragThrottleCache[kRagThrottleSets * kRagThrottleWays];
+ThrottleCache<RagThrottleSlot, 64u, 4u, 4u> g_ragThrottleCache;
 
 inline RagThrottleSlot& lookupRagThrottleSlot(uint8_t* rag, uint32_t frame) {
-    const uint32_t setIdx = ((static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rag) >> 4) * 2654435761u) >> 26) & (kRagThrottleSets - 1u);
-    RagThrottleSlot* base = &g_ragThrottleCache[setIdx * kRagThrottleWays];
-    uint32_t victim = 0u;
-    uint32_t oldestAge = 0u;
-    for (uint32_t w = 0u; w < kRagThrottleWays; ++w) {
-        if (base[w].rag == rag) return base[w];
-        if (base[w].rag == nullptr) {
-            victim = w;
-            oldestAge = 0xFFFFFFFFu;
-        } else if (oldestAge != 0xFFFFFFFFu) {
-            const uint32_t age = frame - base[w].seenFrame;
-            if (age >= oldestAge) {
-                oldestAge = age;
-                victim = w;
-            }
-        }
-    }
-    return base[victim];
+    return g_ragThrottleCache.lookup<uint8_t*, &RagThrottleSlot::rag>(rag, frame);
 }
 
 using FnRagDollUpdate    = const Vec3& (__attribute__((thiscall)) *)(void*, float);
@@ -459,8 +462,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
 }
 
 void resetAnimLodCaches() {
-    std::fill(std::begin(g_soldierFrameAnimCache), std::end(g_soldierFrameAnimCache), SoldierFrameAnimSlot{});
-    std::fill(std::begin(g_ragThrottleCache), std::end(g_ragThrottleCache), RagThrottleSlot{});
+    g_soldierFrameAnimCache.reset();
+    g_ragThrottleCache.reset();
     g_soldFrameAnimCachedVisFrame = 0xFFFFFFFFu;
     g_soldFrameAnimLocalSoldier = nullptr;
 }

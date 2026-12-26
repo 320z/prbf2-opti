@@ -425,12 +425,6 @@ bool normalizeVirtualPath(const char* raw, size_t len, NormPathBuf& out, bool& c
     return w > 0u;
 }
 
-size_t nextPow2(size_t n) noexcept {
-    size_t p = 1u;
-    while (p < n) p <<= 1u;
-    return p;
-}
-
 void growSnapshotTable(ArchiveSnapshot& snap) {
     const size_t newCap = snap.slots.empty() ? 16384u : (snap.slots.size() * 2u);
     snap.slots.assign(newCap, ArchiveHashSlot{});

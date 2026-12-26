@@ -321,3 +321,31 @@ Call-level batched `SetStreamSourceFreq` hardware instancing (`runtime/pr_opti/s
 | | **`ref_phaseE_ascheberg_r2`** | **276.4 (+1.1%)** | 110.3 | 97.4 | **3.618 (-1.0%)** | **2.229 (-1.7%)** | 2.192 | **991.5 (-4.8%)** | 0.551 / **0.239 / 0.119** | 7,289 | 21.82 |
 
 - **Notes:** A mid-session host clock/power-state shift at `04:44:00` lifted both baseline and candidate FPS by ~35%; baseline DLLs (`70ef48b`) were rebuilt and re-run in the same clock state (`ab_base_*`) for strict apples-to-apples comparison. Screenshot parity verified on matching-state `ref_phaseE_*` runs (`MAE`: Fallujah `0.000/0.000/0.157`, Vadso `0.002/0.001/0.001`, Ascheberg `0.004/0.089/0.044`); `L7v2` `fail=0` on all runs (Ascheberg waits `85 → 45`). Tests: `cargo test` **15/15**, `offline/tests` **49/49 (18 skipped)**.
+
+---
+
+## 12. Tracks 1–4 Optimization, Untouched Hot-Paths & Modularization (`24acdfa` → `p4_*`, 3-Map Hotzones)
+
+All runs below share the **same-session `powersave` clock baseline** (`ctrl_e_*` built from `24acdfa` in `/tmp/wt_phaseE`), run with `--no-overlay --cpu-profile --load-profile`, `1920×1080`, `1,800` frames, Wine 11.23 + DXVK 3.2.1.
+
+| Map (Hotzone) | Phase | Avg FPS | 1% Low | 0.1% Low | p99 (ms) | CPU Submit (ms) | GPU (ms) | Avg DC | Warm Load (s) | `L11` (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`fallujah_west`** *(INS 64)* | `ctrl_e` *(24acdfa)* | 171.7 | 113.4 | 88.2 | 8.82 | 3.62 | 2.75 | 930 | 20.88 | 876.0 |
+| | `p1` *(Track 1)* | 170.4 | 107.4 | 62.9 | 9.31 | 3.67 | 2.74 | 930 | 21.15 | 871.7 |
+| | `p2` *(Track 2)* | 176.5 | 130.8 | 96.7 | 7.65 | 3.47 | 2.55 | 930 | 20.92 | 879.7 |
+| | `p34b` *(Track 3+4A)* | 170.3 | 120.5 | 73.3 | 8.30 | 3.64 | 2.70 | 929 | 19.97 | 3.8 |
+| | **`p4` *(Final + 4C)*** | **170.5 (-0.7%)** | **122.7 (+8.2%)** | **97.1 (+10.1%)** | **8.15 (-7.5%)** | **3.62** | **2.67 (-2.9%)** | 933 | **19.98 (-0.90 s)** | **3.7 (237×)** |
+| **`vadso_city`** *(CQ 64)* | `ctrl_e` *(24acdfa)* | 189.0 | 120.1 | 82.2 | 8.32 | 2.96 | 2.30 | 844 | 22.53 | 843.7 |
+| | `p1` *(Track 1)* | 191.1 | 123.5 | 83.5 | 8.10 | 2.96 | 2.29 | 846 | 22.17 | 847.8 |
+| | `p2` *(Track 2)* | 193.9 | 140.0 | 89.0 | 7.14 | 2.86 | 2.19 | 846 | 21.98 | 848.1 |
+| | `p34b` *(Track 3+4A)* | 192.1 | 134.5 | 121.3 | 7.44 | 2.92 | 2.22 | 847 | 23.34* | 4.9 |
+| | **`p4` *(Final + 4C)*** | **190.5 (+0.8%)** | **135.0 (+12.3%)** | **117.7 (+43.3%)** | **7.41 (-11.0%)** | **2.92 (-1.3%)** | **2.24 (-2.8%)** | 846 | **21.26 (-1.27 s)** | **3.8 (222×)** |
+| **`ascheberg`** *(CQ 32)* | `ctrl_e` *(24acdfa)* | 184.3 | 94.8 | 81.8 | 10.55 | 3.20 | 3.10 | 492 | 23.58 | 870.1 |
+| | `p1` *(Track 1)* | 190.9 | 96.6 | 85.8 | 10.36 | 3.13 | 3.07 | 492 | 23.22 | 877.0 |
+| | `p2` *(Track 2)* | 196.5 | 101.9 | 84.4 | 9.82 | 2.83 | 2.72 | 492 | 23.27 | 880.5 |
+| | `p34b` *(Track 3+4A)* | 200.5 | 106.5 | 85.9 | 9.39 | 2.77 | 2.75 | 492 | 22.37 | 3.8 |
+| | **`p4` *(Final + 4C)*** | **198.1 (+7.5%)** | **104.3 (+10.1%)** | **92.3 (+12.8%)** | **9.58 (-9.1%)** | **2.80 (-12.4%)** | **2.75 (-11.2%)** | 493 | **22.27 (-1.31 s)** | **4.0 (218×)** |
+
+- *Note (`p34b_vadso` load `23.34 s`):* Transient host-load burst during `loadAllConFiles`; `p4_vadso` normalized to `21.26 s` (`loadAllConFiles = 5,205.9 ms`).
+- **Key Highlights:** Zero-light `soundLane` gate + `gatherLightsForSphere` short-circuit (Track 2) drove **`ParticleMgr::draw -30% to -42%`** and massive 1%/0.1% low gains across all 3 maps; `L11` `D3DX_DEFAULT_NONPOW2` fast path slashed UI texture loading from **`~844–876 ms → 3.7–4.0 ms`** (`-0.90` to `-1.31 s` total warm load); `OccluderPlaneSoA4` alignment fix eliminated a 32-bit `movaps` fault on maps with occluders (Vadso: `occluders=3,799`, `tested=4.67M`, `hidden=9,601`); `p4_*` confirmed 100% refactor parity vs `p34b_*` with **`vsFail=0`, `fallbacks=0`, `effectFallbackOps=0`**, and `L10 v2` **`42/42`** warm hits on all 3 maps. Visual parity verified on `p34b_fallujah` (`shot_p34b_fallujah_f88157_00.bmp`).
+- **DLL Footprint (`runtime/build/`):** `pr_opti.dll` `817 KB`, `pr_qol.dll` `491 KB`, `d3d9.dll` **`52 KB`** (`-236 KB` vs pre-Track 1 `288 KB`), `Memory.dll` `22 KB`.

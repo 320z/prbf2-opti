@@ -49,12 +49,6 @@ inline uint32_t hashLowerAndCopy(const char* src, char* stackBuf, size_t stackCa
     return static_cast<uint32_t>(h ^ (h >> 32));
 }
 
-inline size_t nextPow2(size_t n) noexcept {
-    size_t cap = 16u;
-    while (cap < n) cap <<= 1u;
-    return cap;
-}
-
 // ---------------------------------------------------------------------------
 // Zero-alloc flat string arena + open-addressed FNV-1a map (shared by NameTree & Ref2Tex)
 // ---------------------------------------------------------------------------
@@ -85,7 +79,7 @@ struct FlatStringMap {
     }
 
     bool rehash(size_t newCap) {
-        newCap = nextPow2(newCap);
+        newCap = nextPow2(newCap, 16u);
         std::vector<Slot> nextSlots(newCap);
         std::vector<char> nextArena;
         nextArena.reserve(arena.size());

@@ -138,15 +138,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPlayerHandleGasClouds(void* pla
     void* const veh = *reinterpret_cast<void**>(static_cast<uint8_t*>(weak) + 0x04);
     if (!veh) return;
 
-    const auto* vb = static_cast<const uint8_t*>(veh);
-    Vec3 here;
-    if ((*reinterpret_cast<const uint32_t*>(vb + 0x04) & 0x00080000u) == 0u &&
-        g_fnObjGetAbsPos && vtblOf(veh)[0x68 / 4] == g_fnObjGetAbsPos) {
-        here = *reinterpret_cast<const Vec3*>(vb + 0xB8);
-    } else {
-        using FnGetAbsPos = const Vec3& (__attribute__((thiscall)) *)(void*);
-        here = reinterpret_cast<FnGetAbsPos>(vtblOf(veh)[0x68 / 4])(veh);
-    }
+    const Vec3 here = getObjAbsPosFast(veh, cfieldAt<uint32_t>(veh, 0x04), g_fnObjGetAbsPos);
 
     for (const GasCloudCached& gc : g_gasClouds) {
         const float dx = gc.pos.x - here.x;

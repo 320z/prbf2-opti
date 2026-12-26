@@ -312,23 +312,11 @@ extern std::vector<SkinnedWorkItem> g_skinnedBatch;
 // Shared inline accessors & math/lighting helpers
 // ---------------------------------------------------------------------------
 
-template <typename T>
-inline T& fieldAt(void* base, uintptr_t off) {
-    return *reinterpret_cast<T*>(static_cast<uint8_t*>(base) + off);
-}
+using propti::fieldAt;
+using propti::cfieldAt;
 
-template <typename T>
-inline const T& cfieldAt(const void* base, uintptr_t off) {
-    return *reinterpret_cast<const T*>(static_cast<const uint8_t*>(base) + off);
-}
-
-inline void* walkRootParent(void* obj) {
-    while (obj) {
-        void* parent = cfieldAt<void*>(obj, 0x28);
-        if (!parent) break;
-        obj = parent;
-    }
-    return obj;
+inline void* walkRootParent(void* obj) noexcept {
+    return propti::getRootParentInline(obj);
 }
 
 inline void computeCamPosObjectSpace(const float invM[16], const double camPosD[3], float out[3]) {

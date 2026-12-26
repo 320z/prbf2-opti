@@ -256,10 +256,7 @@ void filterVisDistCandidates(size_t newSize, void* const* hiddenCands, size_t hi
 // ---------------------------------------------------------------------------
 
 inline const Vec3& fastObjectAbsolutePosition(void* obj, uint32_t flags) {
-    if ((flags & 0x00080000u) == 0 && g_fnObjGetAbsPos && vtblOf(obj)[0x68 / 4] == g_fnObjGetAbsPos) {
-        return *reinterpret_cast<const Vec3*>(static_cast<const uint8_t*>(obj) + 0xB8);
-    }
-    return objectAbsolutePosition(obj);
+    return propti::getObjAbsPosFast(obj, flags, g_fnObjGetAbsPos);
 }
 
 inline float fastObjectVisualBoundingRadius(void* obj, uint32_t flags) {

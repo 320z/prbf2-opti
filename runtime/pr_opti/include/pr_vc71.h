@@ -55,17 +55,36 @@ struct Vc71MapHead {
     uint32_t size;       // +0x08
 };
 
+inline size_t nextPow2(size_t n, size_t minCap = 1u) noexcept {
+    size_t p = minCap ? minCap : 1u;
+    while (p < n) p <<= 1u;
+    return p;
+}
+
 inline unsigned char toLowerAscii(unsigned char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + 32u) : c;
 }
 
-inline uint64_t fnv1a64(const char* data, size_t len) noexcept {
+inline bool ieqLit(const char* p, size_t n, const char* lit, size_t litLen) noexcept {
+    if (n != litLen) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (static_cast<char>(toLowerAscii(static_cast<unsigned char>(p[i]))) != lit[i]) return false;
+    }
+    return true;
+}
+
+inline uint64_t fnv1a64(const void* data, size_t len) noexcept {
+    const auto* bytes = static_cast<const uint8_t*>(data);
     uint64_t h = 14695981039346656037ull;
     for (size_t i = 0; i < len; ++i) {
-        h ^= static_cast<uint64_t>(static_cast<unsigned char>(data[i]));
+        h ^= static_cast<uint64_t>(bytes[i]);
         h *= 1099511628211ull;
     }
     return h;
+}
+
+inline uint64_t fnv1a64(const char* data, size_t len) noexcept {
+    return fnv1a64(static_cast<const void*>(data), len);
 }
 
 inline bool readVc71StringView(const VC71String* s, const char*& outPtr, size_t& outLen) noexcept {

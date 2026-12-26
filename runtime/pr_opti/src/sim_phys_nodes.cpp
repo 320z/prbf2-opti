@@ -1,21 +1,12 @@
-#include "sim_opt.h"
+#include "sim_opt_internal.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
-#include <cstring>
-#include <emmintrin.h>
-#include <iterator>
 #include <vector>
 
-#include "frame_opt.h"
 #include "lifecycle.h"
-#include "pr_offsets.h"
-#include "pr_patch.h"
-#include "pr_vc71.h"
-#include "timing.h"
 
-namespace propti {
+namespace propti::sim {
 
 namespace {
 
@@ -35,35 +26,6 @@ struct ListNode {
     void* value;
 };
 
-inline void* getRootParentInline(void* obj) {
-    void* cur = obj;
-    for (;;) {
-        void* p = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(cur) + 0x28);
-        if (!p) return cur;
-        cur = p;
-    }
-}
-
-inline void copyMat4Sse(Mat4* dst, const Mat4* src) {
-    const float* s = src->m;
-    float* d = dst->m;
-    __m128 r0 = _mm_loadu_ps(s + 0);
-    __m128 r1 = _mm_loadu_ps(s + 4);
-    __m128 r2 = _mm_loadu_ps(s + 8);
-    __m128 r3 = _mm_loadu_ps(s + 12);
-    _mm_storeu_ps(d + 0, r0);
-    _mm_storeu_ps(d + 4, r1);
-    _mm_storeu_ps(d + 8, r2);
-    _mm_storeu_ps(d + 12, r3);
-}
-
-// ---------------------------------------------------------------------------
-// Globals shared by Wave 5 sim optimizations
-// ---------------------------------------------------------------------------
-uint8_t* g_exeBase = nullptr;
-uint8_t* g_rendBase = nullptr;
-bool g_logEnabled = false;
-
 // ===========================================================================
 // 1. ObjectManager::updateObjects flat dense array + dormant EffectBundle skip
 // ===========================================================================
@@ -73,7 +35,6 @@ using FnObjMgrObjArg        = void (__attribute__((thiscall)) *)(void*, void*);
 using FnObjMgrVoid          = void (__attribute__((thiscall)) *)(void*);
 using FnObjMgrCheckMsgs     = void (__attribute__((thiscall)) *)(void*, float);
 using FnGetTickCount        = uint32_t (__cdecl *)();
-using FnVecResize           = void (__attribute__((thiscall)) *)(void*, uint32_t, uint32_t);
 
 FnObjMgrUpdateObjects g_origUpdateObjects = nullptr;
 FnObjMgrObjArg        g_origAddToUpdate = nullptr;
@@ -82,14 +43,11 @@ FnObjMgrObjArg        g_origUnregister = nullptr;
 FnObjMgrVoid          g_origDeleteAllReg = nullptr;
 FnObjMgrCheckMsgs     g_fnCheckMessages = nullptr;
 FnGetTickCount        g_fnGetTickCount = nullptr;
-FnVecResize           g_fnPtrVecResize = nullptr;
 
 void* g_effectBundleVtbl = nullptr;
 void* g_fnObjGetAbsPos = nullptr;
 void** g_exeTerrainPtr = nullptr;
-void** g_gameLogicPtr = nullptr;
 float** g_cullUpdateFactorPtr = nullptr;
-uint32_t* g_cidSoldierPtr = nullptr;
 uint32_t g_cidEngine = 0;
 uint32_t g_cidFireArm = 0;
 uint32_t g_cidEffectBundle = 0;
@@ -372,21 +330,15 @@ inline bool isEffectBundleDormant(void* obj, EbMeta& e, uint32_t objFlags) {
             // Retail 0x643515..0x64351C: soldier inside vehicle skips water trigger -> no-op when !m_effectsPlaying
             return true;
         }
-        const float* pos = nullptr;
-        if ((objFlags & 0x00080000u) == 0 && g_fnObjGetAbsPos && vtblOf(obj)[0x68 / 4] == g_fnObjGetAbsPos) {
-            pos = reinterpret_cast<const float*>(eb + 0xB8);
-        } else {
-            using FnGetPos = const float* (__attribute__((thiscall)) *)(void*);
-            pos = reinterpret_cast<FnGetPos>(vtblOf(obj)[0x68 / 4])(obj);
-        }
-        const float px = pos[0], py = pos[1], pz = pos[2];
+        const Vec3& posVec = getObjAbsPosFast(obj, objFlags, g_fnObjGetAbsPos);
+        const float px = posVec.x, py = posVec.y, pz = posVec.z;
         if (e.ebWaterDryCached && px == e.ebLastX && py == e.ebLastY && pz == e.ebLastZ) {
             return true;
         }
         void* terrain = g_exeTerrainPtr ? *g_exeTerrainPtr : nullptr;
         if (!terrain) { if (g_logEnabled) ++g_statUpdEbActWater; return false; }
         using FnGetWaterLevel = float (__attribute__((thiscall)) *)(void*, const float*);
-        const float waterLevel = reinterpret_cast<FnGetWaterLevel>(vtblOf(terrain)[0x94 / 4])(terrain, pos);
+        const float waterLevel = reinterpret_cast<FnGetWaterLevel>(vtblOf(terrain)[0x94 / 4])(terrain, &posVec.x);
         const float depth = waterLevel - py;
         if (depth > 0.0f && depth >= e.ebWaterMin && depth <= e.ebWaterMax) {
             e.ebWaterDryCached = 0u;
@@ -552,7 +504,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
     const bool is2HzSweep = (tick >= clientUpdateTick);
 
     using FnGetU32    = uint32_t (__attribute__((thiscall)) *)(void*);
-    using FnGetPos    = const float* (__attribute__((thiscall)) *)(void*);
     using FnHandleUpd = void (__attribute__((thiscall)) *)(void*, float, uint32_t);
 
     uint64_t localEbSkip = 0;
@@ -573,15 +524,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
 
         bool shouldCall = (isExemptFar != 0u) || is2HzSweep;
         if (!shouldCall) {
-            const float* p = nullptr;
-            if ((objFlags & 0x00080000u) == 0u && g_fnObjGetAbsPos && oVt[0x68 / 4] == g_fnObjGetAbsPos) {
-                p = reinterpret_cast<const float*>(static_cast<const uint8_t*>(obj) + 0xB8);
-            } else {
-                p = reinterpret_cast<FnGetPos>(oVt[0x68 / 4])(obj);
-            }
-            const float dx = camX - p[0];
-            const float dy = camY - p[1];
-            const float dz = camZ - p[2];
+            const Vec3& p = getObjAbsPosFast(obj, objFlags, g_fnObjGetAbsPos);
+            const float dx = camX - p.x;
+            const float dy = camY - p.y;
+            const float dz = camZ - p.z;
             shouldCall = (radiusSq > dx * dx + dy * dy + dz * dz);
         }
 
@@ -928,278 +874,83 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt,
     if (g_logEnabled) g_ticksPhysTotal += (qpcNow() - t0);
 }
 
-// ===========================================================================
-// 3. Option 4B: Fast BF2FrameInterpolator::update + snapshotObject
-// ===========================================================================
-
-struct FrameInterpRaw {
-    uint8_t enabled;             // +0x00
-    uint8_t pad01[3];
-    int32_t ticks;               // +0x04
-    float fraction;              // +0x08
-    VC71Vector<void*> objects;   // +0x0C
-};
-
-struct ExeFlagPredicator {
-    void* vptr;
-    uint32_t mask;
-    uint32_t mode;
-};
-
-using FnExeOpNew = void* (__cdecl *)(size_t);
-FnExeOpNew g_fnExeOpNew = nullptr;
-
-void** g_playerMgrPtr = nullptr;
-void** g_objectMgrPtr = nullptr;
-void** g_rendererPtr = nullptr;
-void*  g_exeFlagPredVtbl = nullptr;
-uint32_t* g_cidCamPtr = nullptr;
-uint32_t* g_cidFreeCamPtr = nullptr;
-uint32_t* g_cidRotBundlePtr = nullptr;
-uint32_t* g_iidIObjectPtr = nullptr;
-
-uint64_t g_statFiUpdates = 0;
-uint64_t g_statFiNodes = 0;
-uint64_t g_statFiSnapshots = 0;
-uint64_t g_statFiParentSoldiers = 0;
-int64_t  g_ticksFiTotal = 0;
-// Default false: pr_opti stays 100% vanilla retail unless pr_qol explicitly opts in
-// via PrOpti_SetFrameInterpGuards(1) when fix_frame_interp_guards = 1.
-std::atomic<bool> g_simFrameInterpGuards{false};
-
-inline Mat4* ensureInterpMat(uint8_t* objBytes) {
-    Mat4* dst = *reinterpret_cast<Mat4**>(objBytes + 0x08);
-    if (!dst && g_fnExeOpNew) {
-        dst = static_cast<Mat4*>(g_fnExeOpNew(sizeof(Mat4)));
-        *reinterpret_cast<Mat4**>(objBytes + 0x08) = dst;
-    }
-    return dst;
-}
-
-void snapshotObjectFast(void* object, uint32_t cidCam, uint32_t cidFreeCam,
-                        uint32_t cidRotBundle, uint32_t cidSoldier) {
-    using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
-    using FnGetMat = const Mat4* (__attribute__((thiscall)) *)(void*);
-
-    for (void* cur = object; cur != nullptr; ) {
-        ++g_statFiNodes;
-        auto* ob = static_cast<uint8_t*>(cur);
-        void** oVt = vtblOf(cur);
-        void* child = reinterpret_cast<FnGetPtr>(oVt[0xEC / 4])(cur);
-        void* sibling = *reinterpret_cast<void* const*>(ob + 0x2C);
-        void* geom = *reinterpret_cast<void* const*>(ob + 0x38);
-        void* tmpl = *reinterpret_cast<void* const*>(ob + 0x14);
-        const TmplRotCacheEntry* tc = tmpl
-            ? &lookupTmplRotCached(g_sharedTmplRotCache, tmpl, cidRotBundle)
-            : nullptr;
-
-        if (!child && !sibling && !geom) {
-            if (!tc || (tc->classId != cidCam && tc->classId != cidFreeCam)) {
-                return; // matches retail early return
-            }
-        }
-
-        void* parent = *reinterpret_cast<void* const*>(ob + 0x28);
-        if (parent) {
-            if (tc) {
-                const bool isParentSoldier = (cidSoldier != 0 && tc->classId == cidSoldier);
-                if (tc->isRotBundle || isParentSoldier) {
-                    if (Mat4* dst = ensureInterpMat(ob)) {
-                        const Mat4* rel = reinterpret_cast<FnGetMat>(oVt[0xE4 / 4])(cur);
-                        copyMat4Sse(dst, rel);
-                        ++g_statFiSnapshots;
-                        if (isParentSoldier) ++g_statFiParentSoldiers;
-                    }
-                }
-            }
-        } else {
-            if (Mat4* dst = ensureInterpMat(ob)) {
-                const Mat4* absMat = reinterpret_cast<FnGetMat>(oVt[0x80 / 4])(cur);
-                copyMat4Sse(dst, absMat);
-                ++g_statFiSnapshots;
-            }
-        }
-
-        if (child) {
-            snapshotObjectFast(child, cidCam, cidFreeCam, cidRotBundle, cidSoldier);
-        }
-        cur = sibling;
-    }
-}
-
-PR_HOOK_ALIGN void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRaw* self, int ticks) {
-    if (!self || !self->enabled) return;
-
-    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
-    self->ticks = ticks;
-    g_fnPtrVecResize(&self->objects, 0u, 0u);
-
-    using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
-    using FnGetU32 = uint32_t (__attribute__((thiscall)) *)(void*);
-
-    void* pm = g_playerMgrPtr ? *g_playerMgrPtr : nullptr;
-    void* localPlayer = pm ? reinterpret_cast<FnGetPtr>(vtblOf(pm)[0x30 / 4])(pm) : nullptr;
-    void* localVeh = localPlayer ? reinterpret_cast<FnGetPtr>(vtblOf(localPlayer)[0x44 / 4])(localPlayer) : nullptr;
-    void* localVehicleRoot = localVeh ? getRootParentInline(localVeh) : nullptr;
-
-    void* renderer = g_rendererPtr ? *g_rendererPtr : nullptr;
-    void* view = renderer ? reinterpret_cast<FnGetPtr>(vtblOf(renderer)[0x48 / 4])(renderer) : nullptr;
-    void* objMgr = g_objectMgrPtr ? *g_objectMgrPtr : nullptr;
-    if (!view || !objMgr) return;
-
-    ExeFlagPredicator pred{g_exeFlagPredVtbl, 0x0100000Au, 0u};
-    void* frustum = reinterpret_cast<FnGetPtr>(vtblOf(view)[0x74 / 4])(view);
-    using FnGetFromGrid = void (__attribute__((thiscall)) *)(void*, void*, void*, void*, uint8_t, float, float);
-    reinterpret_cast<FnGetFromGrid>(vtblOf(objMgr)[0x40 / 4])(objMgr, frustum, &self->objects, &pred, 1u, 0.0f, 0.0f);
-
-    const uint32_t cidCam = g_cidCamPtr ? *g_cidCamPtr : 0u;
-    const uint32_t cidFreeCam = g_cidFreeCamPtr ? *g_cidFreeCamPtr : 0u;
-    const uint32_t cidRotBundle = g_cidRotBundlePtr ? *g_cidRotBundlePtr : 0u;
-    const bool useInterpGuards = g_simFrameInterpGuards.load(std::memory_order_relaxed);
-    const uint32_t cidSoldier = (useInterpGuards && g_cidSoldierPtr) ? *g_cidSoldierPtr : 0u;
-
-    for (void** it = self->objects.first; it != self->objects.last; ++it) {
-        if (*it != localVehicleRoot) {
-            snapshotObjectFast(*it, cidCam, cidFreeCam, cidRotBundle, cidSoldier);
-        }
-    }
-
-    if (localPlayer) {
-        bool isFreeCam = false;
-        if (localVeh) {
-            void* tmpl = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(localVeh) + 0x14);
-            if (tmpl && reinterpret_cast<FnGetU32>(vtblOf(tmpl)[0x10 / 4])(tmpl) == cidFreeCam) {
-                isFreeCam = true;
-            }
-        }
-        if (isFreeCam) {
-            void* cam = reinterpret_cast<FnGetPtr>(vtblOf(localPlayer)[0x17C / 4])(localPlayer);
-            if (cam) {
-                using FnQI = void* (__attribute__((thiscall)) *)(void*, uint32_t);
-                const uint32_t iidObj = g_iidIObjectPtr ? *g_iidIObjectPtr : 0;
-                void* camObj = reinterpret_cast<FnQI>(vtblOf(cam)[0x0C / 4])(cam, iidObj);
-                if (camObj) snapshotObjectFast(camObj, cidCam, cidFreeCam, cidRotBundle, cidSoldier);
-            }
-        } else if (localVehicleRoot) {
-            snapshotObjectFast(localVehicleRoot, cidCam, cidFreeCam, cidRotBundle, cidSoldier);
-        }
-    }
-
-    ++g_statFiUpdates;
-    if (g_logEnabled) g_ticksFiTotal += (qpcNow() - t0);
-}
-
-bool installFrameInterpUpdateDetour(uint8_t* exeBase, SimOptLogFn logFn) {
-    static const uint8_t kExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x04, 0x01, 0x00, 0x00};
-    return patchRel32Jump(exeBase + proffsets::exe::kFn_FrameInterpUpdate,
-                          kExpected, sizeof(kExpected),
-                          reinterpret_cast<const void*>(&hookFrameInterpUpdate),
-                          logFn, "FrameInterp::update");
-}
-
 } // namespace
 
-bool installSimOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, SimOptLogFn logFn) {
-    if (!cfg.optSimOpt || !exeMod || !rendMod) return false;
-
-    g_logEnabled = cfg.logEnabled;
-
-    g_exeBase = reinterpret_cast<uint8_t*>(exeMod);
-    g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
-
+void initSimPhysNodes(uint8_t* exeBase) {
     using namespace proffsets::exe;
+    g_fnGetTickCount      = reinterpret_cast<FnGetTickCount>(exeBase + kFn_WorldPref_GetTickCount);
+    g_fnCheckMessages     = reinterpret_cast<FnObjMgrCheckMsgs>(exeBase + kFn_ObjMgr_CheckMessages);
+    g_effectBundleVtbl    = exeBase + kVtable_EffectBundle;
+    g_fnObjGetAbsPos      = exeBase + kFn_Obj_GetAbsPos;
+    g_exeTerrainPtr       = reinterpret_cast<void**>(exeBase + kGlobal_ExeTerrain);
+    g_cullUpdateFactorPtr = reinterpret_cast<float**>(exeBase + kGlobal_CullUpdateFactor);
+    g_cidEngine           = *reinterpret_cast<const uint32_t*>(exeBase + kGlobal_CID_EngineTmpl);
+    g_cidFireArm          = *reinterpret_cast<const uint32_t*>(exeBase + kGlobal_CID_GenericFireArmTmpl);
+    g_cidEffectBundle     = *reinterpret_cast<const uint32_t*>(exeBase + kGlobal_CID_EffectBundleTmpl);
+    g_cidAirDraftEff      = *reinterpret_cast<const uint32_t*>(exeBase + kGlobal_CID_AirDraftEffTmpl);
+    g_cidWheelEff         = *reinterpret_cast<const uint32_t*>(exeBase + kGlobal_CID_WheelEffTmpl);
+    g_basicPhysSysPtr     = reinterpret_cast<void**>(exeBase + kGlobal_BasicPhysicsSystem);
+}
 
-    g_fnGetTickCount      = reinterpret_cast<FnGetTickCount>(g_exeBase + kFn_WorldPref_GetTickCount);
-    g_fnCheckMessages     = reinterpret_cast<FnObjMgrCheckMsgs>(g_exeBase + kFn_ObjMgr_CheckMessages);
-    g_fnPtrVecResize      = reinterpret_cast<FnVecResize>(g_exeBase + kFn_PtrVec_Resize);
-    g_fnExeOpNew          = reinterpret_cast<FnExeOpNew>(g_exeBase + kFn_Exe_OpNew);
-
-    g_effectBundleVtbl    = g_exeBase + kVtable_EffectBundle;
-    g_fnObjGetAbsPos      = g_exeBase + kFn_Obj_GetAbsPos;
-    g_exeTerrainPtr       = reinterpret_cast<void**>(g_exeBase + kGlobal_ExeTerrain);
-    g_gameLogicPtr        = reinterpret_cast<void**>(g_exeBase + kGlobal_GameLogic);
-    g_cullUpdateFactorPtr = reinterpret_cast<float**>(g_exeBase + kGlobal_CullUpdateFactor);
-    g_cidSoldierPtr       = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_SoldierTemplate);
-    g_cidEngine           = *reinterpret_cast<const uint32_t*>(g_exeBase + kGlobal_CID_EngineTmpl);
-    g_cidFireArm          = *reinterpret_cast<const uint32_t*>(g_exeBase + kGlobal_CID_GenericFireArmTmpl);
-    g_cidEffectBundle     = *reinterpret_cast<const uint32_t*>(g_exeBase + kGlobal_CID_EffectBundleTmpl);
-    g_cidAirDraftEff      = *reinterpret_cast<const uint32_t*>(g_exeBase + kGlobal_CID_AirDraftEffTmpl);
-    g_cidWheelEff         = *reinterpret_cast<const uint32_t*>(g_exeBase + kGlobal_CID_WheelEffTmpl);
-    g_basicPhysSysPtr     = reinterpret_cast<void**>(g_exeBase + kGlobal_BasicPhysicsSystem);
-
-    g_playerMgrPtr        = reinterpret_cast<void**>(g_exeBase + kGlobal_PlayerManager);
-    g_objectMgrPtr        = reinterpret_cast<void**>(g_exeBase + kGlobal_ObjectManager);
-    g_rendererPtr         = reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kGlobal_RendererBase);
-    g_exeFlagPredVtbl     = g_exeBase + kVtable_ExeFlagPredicator;
-    g_cidCamPtr           = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_CameraTemplate);
-    g_cidFreeCamPtr       = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_FreeCamTemplate);
-    g_cidRotBundlePtr     = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_RotBundleTmpl);
-    g_iidIObjectPtr       = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_IID_IObject);
-
+int installObjMgrUpdateHooks(uint8_t* exeBase, SimOptLogFn logFn) {
+    using namespace proffsets::exe;
     int omOk = 0;
     void* orig = nullptr;
-    void** vtObjMgr = reinterpret_cast<void**>(g_exeBase + kVtable_ObjectManager);
-    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_AddToUpdate, g_exeBase, kFn_ObjMgr_AddToUpdate,
+    void** vtObjMgr = reinterpret_cast<void**>(exeBase + kVtable_ObjectManager);
+    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_AddToUpdate, exeBase, kFn_ObjMgr_AddToUpdate,
                            reinterpret_cast<const void*>(&hookAddObjectToUpdate), &orig, logFn, "ObjMgr::addToUpdate")) {
         g_origAddToUpdate = reinterpret_cast<FnObjMgrObjArg>(orig);
         ++omOk;
     }
-    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_RemFromUpdate, g_exeBase, kFn_ObjMgr_RemFromUpdate,
+    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_RemFromUpdate, exeBase, kFn_ObjMgr_RemFromUpdate,
                            reinterpret_cast<const void*>(&hookRemoveObjectFromUpdate), &orig, logFn, "ObjMgr::remFromUpdate")) {
         g_origRemFromUpdate = reinterpret_cast<FnObjMgrObjArg>(orig);
         ++omOk;
     }
-    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_Unregister, g_exeBase, kFn_ObjMgr_Unregister,
+    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_Unregister, exeBase, kFn_ObjMgr_Unregister,
                            reinterpret_cast<const void*>(&hookUnregisterObject), &orig, logFn, "ObjMgr::unregister")) {
         g_origUnregister = reinterpret_cast<FnObjMgrObjArg>(orig);
         ++omOk;
     }
-    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_DeleteAllReg, g_exeBase, kFn_ObjMgr_DeleteAllReg,
+    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_DeleteAllReg, exeBase, kFn_ObjMgr_DeleteAllReg,
                            reinterpret_cast<const void*>(&hookDeleteAllRegisteredObjects), &orig, logFn, "ObjMgr::deleteAllReg")) {
         g_origDeleteAllReg = reinterpret_cast<FnObjMgrVoid>(orig);
         ++omOk;
     }
     if (omOk == 4 &&
-        patchVtableSlotRva(vtObjMgr, kSlot_ObjectMgr_UpdateObjects, g_exeBase, kFn_ObjMgr_UpdateObjects,
+        patchVtableSlotRva(vtObjMgr, kSlot_ObjectMgr_UpdateObjects, exeBase, kFn_ObjMgr_UpdateObjects,
                            reinterpret_cast<const void*>(&hookUpdateObjects), &orig, logFn, "ObjMgr::updateObjects")) {
         g_origUpdateObjects = reinterpret_cast<FnObjMgrUpdateObjects>(orig);
         ++omOk;
     }
+    return omOk;
+}
 
+int installPhysNodeMgrHooks(uint8_t* exeBase, SimOptLogFn logFn) {
+    using namespace proffsets::exe;
     int pnOk = 0;
-    void** vtPhysMgr = reinterpret_cast<void**>(g_exeBase + kVtable_PhysicsNodeMgr);
-    if (patchVtableSlotRva(vtPhysMgr, kSlot_PhysNodeMgr_Add, g_exeBase, kFn_PhysNodeMgr_Add,
+    void* orig = nullptr;
+    void** vtPhysMgr = reinterpret_cast<void**>(exeBase + kVtable_PhysicsNodeMgr);
+    if (patchVtableSlotRva(vtPhysMgr, kSlot_PhysNodeMgr_Add, exeBase, kFn_PhysNodeMgr_Add,
                            reinterpret_cast<const void*>(&hookPhysAdd), &orig, logFn, "PhysNodeMgr::add")) {
         g_origPhysAdd = reinterpret_cast<FnPhysNodeAddRem>(orig);
         ++pnOk;
     }
-    if (patchVtableSlotRva(vtPhysMgr, kSlot_PhysNodeMgr_Remove, g_exeBase, kFn_PhysNodeMgr_Remove,
+    if (patchVtableSlotRva(vtPhysMgr, kSlot_PhysNodeMgr_Remove, exeBase, kFn_PhysNodeMgr_Remove,
                            reinterpret_cast<const void*>(&hookPhysRem), &orig, logFn, "PhysNodeMgr::remove")) {
         g_origPhysRem = reinterpret_cast<FnPhysNodeAddRem>(orig);
         ++pnOk;
     }
     if (pnOk == 2 &&
-        patchVtableSlotRva(vtPhysMgr, kSlot_PhysicsNodeMgr_Update, g_exeBase, kFn_PhysNodeMgr_Update,
+        patchVtableSlotRva(vtPhysMgr, kSlot_PhysicsNodeMgr_Update, exeBase, kFn_PhysNodeMgr_Update,
                            reinterpret_cast<const void*>(&hookPhysUpdate), &orig, logFn, "PhysNodeMgr::update")) {
         g_origPhysUpdate = reinterpret_cast<FnPhysNodeUpdate>(orig);
         ++pnOk;
     }
-
-    int fiOk = installFrameInterpUpdateDetour(g_exeBase, logFn) ? 1 : 0;
-
-    if (logFn) {
-        logFn("sim_opt Wave 5 hooks installed: objMgr=%d/5 physNode=%d/3 frameInterpUpd=%d/1",
-              omOk, pnOk, fiOk);
-    }
-    return (omOk > 0 || pnOk > 0 || fiOk > 0);
+    return pnOk;
 }
 
-void setSimFrameInterpGuards(bool enabled) {
-    g_simFrameInterpGuards.store(enabled, std::memory_order_release);
-}
-
-void resetSimCaches() {
-    std::fill(std::begin(g_sharedTmplRotCache), std::end(g_sharedTmplRotCache), TmplRotCacheEntry{});
+void resetSimPhysNodeCaches() {
     g_compactMetaBuf.clear();
     g_mergeUpdateBuf.clear();
     g_flatPhysNodes.clear();
@@ -1211,12 +962,12 @@ void resetSimCaches() {
     g_nonEbDirty = false;
 }
 
-void logSimOptStats(SimOptLogFn logFn) {
-    if (!logFn || (g_statUpdTicks == 0 && g_statPhysTicks == 0 && g_statFiUpdates == 0)) return;
-    const double toMs = 1000.0 / static_cast<double>(qpcFreq());
+bool hasSimPhysNodeStats() noexcept {
+    return g_statUpdTicks != 0 || g_statPhysTicks != 0;
+}
+
+void logSimPhysNodeStats(SimOptLogFn logFn, double toMs) {
     const double updMsPerTick = g_statUpdTicks ? (g_ticksUpdTotal * toMs / g_statUpdTicks) : 0.0;
-    const double physMsPerTick = g_statPhysTicks ? (g_ticksPhysTotal * toMs / g_statPhysTicks) : 0.0;
-    const double fiMsPerTick = g_statFiUpdates ? (g_ticksFiTotal * toMs / g_statFiUpdates) : 0.0;
 
     logFn("sim_opt updateObjects: ticks=%llu avg=%.3fms/t rebuilds=%llu incAdd=%llu incRem=%llu | ebDormantSkip=%.1f/t ebActiveCall=%.1f/t (water=%.1f keep=%.1f ttl=%.1f inst=%.1f play=%.1f) otherCall=%.1f/t distSkip=%.1f/t flag1Skip=%.1f/t",
           static_cast<unsigned long long>(g_statUpdTicks), updMsPerTick,
@@ -1233,15 +984,23 @@ void logSimOptStats(SimOptLogFn logFn) {
           g_statUpdTicks ? (static_cast<double>(g_statUpdOtherCall) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdDistSkip) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdFlag1Skip) / g_statUpdTicks) : 0.0);
+}
+
+void logSimPhysNodeAndFiStats(SimOptLogFn logFn, double toMs,
+                              uint64_t fiUpdates, int64_t fiTicks,
+                              uint64_t fiNodes, uint64_t fiSnapshots,
+                              uint64_t fiParentSoldiers) {
+    const double physMsPerTick = g_statPhysTicks ? (g_ticksPhysTotal * toMs / g_statPhysTicks) : 0.0;
+    const double fiMsPerTick = fiUpdates ? (fiTicks * toMs / fiUpdates) : 0.0;
     logFn("sim_opt physNode: ticks=%llu avg=%.3fms/t rebuilds=%llu updated=%.1f/t skipped=%.1f/t | frameInterpUpd: ticks=%llu avg=%.3fms/t nodes=%.1f/t snaps=%.1f/t parentSoldiers=%llu",
           static_cast<unsigned long long>(g_statPhysTicks), physMsPerTick,
           static_cast<unsigned long long>(g_statPhysRebuilds),
           g_statPhysTicks ? (static_cast<double>(g_statPhysUpdated) / g_statPhysTicks) : 0.0,
           g_statPhysTicks ? (static_cast<double>(g_statPhysSkipped) / g_statPhysTicks) : 0.0,
-          static_cast<unsigned long long>(g_statFiUpdates), fiMsPerTick,
-          g_statFiUpdates ? (static_cast<double>(g_statFiNodes) / g_statFiUpdates) : 0.0,
-          g_statFiUpdates ? (static_cast<double>(g_statFiSnapshots) / g_statFiUpdates) : 0.0,
-          static_cast<unsigned long long>(g_statFiParentSoldiers));
+          static_cast<unsigned long long>(fiUpdates), fiMsPerTick,
+          fiUpdates ? (static_cast<double>(fiNodes) / fiUpdates) : 0.0,
+          fiUpdates ? (static_cast<double>(fiSnapshots) / fiUpdates) : 0.0,
+          static_cast<unsigned long long>(fiParentSoldiers));
 }
 
-} // namespace propti
+} // namespace propti::sim

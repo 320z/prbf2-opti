@@ -541,7 +541,7 @@ bool enqueueStaticMeshBatchImpl(void* const* geometries, uint32_t count, void* r
     if (snap.valid && snap.frameOrdinal == curFrameOrd &&
         snap.lightMgr == lightMgr && snap.transparencyQueue == rqTable->slots[1] &&
         renderView != nullptr && (renderView == snap.mainView || renderView == snap.viewDup)) {
-        const auto& visibleLights = cfieldAt<VC71Vector<void*>>(lightMgr, 0x1D0);
+        const auto& visibleLights = cfieldAt<VC71Vector<void*>>(lightMgr, proffsets::renddx9::kLightMgr_VisibleLightsOff);
         if (visibleLights.empty()) {
             snap.dynLightCount = 0u;
             snap.forceAllDynamicLights = false;

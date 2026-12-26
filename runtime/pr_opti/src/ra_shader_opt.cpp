@@ -676,12 +676,12 @@ static inline void applyTransparentPassStates(void* sm) {
     using FnSetRS = HRESULT (__stdcall *)(void*, DWORD, DWORD);
     void** vt = *reinterpret_cast<void***>(sm);
     auto setRS = reinterpret_cast<FnSetRS>(vt[kSlot_StateMgr_SetRenderState]);
-    setRS(sm, 15, 1); // D3DRS_ALPHATESTENABLE = TRUE
-    setRS(sm, 24, 0); // D3DRS_ALPHAREF = 0
-    setRS(sm, 25, 5); // D3DRS_ALPHAFUNC = D3DCMP_GREATEREQUAL
-    setRS(sm, 27, 1); // D3DRS_ALPHABLENDENABLE = TRUE
-    setRS(sm, 19, 5); // D3DRS_SRCBLEND = D3DBLEND_SRCALPHA
-    setRS(sm, 20, 6); // D3DRS_DESTBLEND = D3DBLEND_INVSRCALPHA
+    setRS(sm, D3DRS_ALPHATESTENABLE, TRUE);
+    setRS(sm, D3DRS_ALPHAREF, 0);
+    setRS(sm, D3DRS_ALPHAFUNC, D3DCMP_GREATER); // numeric 5 (preserved; prior comment said D3DCMP_GREATEREQUAL=7)
+    setRS(sm, D3DRS_ALPHABLENDENABLE, TRUE);
+    setRS(sm, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    setRS(sm, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
     g_lastRsValid[0] = g_lastRsValid[1] = g_lastRsValid[2] = g_lastRsValid[3] = false;
 }
 

@@ -100,6 +100,17 @@ Cross-map verification with the full client stack (`pr_opti.dll` + `Memory.dll` 
 
 ---
 
-## 4. Future OpenBF2 Native Tier 3 Opportunities
+## 4. Track 4 Load-Time & I/O Upgrades (`L10 v2`, `L11`, `L5`/`L8`, `L7v2`)
+
+- **`L11` Non-Pow2 DDS Fast Path (`871.7 ms → 3.7–4.0 ms`, `229×` faster):** `522/523` `External/flashmenu/*.png` entries in retail `menu_client.zip` are actually `DDS ` (`DXT5`/`DXT1`), including seven `1024×768 DXT5` backgrounds. Fixing swapped `d3dx9.h` constants (`D3DX_DEFAULT_NONPOW2 = 0xFFFFFFFEu`, `D3DX_FROM_FILE = 0xFFFFFFFDu`), removing `D3DXGetImageInfoFromFileInMemory`, and passing `D3DX_FILTER_NONE` slashed `GameLogic::beginLoadStats` from **`~987–1,036 ms → 148–155 ms`** (`-0.84` to `-0.89 s` per map load, `fast=22 fb=0`, visually clean).
+- **`L10 v2` FX Bytecode Cache (`fx_cache.{h,cpp}`):** Upgraded to `pr_opti_fx_cache_v2.bin` with IEEE CRC32 validation (`INIT_ONCE` lookup table), `SHGetFolderPathA` path resolution, `std::shared_ptr<const FxCacheEntry>` UAF-free reads, and single-buffer Win32 `WriteFile` + `FlushFileBuffers` + `MoveFileExA` writes (`42/42` warm hits in `78.7–89.8 ms`).
+- **`L5` / `L8` / `L6` Flat Arena Structures:** Replaced `std::unordered_*` loose-file caches in `file_index_opt.cpp` with arena-backed open-addressed `FlatLooseCache`, unified `hud_opt.cpp` on `FlatStringMap<Value>`, and kept `console_opt.cpp` hot paths syscall-free (removing per-call `VirtualQuery` recovered `~993 ms` in `L6 fastExec` to `4,829 ms` on Fallujah).
+- **`L7v2` Async Prefetch (`prefetch_mem_stream.{h,cpp}`, `prefetch_zip.{h,cpp}`):** Added `g_probeReaders` drain synchronization, waiter-gated condition-variable wakeups, decoupled `cancelFlag` ZIP central-directory parsing, and modularized `PrefetchMemStream` (`INonlinearStream` vtable) cleanly out of `tex_prefetch_opt.cpp`.
+
+Verified warm load totals (`p4_*` vs same-session `ctrl_e_*`): **`fallujah_west` `20.88 → 19.98 s (-0.90 s)`**, **`vadso_city` `22.53 → 21.26 s (-1.27 s)`**, **`ascheberg` `23.58 → 22.27 s (-1.31 s)`**.
+
+---
+
+## 5. Future OpenBF2 Native Tier 3 Opportunities
 - **Compiled binary `.con` cache:** Serialize resolved `(ConsoleObject ID, typed binary args)` keyed by archive hash/mtime to bypass text tokenization and `atof`/`atoi` on warm starts (`-4 to -6 s` potential).
 - **Parallel geometry decode:** Inflate and parse `.staticmesh` / `.bundledmesh` / `.skinnedmesh` headers and vertex streams on worker threads while uploading D3D9 vertex/index buffers on the main thread.

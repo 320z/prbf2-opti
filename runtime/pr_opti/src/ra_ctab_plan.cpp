@@ -327,22 +327,22 @@ static bool compileParamSet(RaShaderRaw* self,
                     if (kind == HolderKind::Bool && lname == "alphatest") {
                         op.kind = HolderKind::RenderStateBool;
                         op.u.rs.rsSlot = 0;
-                        op.u.rs.rsD3dState = 15; // D3DRS_ALPHATESTENABLE
+                        op.u.rs.rsD3dState = D3DRS_ALPHATESTENABLE;
                         resolvedPreDrawRs = true;
                     } else if ((isBmShader || isSmShader) && kind == HolderKind::Int && lname == "alphatestref") {
                         op.kind = HolderKind::RenderStateInt;
                         op.u.rs.rsSlot = 1;
-                        op.u.rs.rsD3dState = 24; // D3DRS_ALPHAREF
+                        op.u.rs.rsD3dState = D3DRS_ALPHAREF;
                         resolvedPreDrawRs = true;
                     } else if (isBmShader && kind == HolderKind::Bool && lname == "alphablendenable") {
                         op.kind = HolderKind::RenderStateBool;
                         op.u.rs.rsSlot = 2;
-                        op.u.rs.rsD3dState = 27; // D3DRS_ALPHABLENDENABLE
+                        op.u.rs.rsD3dState = D3DRS_ALPHABLENDENABLE;
                         resolvedPreDrawRs = true;
                     } else if (isBmShader && kind == HolderKind::Bool && lname == "depthwrite") {
                         op.kind = HolderKind::RenderStateBool;
                         op.u.rs.rsSlot = 3;
-                        op.u.rs.rsD3dState = 14; // D3DRS_ZWRITEENABLE
+                        op.u.rs.rsD3dState = D3DRS_ZWRITEENABLE;
                         resolvedPreDrawRs = true;
                     }
                 }

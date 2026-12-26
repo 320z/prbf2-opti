@@ -108,12 +108,6 @@ struct FlatCoIndex {
     }
 };
 
-inline size_t nextPow2(size_t v) {
-    size_t p = 64u;
-    while (p < v) p <<= 1;
-    return p;
-}
-
 bool g_installed = false;
 bool g_logEnabled = false;
 void* g_indexedMgr = nullptr;
@@ -157,14 +151,6 @@ inline bool ieqConcat(const char* a, size_t na, const char* b, size_t nb,
     }
     for (size_t i = 0; i < nb; ++i) {
         if (static_cast<char>(toLowerAscii(b[i])) != lowerKey[na + i]) return false;
-    }
-    return true;
-}
-
-inline bool ieqLit(const char* p, size_t n, const char* lit, size_t litLen) {
-    if (n != litLen) return false;
-    for (size_t i = 0; i < n; ++i) {
-        if (static_cast<char>(toLowerAscii(p[i])) != lit[i]) return false;
     }
     return true;
 }
@@ -272,7 +258,7 @@ bool ensureConsoleObjIndex() {
     }
 
     const uint32_t maxNodes = mapSize + 16u;
-    const size_t tableCap = nextPow2(static_cast<size_t>(maxNodes) * 2u);
+    const size_t tableCap = nextPow2(static_cast<size_t>(maxNodes) * 2u, 64u);
     const size_t mask = tableCap - 1u;
     g_coIndex.slots.assign(tableCap, CoSlot{});
     g_coIndex.entries.reserve(mapSize);

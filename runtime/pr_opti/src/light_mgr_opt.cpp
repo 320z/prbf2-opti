@@ -106,13 +106,14 @@ inline float bilinearLerp(float a, float b, float c, float d, float fx, float fz
 PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* self, float x, float z) {
     if (g_logEnabled) g_statSampleShadowCalls.fetch_add(1u, std::memory_order_relaxed);
     const auto* lm = static_cast<const uint8_t*>(self);
-    const uint8_t* map = *reinterpret_cast<const uint8_t* const*>(lm + 0x190);
+    using namespace proffsets::renddx9;
+    const uint8_t* map = *reinterpret_cast<const uint8_t* const*>(lm + kLightMgr_ShadowMapBytesOff);
     if (!map) return g_origSampleShadow ? g_origSampleShadow(self, x, z) : 1.0f;
 
-    const float limit = *reinterpret_cast<const float*>(lm + 0x194);
-    const uint32_t stride = *reinterpret_cast<const uint32_t*>(lm + 0x1A8);
-    const uint32_t colOrg = *reinterpret_cast<const uint32_t*>(lm + 0x1AC);
-    const uint32_t rowOrg = *reinterpret_cast<const uint32_t*>(lm + 0x1B0);
+    const float limit = *reinterpret_cast<const float*>(lm + kLightMgr_ShadowLimitOff);
+    const uint32_t stride = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowStrideOff);
+    const uint32_t colOrg = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowColOrgOff);
+    const uint32_t rowOrg = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowRowOrgOff);
     const SimpleShadowGridSample g = computeSimpleShadowGrid(x, z, limit, stride, colOrg, rowOrg);
 
     const int bx0 = g.ix0 >> 2;
@@ -142,13 +143,14 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* se
 PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMapIO(void* self, float x, float z) {
     if (g_logEnabled) g_statSampleShadowIOCalls.fetch_add(1u, std::memory_order_relaxed);
     const auto* lm = static_cast<const uint8_t*>(self);
-    const uint32_t* words = *reinterpret_cast<const uint32_t* const*>(lm + 0x184);
+    using namespace proffsets::renddx9;
+    const uint32_t* words = *reinterpret_cast<const uint32_t* const*>(lm + kLightMgr_ShadowIoWordsOff);
     if (!words) return g_origSampleShadowIO ? g_origSampleShadowIO(self, x, z) : 1.0f;
 
-    const float limit = *reinterpret_cast<const float*>(lm + 0x194);
-    const uint32_t stride = *reinterpret_cast<const uint32_t*>(lm + 0x198);
-    const uint32_t colOrg = *reinterpret_cast<const uint32_t*>(lm + 0x19C);
-    const uint32_t rowOrg = *reinterpret_cast<const uint32_t*>(lm + 0x1A4);
+    const float limit = *reinterpret_cast<const float*>(lm + kLightMgr_ShadowLimitOff);
+    const uint32_t stride = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowIoStrideOff);
+    const uint32_t colOrg = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowIoColOrgOff);
+    const uint32_t rowOrg = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowIoRowOrgOff);
     const SimpleShadowGridSample g = computeSimpleShadowGrid(x, z, limit, stride, colOrg, rowOrg);
 
     // Guard against signed underflow before shifting bit indices into words[].
@@ -184,7 +186,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGatherLightsForGeometry(
     // LightManager::visibleLights sits at +0x1D0 (VC71Vector<LightSource*>).
     // When empty, no point lights are in the frustum; clear out and skip all geometry/frustum work.
     auto* visLights = reinterpret_cast<const VC71Vector<void*>*>(
-        static_cast<const uint8_t*>(self) + 0x1D0);
+        static_cast<const uint8_t*>(self) + proffsets::renddx9::kLightMgr_VisibleLightsOff);
     if (!visLights->first || visLights->first == visLights->last) {
         if (out) out->last = out->first;
         if (g_logEnabled) ++g_statFastSkips;
@@ -211,7 +213,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGatherLightsForSphere(
             g_rendBase + proffsets::renddx9::kFlag_LightMgr_SphereInit);
         if (initFlag == 0u) {
             const auto* visLights = reinterpret_cast<const VC71Vector<void*>*>(
-                static_cast<const uint8_t*>(self) + 0x1D0);
+                static_cast<const uint8_t*>(self) + proffsets::renddx9::kLightMgr_VisibleLightsOff);
             if (visLights->first == visLights->last) {
                 if (g_logEnabled) ++g_statSphereFastSkips;
                 return;

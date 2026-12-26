@@ -22,27 +22,11 @@ extern int64_t g_geomStreamMinIntervalTicks;
 extern void** g_psmGlobalPtr;
 
 // ---------------------------------------------------------------------------
-// Shared quaternion helpers (inline definitions for interp_skel_opt.cpp)
+// Shared quaternion helpers (inline definitions in interp_skel_internal.h)
 // ---------------------------------------------------------------------------
 struct Quat {
     float x, y, z, w;
 };
-
-struct InterpEntryRaw {
-    void* object;
-    Mat4 transform;
-};
-static_assert(sizeof(InterpEntryRaw) == 68, "BF2FrameInterpolator::Entry is 68 bytes");
-
-struct FrameInterpRaw {
-    uint8_t enabled;                         // +0x00
-    uint8_t pad01[3];
-    int32_t ticks;                           // +0x04
-    float fraction;                          // +0x08
-    VC71Vector<void*> objects;               // +0x0C
-    VC71Vector<InterpEntryRaw> entries;      // +0x1C
-};
-static_assert(offsetof(FrameInterpRaw, entries) == 0x1C, "FrameInterpRaw::entries offset");
 
 struct SkeletonRaw;
 
@@ -82,7 +66,7 @@ struct AnimLodStats {
 };
 
 // ---------------------------------------------------------------------------
-// interp_skel_opt.cpp
+// frame_interp_opt.cpp & skel_anim_opt.cpp
 // ---------------------------------------------------------------------------
 void initInterpSkel(uint8_t* exeBase);
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookFrameInterpObject(FrameInterpRaw* self, void* obj, float fraction);
