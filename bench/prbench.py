@@ -950,6 +950,60 @@ class HostClockLock:
             subprocess.run(["sudo", "-n", "cpupower", "idle-set", "-E"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0)
 
 
+_BENCH_OWN_COMMS = frozenset({
+    "prbf2.exe",
+    "wineserver",
+    "wineserver-prfix",
+    "winedevice.exe",
+    "services.exe",
+    "plugplay.exe",
+    "svchost.exe",
+    "rpcss.exe",
+    "explorer.exe",
+    "start.exe",
+    "wine",
+    "wine-preloader",
+    "wine64",
+    "wine64-preloader",
+    "ffmpeg",
+    "gamescope",
+    "gamescope-wl",
+    "xwayland",
+    "kwin_wayland",
+    "nvidia-smi",
+})
+
+
+def _sample_proc_jiffies() -> dict[int, tuple[str, int]]:
+    """Lightweight /proc/<pid>/stat snapshot returning {pid: (comm, utime+stime)}."""
+    out: dict[int, tuple[str, int]] = {}
+    my_pid = os.getpid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return out
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == my_pid:
+            continue
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
+                st = f.read()
+            rp = st.rfind(")")
+            lp = st.find("(")
+            if lp < 0 or rp <= lp:
+                continue
+            comm = st[lp + 1 : rp]
+            fields = st[rp + 2 :].split()
+            if len(fields) >= 13:
+                out[pid] = (comm, int(fields[11]) + int(fields[12]))
+        except OSError:
+            continue
+    return out
+
+
 class HardwareMonitor:
     """Background 4 Hz sampler capturing CPU/GPU clocks, temps, and governor stability."""
 
@@ -958,6 +1012,7 @@ class HardwareMonitor:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.samples: list[dict[str, Any]] = []
+        self._proc_snaps: list[tuple[int, dict[int, tuple[str, int]]]] = []
         self.start_gov, self.start_epp = read_cpu_policy()
         self.end_gov, self.end_epp = self.start_gov, self.start_epp
         self.power_profile = detect_power_profile()
@@ -974,6 +1029,7 @@ class HardwareMonitor:
             gov, epp = read_cpu_policy()
             if (sample_idx % 8) == 0:
                 last_pp = detect_power_profile()
+                self._proc_snaps.append((ts_ms, _sample_proc_jiffies()))
             sample_idx += 1
             rec: dict[str, Any] = {
                 "ts_ms": ts_ms,
@@ -1000,7 +1056,46 @@ class HardwareMonitor:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        self._proc_snaps.append((int(time.time() * 1000), _sample_proc_jiffies()))
         self.end_gov, self.end_epp = read_cpu_policy()
+
+    def _summarize_bg_cpu(self, rec_start_ms: int, rec_end_ms: int) -> tuple[float, list[dict[str, Any]]]:
+        """Compute background (non-benchmark) per-process CPU% over the recorded window."""
+        if len(self._proc_snaps) < 2:
+            return 0.0, []
+        if rec_start_ms > 0 and rec_end_ms > rec_start_ms:
+            start_snap = min(self._proc_snaps, key=lambda s: abs(s[0] - rec_start_ms))
+            end_snap = min(self._proc_snaps, key=lambda s: abs(s[0] - rec_end_ms))
+            if end_snap[0] <= start_snap[0]:
+                start_snap, end_snap = self._proc_snaps[0], self._proc_snaps[-1]
+        else:
+            start_snap, end_snap = self._proc_snaps[0], self._proc_snaps[-1]
+        dt_s = (end_snap[0] - start_snap[0]) / 1000.0
+        if dt_s < 1.0:
+            return 0.0, []
+        try:
+            clk_tck = float(os.sysconf(os.sysconf_names["SC_CLK_TCK"]))
+        except (AttributeError, KeyError, OSError, ValueError):
+            clk_tck = 100.0
+        p0, p1 = start_snap[1], end_snap[1]
+        rows: list[tuple[float, int, str]] = []
+        total_pct = 0.0
+        for pid, (comm, j1) in p1.items():
+            if comm.lower() in _BENCH_OWN_COMMS:
+                continue
+            prev = p0.get(pid)
+            if prev is None or prev[0] != comm:
+                continue
+            dj = j1 - prev[1]
+            if dj <= 0:
+                continue
+            pct = 100.0 * (dj / clk_tck) / dt_s
+            if pct >= 1.0:
+                total_pct += pct
+                rows.append((pct, pid, comm))
+        rows.sort(reverse=True)
+        top = [{"comm": comm, "pid": pid, "cpu_pct": round(pct, 1)} for pct, pid, comm in rows[:5] if pct >= 5.0]
+        return round(total_pct, 1), top
 
     def summarize(
         self,
@@ -1062,6 +1157,12 @@ class HardwareMonitor:
             if c_avg > 0 and (max(cpu_maxs) - min(cpu_maxs)) / c_avg > 0.15:
                 taint_reasons.append(f"unstable peak CPU clock during recording ({min(cpu_maxs):.0f}-{max(cpu_maxs):.0f} MHz, avg {c_avg:.0f})")
 
+        bg_total_pct, bg_top = self._summarize_bg_cpu(rec_start_ms, rec_end_ms)
+        top_single = bg_top[0] if bg_top else None
+        if (top_single is not None and top_single["cpu_pct"] >= 20.0) or bg_total_pct >= 30.0:
+            offenders = ", ".join(f"{p['comm']}({p['cpu_pct']:.0f}%)" for p in bg_top[:3])
+            taint_reasons.append(f"heavy background CPU/L3 contention during recording (total {bg_total_pct:.0f}%: {offenders})")
+
         win_pps = [str(s["power_profile"]) for s in win if s.get("power_profile")]
         eff_pp = max(dict.fromkeys(win_pps), key=win_pps.count) if win_pps else self.power_profile
 
@@ -1078,6 +1179,8 @@ class HardwareMonitor:
             "swapchain_recreations_recorded": rec_sc_rec,
             "swapchain_errors_total": len(swapchain_errors),
             "swapchain_errors_recorded": rec_sc_err,
+            "bg_cpu_total_pct": bg_total_pct,
+            "bg_top_procs": bg_top,
             "tainted": bool(taint_reasons),
             "taint_reasons": taint_reasons,
         }
@@ -1387,6 +1490,9 @@ def print_summary(s: dict[str, Any]) -> None:
             parts.append(g_str)
         parts.append(f"unfocused={env.get('unfocused_frames', 0)}")
         parts.append(f"sc_err={env.get('swapchain_errors_recorded', 0)}")
+        bg_pct = env.get("bg_cpu_total_pct")
+        if isinstance(bg_pct, (int, float)) and bg_pct >= 10.0:
+            parts.append(f"bg_cpu={bg_pct:.0f}%")
         print(f"  Environment      : {' | '.join(parts)}")
         if env.get("tainted"):
             print("  *** TAINTED RUN ***:")
