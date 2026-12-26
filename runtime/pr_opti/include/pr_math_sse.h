@@ -255,10 +255,10 @@ static_assert(sizeof(KeyPtrEntry<void>) == 2 * sizeof(void*), "KeyPtrEntry must 
 // Sorts entries[0..n) ascending by .key using tmp[0..n) as scratch when n >= radixCutoff.
 // Zero heap allocations. Returns the pointer (entries or tmp) holding the sorted output.
 template <typename T>
-inline KeyPtrEntry<T>* radixSortKeyPtr(KeyPtrEntry<T>* entries,
-                                       KeyPtrEntry<T>* tmp,
-                                       size_t n,
-                                       size_t radixCutoff = 128u) {
+[[nodiscard]] inline KeyPtrEntry<T>* radixSortKeyPtr(KeyPtrEntry<T>* entries,
+                                                     KeyPtrEntry<T>* tmp,
+                                                     size_t n,
+                                                     size_t radixCutoff = 128u) {
     if (n <= 1u) return entries;
     if (n < radixCutoff || !tmp) {
         std::sort(entries, entries + n, [](const KeyPtrEntry<T>& a, const KeyPtrEntry<T>& b) {

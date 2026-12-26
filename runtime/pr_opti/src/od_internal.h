@@ -489,6 +489,7 @@ extern int64_t g_ticksBuildOcc;
 extern int64_t g_ticksCull;
 
 void reserveOccluderArenas();
+void resetOdOccluders();
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vector<void*>* objects);
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* self, VC71Vector<void*>* set);
 PR_HOOK_ALIGN bool __attribute__((thiscall)) hookIsGeometryOccluded(ObjectDrawerRaw* self, void* geometry);

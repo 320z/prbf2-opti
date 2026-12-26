@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -200,6 +201,7 @@ struct InstBucketRange {
     uint32_t start = 0;
     uint32_t count = 0;
     bool eligible = false;
+    bool uniformKey = false;
 };
 
 struct PassPlan {
@@ -394,7 +396,158 @@ extern void* g_vtMat4;
 extern void* g_vtBytes;
 extern void* g_vtLightRecordPtr;
 
-extern std::unordered_map<uint64_t, PassPlan> g_planCache;
+// ---------------------------------------------------------------------------
+// Open-addressed PassPlan cache with 1-slot MRU & pointer stability
+// ---------------------------------------------------------------------------
+
+struct PassPlanCache {
+    static constexpr size_t kInvalidSlot = ~static_cast<size_t>(0);
+
+    struct Slot {
+        uint64_t key = 0;
+        PassPlan* plan = nullptr; // nullptr == empty; points into storage (std::deque)
+    };
+
+    std::deque<PassPlan> storage;
+    std::vector<Slot> slots;
+    size_t count = 0;
+    uint64_t mruKey = 0;
+    PassPlan* mruPlan = nullptr;
+    size_t mruSlotIdx = kInvalidSlot;
+
+    static inline uint32_t hashKey(uint64_t k) noexcept {
+        k ^= k >> 33;
+        k *= 0xFF51AFD7ED558CCDULL;
+        k ^= k >> 33;
+        return static_cast<uint32_t>(k);
+    }
+
+    PassPlan* find(uint64_t key, ID3DXEffect* effect, size_t* outSlotIdx = nullptr) noexcept {
+        if (__builtin_expect(mruPlan != nullptr && mruKey == key && mruPlan->effect == effect, 1)) {
+            if (outSlotIdx) *outSlotIdx = mruSlotIdx;
+            return mruPlan;
+        }
+        if (slots.empty()) {
+            if (outSlotIdx) *outSlotIdx = kInvalidSlot;
+            return nullptr;
+        }
+        const size_t mask = slots.size() - 1u;
+        size_t idx = static_cast<size_t>(hashKey(key)) & mask;
+        for (;;) {
+            Slot& s = slots[idx];
+            if (!s.plan) {
+                if (outSlotIdx) *outSlotIdx = idx;
+                return nullptr;
+            }
+            if (s.key == key) {
+                if (outSlotIdx) *outSlotIdx = idx;
+                if (s.plan->effect == effect) {
+                    mruKey = key;
+                    mruPlan = s.plan;
+                    mruSlotIdx = idx;
+                    return s.plan;
+                }
+                return nullptr;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    void grow(size_t newCap) {
+        std::vector<Slot> newSlots(newCap);
+        const size_t mask = newCap - 1u;
+        for (const Slot& old : slots) {
+            if (!old.plan) continue;
+            size_t idx = static_cast<size_t>(hashKey(old.key)) & mask;
+            while (newSlots[idx].plan) {
+                idx = (idx + 1u) & mask;
+            }
+            newSlots[idx] = old;
+        }
+        slots.swap(newSlots);
+        mruKey = 0;
+        mruPlan = nullptr;
+        mruSlotIdx = kInvalidSlot;
+    }
+
+    PassPlan* upsert(uint64_t key, PassPlan&& plan) {
+        if (slots.empty()) {
+            grow(64u);
+        }
+        size_t mask = slots.size() - 1u;
+        size_t idx = static_cast<size_t>(hashKey(key)) & mask;
+        for (;;) {
+            Slot& s = slots[idx];
+            if (!s.plan) break;
+            if (s.key == key) {
+                s.plan->instProg.release();
+                *s.plan = std::move(plan);
+                mruKey = key;
+                mruPlan = s.plan;
+                mruSlotIdx = idx;
+                return s.plan;
+            }
+            idx = (idx + 1u) & mask;
+        }
+        storage.push_back(std::move(plan));
+        PassPlan* ptr = &storage.back();
+        if ((count + 1u) * 10u >= slots.size() * 7u) {
+            grow(slots.size() * 2u);
+            mask = slots.size() - 1u;
+            idx = static_cast<size_t>(hashKey(key)) & mask;
+            while (slots[idx].plan) {
+                idx = (idx + 1u) & mask;
+            }
+        }
+        slots[idx].key = key;
+        slots[idx].plan = ptr;
+        ++count;
+        mruKey = key;
+        mruPlan = ptr;
+        mruSlotIdx = idx;
+        return ptr;
+    }
+
+    PassPlan* insertAtHint(size_t slotIdx, uint64_t key, PassPlan&& plan) {
+        if (!slots.empty() && slotIdx < slots.size()) {
+            Slot& s = slots[slotIdx];
+            if (s.plan && s.key == key) {
+                s.plan->instProg.release();
+                *s.plan = std::move(plan);
+                mruKey = key;
+                mruPlan = s.plan;
+                mruSlotIdx = slotIdx;
+                return s.plan;
+            }
+            if (!s.plan && (count + 1u) * 10u < slots.size() * 7u) {
+                storage.push_back(std::move(plan));
+                PassPlan* ptr = &storage.back();
+                s.key = key;
+                s.plan = ptr;
+                ++count;
+                mruKey = key;
+                mruPlan = ptr;
+                mruSlotIdx = slotIdx;
+                return ptr;
+            }
+        }
+        return upsert(key, std::move(plan));
+    }
+
+    void clear() noexcept {
+        for (auto& p : storage) {
+            p.instProg.release();
+        }
+        storage.clear();
+        slots.clear();
+        count = 0;
+        mruKey = 0;
+        mruPlan = nullptr;
+        mruSlotIdx = kInvalidSlot;
+    }
+};
+
+extern PassPlanCache g_planCache;
 extern const PassPlan* g_activePlan;
 extern RaShaderRaw* g_pendingShader;
 
@@ -502,6 +655,33 @@ void executeDirectOps(IDirect3DDevice9* dev,
                       const DirectOpMeta* metas,
                       uint8_t* globalConstBlk,
                       bool hasBytesOp = false);
+
+inline void fillEntryBlocks(uint8_t* (&blocks)[5],
+                            RenderQueueEntryRaw* entry,
+                            uint8_t* globalConstBlk) noexcept {
+    blocks[0] = static_cast<uint8_t*>(entry->materialParameters);
+    blocks[1] = static_cast<uint8_t*>(entry->objectParameters);
+    blocks[2] = globalConstBlk;
+    blocks[3] = entry->lighting;
+    blocks[4] = entry->lightArray;
+}
+
+inline void flushTemplateDirectOps(IDirect3DDevice9* dev,
+                                   ID3DXEffect* eff,
+                                   const PassPlan* plan,
+                                   RenderQueueEntryRaw* entry,
+                                   uint8_t* globalConstBlk) {
+    if (g_templateDirectDirty) {
+        if (!plan->directTemplateOps.empty()) {
+            executeDirectOps(dev, eff, entry,
+                             plan->directTemplateOps.data(),
+                             static_cast<uint32_t>(plan->directTemplateOps.size()),
+                             plan->directTemplateMetas.data(),
+                             globalConstBlk, plan->hasTemplateBytesOp);
+        }
+        g_templateDirectDirty = false;
+    }
+}
 
 bool flushPreDrawApply(void* sm, ID3DXEffect* eff);
 

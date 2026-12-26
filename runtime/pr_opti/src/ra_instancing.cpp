@@ -482,20 +482,20 @@ void* InstanceBufferRing::map(IDirect3DDevice9* dev, uint32_t bytes, uint32_t& o
         writeOffset = 0;
     }
 
-    writeOffset = (writeOffset + 15u) & ~15u;
-    DWORD flags = D3DLOCK_NOOVERWRITE;
-    if (writeOffset + bytes > kCapacityBytes) {
-        writeOffset = 0;
-        flags = D3DLOCK_DISCARD;
-        ++discards;
-    }
+    const uint32_t alignedOffset = (writeOffset + 15u) & ~15u;
+    const bool didDiscard = (alignedOffset + bytes > kCapacityBytes);
+    const uint32_t lockOffset = didDiscard ? 0u : alignedOffset;
+    const DWORD flags = didDiscard ? D3DLOCK_DISCARD : D3DLOCK_NOOVERWRITE;
 
     void* ptr = nullptr;
-    if (FAILED(vb->Lock(writeOffset, bytes, &ptr, flags)) || !ptr) {
+    if (FAILED(vb->Lock(lockOffset, bytes, &ptr, flags)) || !ptr) {
         return nullptr;
     }
-    outByteOffset = writeOffset;
-    writeOffset += bytes;
+    if (didDiscard) {
+        ++discards;
+    }
+    outByteOffset = lockOffset;
+    writeOffset = lockOffset + bytes;
     ++locks;
     return ptr;
 }
@@ -569,13 +569,8 @@ static inline uint64_t computeInstBatchKey(const PassPlan* plan,
                                            uint8_t* globalConstBlk) noexcept {
     using namespace proffsets::renddx9;
     uint64_t h = 0x9E3779B97F4A7C15ULL;
-    uint8_t* const blocks[5] = {
-        static_cast<uint8_t*>(e->materialParameters),
-        static_cast<uint8_t*>(e->objectParameters),
-        globalConstBlk,
-        e->lighting,
-        e->lightArray
-    };
+    uint8_t* blocks[5];
+    fillEntryBlocks(blocks, e, globalConstBlk);
 
     for (const DirectOp& op : plan->instanceFallbackOps) {
         uint8_t* blk = blocks[op.blockIdx];
@@ -662,17 +657,12 @@ static inline void uploadInstBatchSharedState(IDirect3DDevice9* dev,
                 0.0f, 0.0f, 0.0f, 1.0f
             };
             dev->SetPixelShaderConstantF(static_cast<UINT>(fx.worldPsReg), kIdentity4x4, fx.worldPsCount);
-            ++g_statConstWrites;
+            if (g_profileEnabled) ++g_statConstWrites;
             ioWorldPsUploaded = true;
         }
 
-        uint8_t* const blocks[5] = {
-            static_cast<uint8_t*>(e->materialParameters),
-            static_cast<uint8_t*>(e->objectParameters),
-            globalConstBlk,
-            e->lighting,
-            e->lightArray
-        };
+        uint8_t* blocks[5];
+        fillEntryBlocks(blocks, e, globalConstBlk);
         uint8_t* wBlk = blocks[fx.worldBlockIdx];
         uint8_t* lBlk = blocks[fx.lightsBlockIdx];
         if (wBlk && lBlk) {
@@ -713,14 +703,14 @@ static inline void uploadInstBatchSharedState(IDirect3DDevice9* dev,
                         lregs[4][0] = f[14];
                     }
                     dev->SetPixelShaderConstantF(static_cast<UINT>(fx.lightsPsReg), &lregs[0][0], fx.lightsPsCount);
-                    ++g_statConstWrites;
+                    if (g_profileEnabled) ++g_statConstWrites;
                     for (uint32_t i = 0; i < keyDwords; ++i) {
                         std::memcpy(&ioLastLightKey[i], f + 6 + i, 4);
                     }
                     ioLightsPsUploaded = true;
                     g_lastDirectLightsRegs = 0; // Synthetic world-space sun dir
                 } else {
-                    ++g_statConstSkipped;
+                    if (g_profileEnabled) ++g_statConstSkipped;
                 }
             }
         }
@@ -750,13 +740,8 @@ static void packInstancesToVbImpl(float* dstBase,
             if (ne->objectParameters) __builtin_prefetch(ne->objectParameters, 0, 1);
         }
         RenderQueueEntryRaw* e = entries[i].e;
-        uint8_t* const blocks[5] = {
-            static_cast<uint8_t*>(e->materialParameters),
-            static_cast<uint8_t*>(e->objectParameters),
-            globalConstBlk,
-            e->lighting,
-            e->lightArray
-        };
+        uint8_t* blocks[5];
+        fillEntryBlocks(blocks, e, globalConstBlk);
         float* const out = dstBase + static_cast<size_t>(i) * strideFloats;
 
         for (size_t s = 0; s < nSteps; ++s) {
@@ -913,12 +898,27 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
 
     for (uint32_t b = 0; b < numBuckets; ++b) {
         const uint32_t startOff = static_cast<uint32_t>(g_instBucketBuf.size());
+        const uint32_t head = g_walkNearBuckets[b].head;
+        if (head == 0xFFFFFFFFu) {
+            g_instBucketRanges[b] = InstBucketRange{startOff, 0, false, true};
+            continue;
+        }
+        if (nextArr[head] == 0xFFFFFFFFu) {
+            RenderQueueEntryRaw* e = items[head];
+            if (!e->clipPlanes.empty() || e->tail10C != 0) {
+                g_instBucketRanges[b] = InstBucketRange{startOff, 0, false, true};
+            } else {
+                g_instBucketBuf.push_back(InstSortEntry{0ULL, 0u, e});
+                g_instBucketRanges[b] = InstBucketRange{startOff, 1u, true, true};
+            }
+            continue;
+        }
         bool clipOrTail = false;
         uint32_t ord = 0;
         uint64_t k0 = 0;
         bool allSameKey = true;
 
-        for (uint32_t k = g_walkNearBuckets[b].head; k != 0xFFFFFFFFu; ) {
+        for (uint32_t k = head; k != 0xFFFFFFFFu; ) {
             const uint32_t nk = nextArr[k];
             if (nk != 0xFFFFFFFFu) {
                 RenderQueueEntryRaw* ne = items[nk];
@@ -939,7 +939,7 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
 
         if (clipOrTail || ord == 0) {
             g_instBucketBuf.resize(startOff);
-            g_instBucketRanges[b] = InstBucketRange{startOff, 0, false};
+            g_instBucketRanges[b] = InstBucketRange{startOff, 0, false, true};
         } else {
             if (!allSameKey && ord >= 2u) {
                 std::sort(g_instBucketBuf.begin() + startOff,
@@ -950,7 +950,7 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
                           });
             }
             if (ord >= 2u) ++multiInstBuckets;
-            g_instBucketRanges[b] = InstBucketRange{startOff, ord, true};
+            g_instBucketRanges[b] = InstBucketRange{startOff, ord, true, allSameKey};
         }
     }
 
@@ -963,7 +963,7 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
     const uint32_t totalBytes = totalPacked * strideBytes;
     void* mapped = g_instVbRing.map(dev, totalBytes, outCallVbBaseOffset);
     if (!mapped) {
-        ++g_statInstFallbacks;
+        if (g_profileEnabled) ++g_statInstFallbacks;
         return false;
     }
 
@@ -1072,16 +1072,7 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                     stmLightsPsUploaded = false;
                 }
 
-                if (g_templateDirectDirty) {
-                    if (!callPlan->directTemplateOps.empty()) {
-                        executeDirectOps(dev, eff, rep0,
-                                         callPlan->directTemplateOps.data(),
-                                         static_cast<uint32_t>(callPlan->directTemplateOps.size()),
-                                         callPlan->directTemplateMetas.data(),
-                                         globalConstBlk, callPlan->hasTemplateBytesOp);
-                    }
-                    g_templateDirectDirty = false;
-                }
+                flushTemplateDirectOps(dev, eff, callPlan, rep0, globalConstBlk);
 
                 lastOrigDecl = origDecl;
                 if (!instVsBound) {
@@ -1100,9 +1091,14 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                 const uint32_t rangeEnd = range.start + range.count;
                 uint32_t runStart = range.start;
                 while (runStart < rangeEnd) {
-                    uint32_t runEnd = runStart + 1;
-                    const uint64_t rKey = g_instBucketBuf[runStart].key;
-                    while (runEnd < rangeEnd && g_instBucketBuf[runEnd].key == rKey) ++runEnd;
+                    uint32_t runEnd;
+                    if (range.uniformKey) {
+                        runEnd = rangeEnd;
+                    } else {
+                        runEnd = runStart + 1;
+                        const uint64_t rKey = g_instBucketBuf[runStart].key;
+                        while (runEnd < rangeEnd && g_instBucketBuf[runEnd].key == rKey) ++runEnd;
+                    }
                     const uint32_t runLen = runEnd - runStart;
                     RenderQueueEntryRaw* rep = g_instBucketBuf[runStart].e;
 
@@ -1114,9 +1110,17 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                                          globalConstBlk, false);
                         if (g_materialStateDirty) {
                             *reinterpret_cast<uint32_t*>(smBase + kStateMgr_DirtyVDeclOff) = 0u;
+                            *reinterpret_cast<uint32_t*>(smBase + kStateMgr_DirtyVsOff) = 0u;
                             if (flushPreDrawApply(*g_stateManagerPtr, eff)) {
                                 stmWorldPsUploaded = false;
                                 stmLightsPsUploaded = false;
+                                flushTemplateDirectOps(dev, eff, callPlan, rep, globalConstBlk);
+                                instVsBound = false;
+                                lastBoundInstDecl = nullptr;
+                                dev->SetVertexShader(callPlan->instProg.instVs);
+                                instVsBound = true;
+                                dev->SetVertexDeclaration(instDecl);
+                                lastBoundInstDecl = instDecl;
                             }
                         }
                     }
@@ -1135,16 +1139,20 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                                               static_cast<UINT>(dip.numVertices),
                                               static_cast<UINT>(dip.startIndexBase),
                                               static_cast<UINT>(dip.primitiveCount));
-                    ++g_statInstBatches;
-                    g_statInstInstances += runLen;
-                    if (runLen > 1u) g_statInstDrawsSaved += (runLen - 1u);
+                    if (g_profileEnabled) {
+                        ++g_statInstBatches;
+                        g_statInstInstances += runLen;
+                        if (runLen > 1u) g_statInstDrawsSaved += (runLen - 1u);
+                    }
                     runStart = runEnd;
                 }
 
-                g_statBypassInstance += range.count;
-                if (range.count > 1u) {
-                    g_statPreDrawSkipped += (range.count - 1u);
-                    g_statCommitSkipped  += (range.count - 1u);
+                if (g_profileEnabled) {
+                    g_statBypassInstance += range.count;
+                    if (range.count > 1u) {
+                        g_statPreDrawSkipped += (range.count - 1u);
+                        g_statCommitSkipped  += (range.count - 1u);
+                    }
                 }
                 continue;
             }

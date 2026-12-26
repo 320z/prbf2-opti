@@ -18,6 +18,9 @@ struct TmplRotCacheEntry {
     uint8_t isRotBundle = 0;
 };
 
+// Shared main-thread-only 256-entry cache (defined in frame_opt.cpp).
+extern TmplRotCacheEntry g_sharedTmplRotCache[256];
+
 inline const TmplRotCacheEntry& lookupTmplRotCached(TmplRotCacheEntry (&cache)[256],
                                                     void* tmpl,
                                                     uint32_t rotBundleCid) {

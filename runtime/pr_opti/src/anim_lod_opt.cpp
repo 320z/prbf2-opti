@@ -31,7 +31,7 @@ struct SoldierFrameAnimSlot {
     uint32_t seenFrame = 0;
     float accumDt = 0.0f;
 };
-constexpr uint32_t kSoldierFrameAnimSets = 256u;
+constexpr uint32_t kSoldierFrameAnimSets = 64u;
 constexpr uint32_t kSoldierFrameAnimWays = 4u;
 SoldierFrameAnimSlot g_soldierFrameAnimCache[kSoldierFrameAnimSets * kSoldierFrameAnimWays];
 
@@ -46,7 +46,7 @@ uint64_t g_statSoldAnimSkip = 0;
 uint64_t g_statSoldAnimRagSkip = 0;
 
 inline SoldierFrameAnimSlot& lookupSoldierFrameAnimSlot(void* obj, uint32_t frame) {
-    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(obj) * 2654435761u) >> 24) & (kSoldierFrameAnimSets - 1u);
+    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(obj) * 2654435761u) >> 26) & (kSoldierFrameAnimSets - 1u);
     SoldierFrameAnimSlot* base = &g_soldierFrameAnimCache[setIdx * kSoldierFrameAnimWays];
     uint32_t victim = 0u;
     uint32_t oldestAge = 0u;
@@ -100,12 +100,12 @@ struct RagThrottleSlot {
     uint32_t seenFrame = 0;
     float accumDt = 0.0f;
 };
-constexpr uint32_t kRagThrottleSets = 256u;
+constexpr uint32_t kRagThrottleSets = 64u;
 constexpr uint32_t kRagThrottleWays = 4u;
 RagThrottleSlot g_ragThrottleCache[kRagThrottleSets * kRagThrottleWays];
 
 inline RagThrottleSlot& lookupRagThrottleSlot(uint8_t* rag, uint32_t frame) {
-    const uint32_t setIdx = ((static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rag) >> 4) * 2654435761u) >> 24) & (kRagThrottleSets - 1u);
+    const uint32_t setIdx = ((static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rag) >> 4) * 2654435761u) >> 26) & (kRagThrottleSets - 1u);
     RagThrottleSlot* base = &g_ragThrottleCache[setIdx * kRagThrottleWays];
     uint32_t victim = 0u;
     uint32_t oldestAge = 0u;
@@ -134,6 +134,8 @@ float**            g_ragClientMaxMsPtr = nullptr;
 float**            g_ragDtPtr = nullptr;
 std::vector<RagSortEntry> g_ragSortBuf;
 uint32_t g_ragFrameCounter = 0;
+bool g_ragUseTsc = false;
+double g_ragTscPerMs = 0.0;
 
 uint64_t g_statRagCalls = 0;
 uint64_t g_statRagRunAwake = 0;
@@ -152,6 +154,14 @@ void initAnimLodOpt(uint8_t* exeBase) {
     g_ragClientMaxMsPtr  = reinterpret_cast<float**>(exeBase + proffsets::exe::kGlobal_RagDollClientMaxMs);
     g_ragDtPtr           = reinterpret_cast<float**>(exeBase + proffsets::exe::kGlobal_RagDollDt);
     g_ragSortBuf.reserve(64);
+    const uint64_t tscPerUs = calibrateTscPerUs();
+    if (tscPerUs > 1u) {
+        g_ragUseTsc = true;
+        g_ragTscPerMs = static_cast<double>(tscPerUs) * 1000.0;
+    } else {
+        g_ragUseTsc = false;
+        g_ragTscPerMs = 0.0;
+    }
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoldierUpdateAnimSystems(void* soldier, float dt) {
@@ -339,9 +349,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
 
     const float rawMaxMs = (g_ragClientMaxMsPtr && *g_ragClientMaxMsPtr) ? **g_ragClientMaxMsPtr : 1.0f;
     const float maxClientMs = (rawMaxMs > 0.35f) ? rawMaxMs : 0.35f;
-    const int64_t deadline = sortFromViewer
-        ? (qpcNow() + static_cast<int64_t>(static_cast<double>(maxClientMs) * g_qpcFreqMs))
-        : 0;
+    const uint64_t deadline = sortFromViewer
+        ? (g_ragUseTsc
+            ? (rdtscNow() + static_cast<uint64_t>(static_cast<double>(maxClientMs) * g_ragTscPerMs))
+            : static_cast<uint64_t>(qpcNow() + static_cast<int64_t>(static_cast<double>(maxClientMs) * g_qpcFreqMs)))
+        : 0u;
     int awakeSeen = 0;
 
     for (const RagSortEntry& e : g_ragSortBuf) {
@@ -404,7 +416,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
         }
 
         int32_t mode = useFastMode2 ? 2 : ((awakeSeen > 2) ? 1 : 0);
-        if (qpcNow() > deadline) {
+        const uint64_t nowTs = g_ragUseTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
+        if (static_cast<int64_t>(nowTs - deadline) > 0) {
             if (!awake && prevAge < stride * 2u) {
                 slot.accumDt = effDt;
                 if (wasSameRag) slot.lastFrame = prevLastFrame;
@@ -448,6 +461,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
 void resetAnimLodCaches() {
     std::fill(std::begin(g_soldierFrameAnimCache), std::end(g_soldierFrameAnimCache), SoldierFrameAnimSlot{});
     std::fill(std::begin(g_ragThrottleCache), std::end(g_ragThrottleCache), RagThrottleSlot{});
+    g_soldFrameAnimCachedVisFrame = 0xFFFFFFFFu;
+    g_soldFrameAnimLocalSoldier = nullptr;
 }
 
 AnimLodStats getAnimLodStats() {

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -354,12 +355,42 @@ bool g_fxCacheCsInit = false;
 std::string g_fxCachePath;
 uint32_t g_d3dxTimestamp = 0;
 uint32_t g_d3dxSizeOfImage = 0;
-// Entries are strictly insert-once (never erased or overwritten), so const FxCacheEntry*
-// pointers obtained under g_fxCacheCs remain immutable and valid across rehash/insert.
-std::unordered_map<Hash128, FxCacheEntry, Hash128Hasher> g_fxCache;
+// Entries are immutable shared_ptr<const FxCacheEntry> so concurrent readers stay UAF-free
+// even when a stale entry is overwritten after #include invalidation.
+std::unordered_map<Hash128, std::shared_ptr<const FxCacheEntry>, Hash128Hasher> g_fxCache;
 std::unordered_map<uint64_t, std::vector<SessionIncEntry>> g_sessionIncHashes;
 size_t g_fxCacheTotalBlobBytes = 0;
 bool g_fxCacheDirty = false;
+
+void storeFxCacheEntryLocked(const Hash128& key, std::vector<IncludeDep>&& deps,
+                             const void* blobPtr, DWORD blobSize, bool allowOverwrite) {
+    auto existing = g_fxCache.find(key);
+    if (existing != g_fxCache.end()) {
+        if (!allowOverwrite) return;
+        const size_t oldSize = existing->second ? existing->second->blob.size() : 0u;
+        const size_t baseBytes = (g_fxCacheTotalBlobBytes >= oldSize) ? (g_fxCacheTotalBlobBytes - oldSize) : 0u;
+        if (baseBytes + blobSize > kFxCacheMaxTotalBytes) return;
+        auto ent = std::make_shared<FxCacheEntry>();
+        ent->deps = std::move(deps);
+        ent->blob.assign(static_cast<const uint8_t*>(blobPtr),
+                         static_cast<const uint8_t*>(blobPtr) + blobSize);
+        existing->second = std::move(ent);
+        g_fxCacheTotalBlobBytes = baseBytes + blobSize;
+        g_fxCacheDirty = true;
+        return;
+    }
+    if (g_fxCache.size() >= kFxCacheMaxEntries ||
+        g_fxCacheTotalBlobBytes + blobSize > kFxCacheMaxTotalBytes) {
+        return;
+    }
+    auto ent = std::make_shared<FxCacheEntry>();
+    ent->deps = std::move(deps);
+    ent->blob.assign(static_cast<const uint8_t*>(blobPtr),
+                     static_cast<const uint8_t*>(blobPtr) + blobSize);
+    g_fxCacheTotalBlobBytes += blobSize;
+    g_fxCache.emplace(key, std::move(ent));
+    g_fxCacheDirty = true;
+}
 
 void setSessionIncHashLocked(int32_t includeType, std::string_view name, bool ok, uint64_t hash) {
     const uint64_t keyHash = hashIncludeKey(includeType, name);
@@ -475,8 +506,8 @@ void loadFxCacheFromDisk(LoadOptLogFn logFn) {
             depCount > 64u) {
             break;
         }
-        FxCacheEntry ent;
-        ent.deps.reserve(depCount);
+        auto ent = std::make_shared<FxCacheEntry>();
+        ent->deps.reserve(depCount);
         bool ok = true;
         for (uint32_t d = 0; d < depCount; ++d) {
             IncludeDep dep;
@@ -493,7 +524,7 @@ void loadFxCacheFromDisk(LoadOptLogFn logFn) {
                 ok = false;
                 break;
             }
-            ent.deps.push_back(std::move(dep));
+            ent->deps.push_back(std::move(dep));
         }
         if (!ok) break;
 
@@ -503,13 +534,14 @@ void loadFxCacheFromDisk(LoadOptLogFn logFn) {
             g_fxCacheTotalBlobBytes + blobSize > kFxCacheMaxTotalBytes) {
             break;
         }
-        ent.blob.resize(blobSize);
-        if (std::fread(ent.blob.data(), 1, blobSize, fp) != blobSize) {
+        ent->blob.resize(blobSize);
+        if (std::fread(ent->blob.data(), 1, blobSize, fp) != blobSize) {
             break;
         }
-        g_fxCacheTotalBlobBytes += blobSize;
-        g_fxCache.emplace(key, std::move(ent));
-        ++loaded;
+        if (g_fxCache.emplace(key, std::move(ent)).second) {
+            g_fxCacheTotalBlobBytes += blobSize;
+            ++loaded;
+        }
     }
 
     std::fclose(fp);
@@ -543,8 +575,9 @@ void saveFxCacheToDiskLocked() {
 
     for (const auto& kv : g_fxCache) {
         if (!ok) break;
+        if (!kv.second) continue;
         const Hash128& key = kv.first;
-        const FxCacheEntry& ent = kv.second;
+        const FxCacheEntry& ent = *kv.second;
         uint32_t depCount = static_cast<uint32_t>(ent.deps.size());
         ok = ok && (std::fwrite(&key.lo, sizeof(uint64_t), 1, fp) == 1);
         ok = ok && (std::fwrite(&key.hi, sizeof(uint64_t), 1, fp) == 1);
@@ -773,32 +806,39 @@ struct DeferredEffectCompilerShim {
         }
         Hash128 key = sh.finish();
 
-        // Check binary FX cache first (entries are immutable & insert-once; pointer stays valid after unlock)
-        const FxCacheEntry* cachedEntry = nullptr;
+        // Check binary FX cache first (shared_ptr keeps immutable entry alive if overwritten)
+        std::shared_ptr<const FxCacheEntry> cachedEntry;
         EnterCriticalSection(&g_fxCacheCs);
         auto it = g_fxCache.find(key);
-        if (it != g_fxCache.end() && !it->second.blob.empty()) {
-            cachedEntry = &it->second;
+        if (it != g_fxCache.end() && it->second && !it->second->blob.empty()) {
+            cachedEntry = it->second;
         }
         LeaveCriticalSection(&g_fxCacheCs);
 
-        if (cachedEntry && g_fnD3DXCreateBuffer && ppEffect) {
-            void* bufObj = nullptr;
-            if (SUCCEEDED(g_fnD3DXCreateBuffer(static_cast<DWORD>(cachedEntry->blob.size()), &bufObj)) && bufObj) {
-                auto* b = reinterpret_cast<ID3DXBufferMin*>(bufObj);
-                void* ptr = b->lpVtbl->GetBufferPointer(b);
-                if (ptr) {
-                    std::memcpy(ptr, cachedEntry->blob.data(), cachedEntry->blob.size());
-                    *ppEffect = bufObj;
-                    g_l10DiceHits.fetch_add(1, std::memory_order_relaxed);
-                    g_l10HitTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
-                    return S_OK;
+        bool staleHit = false;
+        if (cachedEntry) {
+            if (verifyIncludeDeps(s->pInclude, cachedEntry->deps)) {
+                if (g_fnD3DXCreateBuffer && ppEffect) {
+                    void* bufObj = nullptr;
+                    if (SUCCEEDED(g_fnD3DXCreateBuffer(static_cast<DWORD>(cachedEntry->blob.size()), &bufObj)) && bufObj) {
+                        auto* b = reinterpret_cast<ID3DXBufferMin*>(bufObj);
+                        void* ptr = b->lpVtbl->GetBufferPointer(b);
+                        if (ptr) {
+                            std::memcpy(ptr, cachedEntry->blob.data(), cachedEntry->blob.size());
+                            *ppEffect = bufObj;
+                            g_l10DiceHits.fetch_add(1, std::memory_order_relaxed);
+                            g_l10HitTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
+                            return S_OK;
+                        }
+                        b->lpVtbl->Release(b);
+                    }
                 }
-                b->lpVtbl->Release(b);
+            } else {
+                staleHit = true;
             }
         }
 
-        // Cache miss: compile via real D3DXCreateEffectCompiler
+        // Cache miss: compile via real D3DXCreateEffectCompiler with TrackingInclude
         std::vector<D3DXMacro> macros;
         const D3DXMacro* macroPtr = nullptr;
         if (!s->defines.empty()) {
@@ -810,10 +850,13 @@ struct DeferredEffectCompilerShim {
             macroPtr = macros.data();
         }
 
+        std::vector<IncludeDep> deps;
+        TrackingInclude tracker{&g_trackingIncludeVtbl, reinterpret_cast<ID3DXIncludeMin*>(s->pInclude), &deps};
+        void* includeArg = s->pInclude ? static_cast<void*>(&tracker) : nullptr;
         void* realComp = nullptr;
         HRESULT hr = g_origD3DXCreateEffectCompiler(
             s->srcData.data(), static_cast<UINT>(s->srcData.size()),
-            macroPtr, s->pInclude, s->createFlags, &realComp, ppErrorMsgs);
+            macroPtr, includeArg, s->createFlags, &realComp, ppErrorMsgs);
         if (FAILED(hr) || !realComp) {
             g_l10Fallbacks.fetch_add(1, std::memory_order_relaxed);
             return hr;
@@ -841,16 +884,7 @@ struct DeferredEffectCompilerShim {
             DWORD sz = b->lpVtbl->GetBufferSize(b);
             if (ptr && sz >= 8u && sz <= 16u * 1024u * 1024u) {
                 EnterCriticalSection(&g_fxCacheCs);
-                if (g_fxCache.size() < kFxCacheMaxEntries &&
-                    g_fxCacheTotalBlobBytes + sz <= kFxCacheMaxTotalBytes &&
-                    g_fxCache.find(key) == g_fxCache.end()) {
-                    FxCacheEntry ent;
-                    ent.blob.assign(static_cast<const uint8_t*>(ptr),
-                                    static_cast<const uint8_t*>(ptr) + sz);
-                    g_fxCacheTotalBlobBytes += sz;
-                    g_fxCache.emplace(key, std::move(ent));
-                    g_fxCacheDirty = true;
-                }
+                storeFxCacheEntryLocked(key, std::move(deps), ptr, sz, staleHit);
                 LeaveCriticalSection(&g_fxCacheCs);
             }
         }
@@ -942,23 +976,29 @@ PR_HOOK_ALIGN HRESULT __stdcall hookShaderMgrCreateEffect(
     sh.updateU32(Flags);
     Hash128 key = sh.finish();
 
-    // Entries are immutable & insert-once; pointer stays valid across rehash/insert after unlock
-    const FxCacheEntry* cachedEntry = nullptr;
+    // shared_ptr keeps immutable entry alive across concurrent stale overwrites
+    std::shared_ptr<const FxCacheEntry> cachedEntry;
     EnterCriticalSection(&g_fxCacheCs);
     auto it = g_fxCache.find(key);
-    if (it != g_fxCache.end() && !it->second.blob.empty()) {
-        cachedEntry = &it->second;
+    if (it != g_fxCache.end() && it->second && !it->second->blob.empty()) {
+        cachedEntry = it->second;
     }
     LeaveCriticalSection(&g_fxCacheCs);
 
-    if (cachedEntry && verifyIncludeDeps(pInclude, cachedEntry->deps)) {
-        HRESULT hr = g_origD3DXCreateEffect(
-            pDevice, cachedEntry->blob.data(), static_cast<UINT>(cachedEntry->blob.size()),
-            nullptr, nullptr, Flags, pPool, ppEffect, ppCompilationErrors);
-        if (SUCCEEDED(hr) && *ppEffect) {
-            g_l10MgrHits.fetch_add(1, std::memory_order_relaxed);
-            g_l10HitTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
-            return hr;
+    bool staleHit = false;
+    if (cachedEntry) {
+        if (verifyIncludeDeps(pInclude, cachedEntry->deps)) {
+            HRESULT hr = g_origD3DXCreateEffect(
+                pDevice, cachedEntry->blob.data(), static_cast<UINT>(cachedEntry->blob.size()),
+                nullptr, nullptr, Flags, pPool, ppEffect, ppCompilationErrors);
+            if (SUCCEEDED(hr) && *ppEffect) {
+                g_l10MgrHits.fetch_add(1, std::memory_order_relaxed);
+                g_l10HitTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
+                return hr;
+            }
+            staleHit = true;
+        } else {
+            staleHit = true;
         }
     }
 
@@ -1017,17 +1057,7 @@ PR_HOOK_ALIGN HRESULT __stdcall hookShaderMgrCreateEffect(
                     }
                     if (SUCCEEDED(hrE) && *ppEffect) {
                         EnterCriticalSection(&g_fxCacheCs);
-                        if (g_fxCache.size() < kFxCacheMaxEntries &&
-                            g_fxCacheTotalBlobBytes + sz <= kFxCacheMaxTotalBytes &&
-                            g_fxCache.find(key) == g_fxCache.end()) {
-                            FxCacheEntry ent;
-                            ent.deps = std::move(deps);
-                            ent.blob.assign(static_cast<const uint8_t*>(ptr),
-                                            static_cast<const uint8_t*>(ptr) + sz);
-                            g_fxCacheTotalBlobBytes += sz;
-                            g_fxCache.emplace(key, std::move(ent));
-                            g_fxCacheDirty = true;
-                        }
+                        storeFxCacheEntryLocked(key, std::move(deps), ptr, sz, staleHit);
                         LeaveCriticalSection(&g_fxCacheCs);
                         b->lpVtbl->Release(b);
                         g_l10MgrMisses.fetch_add(1, std::memory_order_relaxed);
@@ -1231,6 +1261,13 @@ void installLoadOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg,
             installFastUiTexLoad(rendBase, logFn);
         }
     }
+}
+
+void resetLoadOptSessionCaches() {
+    if (!g_fxCacheCsInit) return;
+    EnterCriticalSection(&g_fxCacheCs);
+    g_sessionIncHashes.clear();
+    LeaveCriticalSection(&g_fxCacheCs);
 }
 
 void flushLoadOptCaches() {

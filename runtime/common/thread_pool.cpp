@@ -16,12 +16,11 @@
 
 namespace propti {
 
-namespace {
-thread_local bool g_inWorker = false;
-} // namespace
-
 struct ThreadPool::Impl {
 #ifdef _WIN32
+    static constexpr uint32_t kUnclaimedMask = 0xFFFFu;
+    static constexpr uint32_t kActiveOne = 1u << 16;
+
     // (a) Read-mostly dispatch payload
     struct alignas(64) DispatchGroup {
         SliceFn currentFn = nullptr;
@@ -43,12 +42,16 @@ struct ThreadPool::Impl {
     } work;
 
     // (d) Completion barrier group
+    // slots: [0..15] = unclaimed worker slots, [16..31] = active workers inside drainSlices.
     struct alignas(64) DoneGroup {
         SRWLOCK doneLock = SRWLOCK_INIT;
         CONDITION_VARIABLE cvDone = CONDITION_VARIABLE_INIT;
-        std::atomic<uint32_t> remainingWorkers{0};
+        std::atomic<uint32_t> slots{0};
         std::atomic<bool> mainWaiting{false};
     } done;
+
+    // (e) Worker thread IDs in one cache line (for re-entrancy guard without TLS).
+    alignas(64) std::atomic<uint32_t> workerTids_[kMaxWorkerThreads] = {};
 
     // Cold lifecycle & timer calibration state
     alignas(64) std::vector<HANDLE> threads;
@@ -64,13 +67,28 @@ struct ThreadPool::Impl {
         uint32_t idx;
     };
 
+    static_assert(sizeof(workerTids_) == 64, "workerTids_ must fit in one 64B cache line");
+
     PR_HOOK_ALIGN static DWORD WINAPI workerMain(LPVOID arg);
+    bool tryClaimSlot() noexcept;
     void runWorker(uint32_t workerIdx);
     void drainSlices(uint32_t workerIdx);
 #endif
 };
 
 #ifdef _WIN32
+bool ThreadPool::Impl::tryClaimSlot() noexcept {
+    uint32_t s = done.slots.load(std::memory_order_acquire);
+    while ((s & kUnclaimedMask) != 0u) {
+        if (done.slots.compare_exchange_weak(
+                s, (s - 1u) + kActiveOne,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void ThreadPool::Impl::drainSlices(uint32_t workerIdx) {
     const uint32_t total = dispatch.totalCount;
     const uint32_t step = dispatch.grain;
@@ -86,12 +104,6 @@ void ThreadPool::Impl::drainSlices(uint32_t workerIdx) {
 }
 
 void ThreadPool::Impl::runWorker(uint32_t workerIdx) {
-    struct InWorkerGuard {
-        bool prev;
-        InWorkerGuard() : prev(g_inWorker) { g_inWorker = true; }
-        ~InWorkerGuard() { g_inWorker = prev; }
-    } inWorkerGuard;
-
     uint32_t seenGen = 0;
     for (;;) {
         uint32_t curGen = dispatch.jobGen.load(std::memory_order_acquire);
@@ -100,9 +112,9 @@ void ThreadPool::Impl::runWorker(uint32_t workerIdx) {
             spinWaitUntil(
                 [&]() noexcept {
                     curGen = dispatch.jobGen.load(std::memory_order_acquire);
-                    return curGen != seenGen;
+                    return curGen != seenGen || dispatch.stopFlag.load(std::memory_order_acquire);
                 },
-                useTsc, limit, 128, 31);
+                useTsc, limit, 128, 7);
         }
         if (curGen == seenGen && !dispatch.stopFlag.load(std::memory_order_acquire)) {
             AcquireSRWLockExclusive(&work.workLock);
@@ -119,11 +131,18 @@ void ThreadPool::Impl::runWorker(uint32_t workerIdx) {
         if (stopping && curGen == seenGen) {
             return;
         }
+        if (curGen == seenGen) {
+            continue;
+        }
         seenGen = curGen;
+
+        if (!tryClaimSlot()) {
+            continue;
+        }
 
         drainSlices(workerIdx);
 
-        if (done.remainingWorkers.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+        if (done.slots.fetch_sub(kActiveOne, std::memory_order_seq_cst) == kActiveOne) {
             if (done.mainWaiting.load(std::memory_order_seq_cst)) {
                 AcquireSRWLockExclusive(&done.doneLock);
                 ReleaseSRWLockExclusive(&done.doneLock);
@@ -170,14 +189,19 @@ void ThreadPool::start(uint32_t numWorkers) {
         impl_->useTsc = false;
     }
 
-    workerCount_ = numWorkers;
-    impl_->threads.reserve(numWorkers);
-    for (uint32_t i = 0; i < numWorkers; ++i) {
-        const uint32_t workerIdx = static_cast<uint32_t>(impl_->threads.size()) + 1;
+    const uint32_t cappedWorkers = std::min(numWorkers, kMaxWorkerThreads);
+    workerCount_ = cappedWorkers;
+    impl_->threads.reserve(cappedWorkers);
+    for (uint32_t i = 0; i < cappedWorkers; ++i) {
+        const uint32_t slot = static_cast<uint32_t>(impl_->threads.size());
+        const uint32_t workerIdx = slot + 1u;
         auto* arg = new Impl::WorkerStartArg{impl_, workerIdx};
-        HANDLE h = CreateThread(nullptr, 0, &Impl::workerMain, arg, 0, nullptr);
+        DWORD tid = 0;
+        HANDLE h = CreateThread(nullptr, 0, &Impl::workerMain, arg, CREATE_SUSPENDED, &tid);
         if (h) {
+            impl_->workerTids_[slot].store(tid, std::memory_order_release);
             impl_->threads.push_back(h);
+            ResumeThread(h);
         } else {
             delete arg;
         }
@@ -219,40 +243,73 @@ void ThreadPool::stop() {
 
 void ThreadPool::parallelFor(uint32_t count, uint32_t minGrain, SliceFn fn, void* userCtx) {
     if (count == 0 || !fn) return;
-    if (!impl_ || workerCount_ == 0 || g_inWorker || minGrain == 0 || (count / 2) < minGrain) {
+    if (!impl_ || workerCount_ == 0 || minGrain == 0 || (count / 2) < minGrain) {
         fn(0, count, 0, userCtx);
         return;
     }
 
 #ifdef _WIN32
+    const uint32_t selfTid = GetCurrentThreadId();
+    for (uint32_t i = 0; i < workerCount_; ++i) {
+        if (impl_->workerTids_[i].load(std::memory_order_relaxed) == selfTid) {
+            fn(0, count, 0, userCtx);
+            return;
+        }
+    }
+
+    const uint32_t grain = std::max<uint32_t>(1u, minGrain);
+    const uint32_t sliceCount = (count - 1u) / grain + 1u;
+    const uint32_t needed = std::min(workerCount_, sliceCount - 1u);
+    if (needed == 0u) {
+        fn(0, count, 0, userCtx);
+        return;
+    }
+
     impl_->dispatch.currentFn = fn;
     impl_->dispatch.currentCtx = userCtx;
     impl_->dispatch.totalCount = count;
-    impl_->dispatch.grain = std::max<uint32_t>(1, minGrain);
+    impl_->dispatch.grain = grain;
     impl_->nextIndex.store(0, std::memory_order_relaxed);
-    impl_->done.remainingWorkers.store(workerCount_, std::memory_order_release);
+    impl_->done.slots.store(needed, std::memory_order_release);
     impl_->dispatch.jobGen.fetch_add(1, std::memory_order_seq_cst);
 
     if (impl_->work.sleepingWorkers.load(std::memory_order_seq_cst) > 0) {
         AcquireSRWLockExclusive(&impl_->work.workLock);
         ReleaseSRWLockExclusive(&impl_->work.workLock);
-        WakeAllConditionVariable(&impl_->work.cvWork);
+        if (needed == 1u) {
+            WakeConditionVariable(&impl_->work.cvWork);
+        } else {
+            WakeAllConditionVariable(&impl_->work.cvWork);
+        }
     }
 
     // Calling thread participates as worker 0 so it never sits idle.
     impl_->drainSlices(0);
 
-    if (impl_->done.remainingWorkers.load(std::memory_order_acquire) > 0) {
+    // Atomically revoke any worker slots that were never claimed.
+    uint32_t s = impl_->done.slots.load(std::memory_order_acquire);
+    for (;;) {
+        const uint32_t unclaimed = s & Impl::kUnclaimedMask;
+        if (unclaimed == 0u) break;
+        if (impl_->done.slots.compare_exchange_weak(
+                s, s - unclaimed,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            s -= unclaimed;
+            break;
+        }
+    }
+
+    if (s != 0u) {
         const uint64_t limit = impl_->useTsc ? impl_->tscMainSpin : static_cast<uint64_t>(impl_->mainSpinTicks);
         const bool finished = spinWaitUntil(
             [&]() noexcept {
-                return impl_->done.remainingWorkers.load(std::memory_order_acquire) == 0;
+                return impl_->done.slots.load(std::memory_order_acquire) == 0u;
             },
             impl_->useTsc, limit);
         if (!finished) {
             AcquireSRWLockExclusive(&impl_->done.doneLock);
             impl_->done.mainWaiting.store(true, std::memory_order_seq_cst);
-            while (impl_->done.remainingWorkers.load(std::memory_order_seq_cst) > 0) {
+            while (impl_->done.slots.load(std::memory_order_seq_cst) != 0u) {
                 SleepConditionVariableSRW(&impl_->done.cvDone, &impl_->done.doneLock, INFINITE, 0);
             }
             impl_->done.mainWaiting.store(false, std::memory_order_release);

@@ -71,6 +71,17 @@ private:
     bool ok_ = false;
 };
 
+inline void writeRel32Instr(uint8_t* site, uint8_t opcode, size_t len, const void* newTarget) noexcept {
+    site[0] = opcode;
+    const intptr_t diff = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(newTarget)) -
+                          static_cast<intptr_t>(reinterpret_cast<uintptr_t>(site + 5));
+    const int32_t rel = static_cast<int32_t>(diff);
+    std::memcpy(site + 1, &rel, sizeof(rel));
+    for (size_t i = 5u; i < len; ++i) {
+        site[i] = 0x90;
+    }
+}
+
 inline bool patchVtableSlotAt(void** slot, uintptr_t expectedTarget, const void* newTarget,
                               void** outOrig, LogFn logFn = nullptr, const char* label = nullptr) {
     const char* name = label ? label : "<unnamed>";
@@ -86,14 +97,13 @@ inline bool patchVtableSlotAt(void** slot, uintptr_t expectedTarget, const void*
         }
         return false;
     }
-    DWORD oldProt = 0;
-    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
+    ScopedProtect guard(slot, sizeof(void*), PAGE_READWRITE);
+    if (!guard.ok()) {
         if (logFn) logFn("skip vslot %s: VirtualProtect failed at %p", name, slot);
         return false;
     }
     void* prev = InterlockedExchangePointer(slot, const_cast<void*>(newTarget));
     if (outOrig) *outOrig = prev;
-    VirtualProtect(slot, sizeof(void*), oldProt, &oldProt);
     return true;
 }
 
@@ -145,18 +155,14 @@ inline bool patchRel32Call(uint8_t* site, uintptr_t expectedTarget, const void* 
         }
         return false;
     }
-    DWORD oldProt = 0;
-    if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+    ScopedProtect guard(site, 5u, PAGE_EXECUTE_READWRITE);
+    if (!guard.ok()) {
         if (logFn) logFn("skip call %s @ %p: VirtualProtect failed", name, site);
         return false;
     }
     if (outOrig) *outOrig = reinterpret_cast<void*>(actualTarget);
-    const intptr_t diff = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(newTarget)) -
-                          static_cast<intptr_t>(reinterpret_cast<uintptr_t>(site + 5));
-    const int32_t newRel = static_cast<int32_t>(diff);
-    std::memcpy(site + 1, &newRel, sizeof(newRel));
-    VirtualProtect(site, 5, oldProt, &oldProt);
-    FlushInstructionCache(GetCurrentProcess(), site, 5);
+    writeRel32Instr(site, 0xE8, 5u, newTarget);
+    guard.flushCode();
     return true;
 }
 
@@ -173,21 +179,13 @@ inline bool patchBytesToCall(uint8_t* site, const uint8_t* expected, size_t len,
         if (logFn) logFn("skip bytes->call %s: byte mismatch at %p", name, site);
         return false;
     }
-    DWORD oldProt = 0;
-    if (!VirtualProtect(site, len, PAGE_EXECUTE_READWRITE, &oldProt)) {
+    ScopedProtect guard(site, len, PAGE_EXECUTE_READWRITE);
+    if (!guard.ok()) {
         if (logFn) logFn("skip bytes->call %s: VirtualProtect failed at %p", name, site);
         return false;
     }
-    site[0] = 0xE8;
-    const intptr_t diff = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(newTarget)) -
-                          static_cast<intptr_t>(reinterpret_cast<uintptr_t>(site + 5));
-    const int32_t newRel = static_cast<int32_t>(diff);
-    std::memcpy(site + 1, &newRel, sizeof(newRel));
-    for (size_t i = 5; i < len; ++i) {
-        site[i] = 0x90;
-    }
-    VirtualProtect(site, len, oldProt, &oldProt);
-    FlushInstructionCache(GetCurrentProcess(), site, len);
+    writeRel32Instr(site, 0xE8, len, newTarget);
+    guard.flushCode();
     return true;
 }
 
@@ -256,14 +254,7 @@ inline bool patchRel32Jump(uint8_t* site, const uint8_t* expected, size_t len,
         if (logFn) logFn("skip jmp %s: VirtualProtect failed at %p", name, site);
         return false;
     }
-    site[0] = 0xE9;
-    const intptr_t diff = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(newTarget)) -
-                          static_cast<intptr_t>(reinterpret_cast<uintptr_t>(site + 5));
-    const int32_t newRel = static_cast<int32_t>(diff);
-    std::memcpy(site + 1, &newRel, sizeof(newRel));
-    for (size_t i = 5u; i < len; ++i) {
-        site[i] = 0x90;
-    }
+    writeRel32Instr(site, 0xE9, len, newTarget);
     guard.flushCode();
     return true;
 }
@@ -290,11 +281,7 @@ inline bool patchDetourWithTrampoline(uint8_t* site, const uint8_t* expected, si
         return false;
     }
     std::memcpy(tramp, expected ? expected : site, len);
-    tramp[len] = 0xE9;
-    const intptr_t backDiff = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(site + len)) -
-                              static_cast<intptr_t>(reinterpret_cast<uintptr_t>(tramp + trampSize));
-    const int32_t backRel = static_cast<int32_t>(backDiff);
-    std::memcpy(tramp + len + 1u, &backRel, sizeof(backRel));
+    writeRel32Instr(tramp + len, 0xE9, 5u, site + len);
     FlushInstructionCache(GetCurrentProcess(), tramp, trampSize);
 
     ScopedProtect guard(site, len, PAGE_EXECUTE_READWRITE);
@@ -303,14 +290,7 @@ inline bool patchDetourWithTrampoline(uint8_t* site, const uint8_t* expected, si
         return false;
     }
     if (outOrig) *outOrig = tramp;
-    site[0] = 0xE9;
-    const intptr_t hookDiff = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(newTarget)) -
-                              static_cast<intptr_t>(reinterpret_cast<uintptr_t>(site + 5));
-    const int32_t hookRel = static_cast<int32_t>(hookDiff);
-    std::memcpy(site + 1, &hookRel, sizeof(hookRel));
-    for (size_t i = 5u; i < len; ++i) {
-        site[i] = 0x90;
-    }
+    writeRel32Instr(site, 0xE9, len, newTarget);
     guard.flushCode();
     return true;
 }

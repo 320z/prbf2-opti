@@ -90,11 +90,11 @@ void** g_exeTerrainPtr = nullptr;
 void** g_gameLogicPtr = nullptr;
 float** g_cullUpdateFactorPtr = nullptr;
 uint32_t* g_cidSoldierPtr = nullptr;
-uint32_t* g_cidEnginePtr = nullptr;
-uint32_t* g_cidFireArmPtr = nullptr;
-uint32_t* g_cidEffectBundlePtr = nullptr;
-uint32_t* g_cidAirDraftEffPtr = nullptr;
-uint32_t* g_cidWheelEffPtr = nullptr;
+uint32_t g_cidEngine = 0;
+uint32_t g_cidFireArm = 0;
+uint32_t g_cidEffectBundle = 0;
+uint32_t g_cidAirDraftEff = 0;
+uint32_t g_cidWheelEff = 0;
 
 struct HotUpdateEntry {
     void* obj;              // +0x00 (nullptr indicates tombstone)
@@ -135,6 +135,7 @@ std::vector<uint32_t> g_nonEbIndices;
 std::vector<PendingMidAdd> g_pendingMidAdds;
 uint32_t g_pendingMidAddSeq = 0;
 bool g_flatDirty = true;
+bool g_nonEbDirty = false;
 uint32_t g_flatLiveCount = 0;
 uint32_t g_flatTombstones = 0;
 
@@ -173,13 +174,8 @@ HotUpdateEntry buildFlatEntry(uint32_t id, void* obj, uint32_t reuseMetaIdx = 0x
         cid = reinterpret_cast<FnGetU32>(vtblOf(tmpl)[0x10 / 4])(tmpl);
     }
 
-    const uint32_t cidEng = g_cidEnginePtr ? *g_cidEnginePtr : 0;
-    const uint32_t cidGun = g_cidFireArmPtr ? *g_cidFireArmPtr : 0;
-    const uint32_t cidEb  = g_cidEffectBundlePtr ? *g_cidEffectBundlePtr : 0;
-    const uint32_t cidAir = g_cidAirDraftEffPtr ? *g_cidAirDraftEffPtr : 0;
-    const uint32_t cidWhl = g_cidWheelEffPtr ? *g_cidWheelEffPtr : 0;
-
-    e.isExemptFar = (cid == cidEng || cid == cidGun || cid == cidEb || cid == cidAir || cid == cidWhl) ? 1u : 0u;
+    e.isExemptFar = (cid == g_cidEngine || cid == g_cidFireArm || cid == g_cidEffectBundle ||
+                     cid == g_cidAirDraftEff || cid == g_cidWheelEff) ? 1u : 0u;
 
     if (oVt == g_effectBundleVtbl && tmpl) {
         e.isEb = 1u;
@@ -292,6 +288,7 @@ void rebuildFlatUpdate(void* objMgr) {
     g_pendingMidAdds.clear();
     g_pendingMidAddSeq = 0;
     g_flatDirty = false;
+    g_nonEbDirty = false;
     ++g_statUpdRebuilds;
 }
 
@@ -322,6 +319,7 @@ void compactFlatUpdate() {
     g_ebMeta.swap(g_compactMetaBuf);
     g_flatLiveCount = static_cast<uint32_t>(dst);
     g_flatTombstones = 0;
+    g_nonEbDirty = false;
 }
 
 inline void tombstoneById(uint32_t id) {
@@ -336,7 +334,10 @@ inline void tombstoneById(uint32_t id) {
 }
 
 inline bool isEffectBundleDormant(void* obj, EbMeta& e, uint32_t objFlags) {
-    if (!e.ebCanBeDormant) { ++g_statUpdEbActWater; return false; }
+    if (!e.ebCanBeDormant) {
+        if (g_logEnabled) ++g_statUpdEbActWater;
+        return false;
+    }
     const auto* eb = static_cast<const uint8_t*>(obj);
     // Refresh cached parent / PCO metadata if EffectBundle was reparented (pooled objects reuse slots)
     void* curParent = *reinterpret_cast<void* const*>(eb + 0x28);
@@ -356,16 +357,16 @@ inline bool isEffectBundleDormant(void* obj, EbMeta& e, uint32_t objFlags) {
         return false; // run one retail tick on reparent transition, then resume fast-skipping
     }
     if (eb[0x15C] != 0) return false; // m_startOnNextUpdate
-    if (eb[0x15D] == 0) { ++g_statUpdEbActKeep; return false; } // !m_keepUpdating
-    if (*reinterpret_cast<const int32_t*>(eb + 0x160) != 0) { ++g_statUpdEbActPlay; return false; } // m_numEmittersPlaying
-    if (*reinterpret_cast<const uint32_t*>(eb + 0x164) != 0xBF800000u) { ++g_statUpdEbActTtl; return false; } // m_timeToLive != -1.0f
+    if (eb[0x15D] == 0) { if (g_logEnabled) ++g_statUpdEbActKeep; return false; } // !m_keepUpdating
+    if (*reinterpret_cast<const int32_t*>(eb + 0x160) != 0) { if (g_logEnabled) ++g_statUpdEbActPlay; return false; } // m_numEmittersPlaying
+    if (*reinterpret_cast<const uint32_t*>(eb + 0x164) != 0xBF800000u) { if (g_logEnabled) ++g_statUpdEbActTtl; return false; } // m_timeToLive != -1.0f
     // m_instances VC7.1 vector (+0x170): _First at +0x174, _Last at +0x178
-    if (*reinterpret_cast<void* const*>(eb + 0x174) != *reinterpret_cast<void* const*>(eb + 0x178)) { ++g_statUpdEbActInst; return false; }
+    if (*reinterpret_cast<void* const*>(eb + 0x174) != *reinterpret_cast<void* const*>(eb + 0x178)) { if (g_logEnabled) ++g_statUpdEbActInst; return false; }
     // m_startSound (+0x168): stopEffects() stops sound & clears m_effectsPlaying; only active when m_effectsPlaying != 0
-    if (*reinterpret_cast<void* const*>(eb + 0x168) != nullptr && eb[0x15E] != 0) { ++g_statUpdEbActPlay; return false; }
+    if (*reinterpret_cast<void* const*>(eb + 0x168) != nullptr && eb[0x15E] != 0) { if (g_logEnabled) ++g_statUpdEbActPlay; return false; }
     // Water-trigger enabled bundles (ebCanBeDormant == 2): dormant if !m_effectsPlaying AND outside water depth range
     if (e.ebCanBeDormant == 2u) {
-        if (eb[0x15E] != 0) { ++g_statUpdEbActWater; return false; } // currently playing water effects
+        if (eb[0x15E] != 0) { if (g_logEnabled) ++g_statUpdEbActWater; return false; } // currently playing water effects
         if (e.ebParentIsSoldier && e.ebExpectedParent != nullptr &&
             *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(e.ebExpectedParent) + 0x28) != nullptr) {
             // Retail 0x643515..0x64351C: soldier inside vehicle skips water trigger -> no-op when !m_effectsPlaying
@@ -383,13 +384,13 @@ inline bool isEffectBundleDormant(void* obj, EbMeta& e, uint32_t objFlags) {
             return true;
         }
         void* terrain = g_exeTerrainPtr ? *g_exeTerrainPtr : nullptr;
-        if (!terrain) { ++g_statUpdEbActWater; return false; }
+        if (!terrain) { if (g_logEnabled) ++g_statUpdEbActWater; return false; }
         using FnGetWaterLevel = float (__attribute__((thiscall)) *)(void*, const float*);
         const float waterLevel = reinterpret_cast<FnGetWaterLevel>(vtblOf(terrain)[0x94 / 4])(terrain, pos);
         const float depth = waterLevel - py;
         if (depth > 0.0f && depth >= e.ebWaterMin && depth <= e.ebWaterMax) {
             e.ebWaterDryCached = 0u;
-            ++g_statUpdEbActWater;
+            if (g_logEnabled) ++g_statUpdEbActWater;
             return false;
         }
         e.ebLastX = px;
@@ -405,7 +406,7 @@ inline void insertSortedFlatEntry(uint32_t id, void* obj) {
     if (g_flatUpdate.empty() || id > g_flatUpdate.back().id) {
         const uint32_t idx = static_cast<uint32_t>(g_flatUpdate.size());
         HotUpdateEntry ne = buildFlatEntry(id, obj);
-        if (!ne.isEb) g_nonEbIndices.push_back(idx);
+        if (!g_nonEbDirty && !ne.isEb) g_nonEbIndices.push_back(idx);
         g_flatUpdate.push_back(ne);
         ++g_flatLiveCount;
         ++g_statUpdIncAdd;
@@ -424,20 +425,26 @@ inline void insertSortedFlatEntry(uint32_t id, void* obj) {
         HotUpdateEntry ne = buildFlatEntry(id, obj, reuseMetaIdx);
         *it = ne;
         if (wasNonEb != (ne.isEb == 0u)) {
-            rebuildNonEbIndices();
+            g_nonEbDirty = true;
         }
         ++g_statUpdIncAdd;
     } else {
         g_flatUpdate.insert(it, buildFlatEntry(id, obj));
         ++g_flatLiveCount;
-        rebuildNonEbIndices();
+        g_nonEbDirty = true;
         ++g_statUpdIncAdd;
     }
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookAddObjectToUpdate(void* objMgr, void* obj) {
+    const uint32_t before = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(objMgr) + 0x50);
     g_origAddToUpdate(objMgr, obj);
     if (!obj || objMgr != g_trackedObjMgr || g_flatDirty) return;
+    const uint32_t after = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(objMgr) + 0x50);
+    if (after != before + 1u) {
+        if (after != before) g_flatDirty = true;
+        return;
+    }
 
     const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x10);
     const bool inLoop = (static_cast<const uint8_t*>(objMgr)[0x30] != 0);
@@ -445,7 +452,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookAddObjectToUpdate(void* objMgr,
     if (g_flatUpdate.empty() || id > g_flatUpdate.back().id) {
         const uint32_t idx = static_cast<uint32_t>(g_flatUpdate.size());
         HotUpdateEntry ne = buildFlatEntry(id, obj);
-        if (!ne.isEb) g_nonEbIndices.push_back(idx);
+        if (!g_nonEbDirty && !ne.isEb) g_nonEbIndices.push_back(idx);
         g_flatUpdate.push_back(ne);
         ++g_flatLiveCount;
         ++g_statUpdIncAdd;
@@ -497,6 +504,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookDeleteAllRegisteredObjects(void
     g_flatLiveCount = 0;
     g_flatTombstones = 0;
     g_flatDirty = true;
+    g_nonEbDirty = false;
     propti::notifyLevelReset();
     g_origDeleteAllReg(objMgr);
 }
@@ -625,6 +633,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
             processNonEb(e, obj, objFlags);
         }
     } else {
+        if (g_nonEbDirty) {
+            rebuildNonEbIndices();
+            g_nonEbDirty = false;
+        }
         for (size_t k = 0; k < g_nonEbIndices.size(); ++k) {
             if (k + 4 < g_nonEbIndices.size()) {
                 const uint32_t pIdx = g_nonEbIndices[k + 4];
@@ -715,7 +727,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
                     ++pi;
                 }
                 g_flatUpdate.swap(g_mergeUpdateBuf);
-                rebuildNonEbIndices();
+                g_nonEbDirty = true;
             }
         }
         g_pendingMidAdds.clear();
@@ -756,6 +768,8 @@ void** g_basicPhysSysPtr = nullptr;
 void* g_trackedPhysMgr = nullptr;
 std::vector<void*> g_flatPhysNodes;
 bool g_physDirty = true;
+uint32_t g_physLiveCount = 0;
+uint32_t g_physTombstones = 0;
 
 uint64_t g_statPhysTicks = 0;
 uint64_t g_statPhysRebuilds = 0;
@@ -772,11 +786,27 @@ void rebuildFlatPhysNodes(void* mgr) {
     if (g_flatPhysNodes.capacity() < sz + 64u) {
         g_flatPhysNodes.reserve(sz + 128u);
     }
-    for (ListNode* cur = head->next; cur != head; cur = cur->next) {
+    // Store oldest-to-newest so push_back + reverse iteration preserves exact retail LIFO order in O(1).
+    for (ListNode* cur = head->prev; cur != head; cur = cur->prev) {
         g_flatPhysNodes.push_back(cur->value);
     }
+    g_physLiveCount = static_cast<uint32_t>(g_flatPhysNodes.size());
+    g_physTombstones = 0;
     g_physDirty = false;
     ++g_statPhysRebuilds;
+}
+
+void compactFlatPhysNodes() {
+    size_t dst = 0;
+    const size_t n = g_flatPhysNodes.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (g_flatPhysNodes[i] != nullptr) {
+            g_flatPhysNodes[dst++] = g_flatPhysNodes[i];
+        }
+    }
+    g_flatPhysNodes.resize(dst);
+    g_physLiveCount = static_cast<uint32_t>(dst);
+    g_physTombstones = 0;
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysAdd(void* mgr, void* node) {
@@ -785,8 +815,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysAdd(void* mgr, void* node) 
     if (mgr != g_trackedPhysMgr || g_physDirty) return;
     const uint32_t after = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mgr) + 0x10);
     if (after == before + 1u) {
-        // PhysicsNodeManager::addPhysicsNode inserts at front of m_physicsNodeList
-        g_flatPhysNodes.insert(g_flatPhysNodes.begin(), node);
+        // PhysicsNodeManager::addPhysicsNode inserts at front of m_physicsNodeList;
+        // push_back + reverse iteration in hookPhysUpdate preserves exact LIFO order in O(1).
+        g_flatPhysNodes.push_back(node);
+        ++g_physLiveCount;
     } else if (after != before) {
         g_physDirty = true;
     }
@@ -798,9 +830,15 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysRem(void* mgr, void* node) 
     if (mgr != g_trackedPhysMgr || g_physDirty) return;
     const uint32_t after = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mgr) + 0x10);
     if (after + 1u == before) {
-        for (auto it = g_flatPhysNodes.begin(); it != g_flatPhysNodes.end(); ++it) {
-            if (*it == node) {
-                g_flatPhysNodes.erase(it);
+        if (!node && g_physTombstones > 0) {
+            g_physDirty = true;
+            return;
+        }
+        for (size_t i = g_flatPhysNodes.size(); i-- > 0; ) {
+            if (g_flatPhysNodes[i] == node) {
+                g_flatPhysNodes[i] = nullptr;
+                if (g_physLiveCount > 0) --g_physLiveCount;
+                ++g_physTombstones;
                 return;
             }
         }
@@ -838,8 +876,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt,
     }
 
     const uint32_t listSize = *reinterpret_cast<const uint32_t*>(m + 0x10);
-    if (mgr != g_trackedPhysMgr || g_physDirty || listSize != g_flatPhysNodes.size()) {
+    if (mgr != g_trackedPhysMgr || g_physDirty || listSize != g_physLiveCount) {
         rebuildFlatPhysNodes(mgr);
+    } else if (g_physTombstones >= 64u && g_physTombstones * 2u >= g_flatPhysNodes.size()) {
+        compactFlatPhysNodes();
     }
 
     using FnGetObj  = void* (__attribute__((thiscall)) *)(void*);
@@ -848,15 +888,13 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt,
 
     uint64_t updated = 0;
     uint64_t skipped = 0;
-    for (size_t i = 0; i < g_flatPhysNodes.size(); ++i) {
-        if (i + 4 < g_flatPhysNodes.size()) {
-            __builtin_prefetch(g_flatPhysNodes[i + 4], 0, 1);
+    for (size_t i = g_flatPhysNodes.size(); i-- > 0; ) {
+        if (i >= 4u) {
+            void* pNode = g_flatPhysNodes[i - 4u];
+            if (pNode) __builtin_prefetch(pNode, 0, 1);
         }
         void* node = g_flatPhysNodes[i];
-        if (!node) {
-            ++skipped;
-            continue;
-        }
+        if (!node) continue;
         void** nVt = vtblOf(node);
         void* obj = reinterpret_cast<FnGetObj>(nVt[0x28 / 4])(node);
         if (!obj) {
@@ -920,9 +958,6 @@ uint32_t* g_cidFreeCamPtr = nullptr;
 uint32_t* g_cidRotBundlePtr = nullptr;
 uint32_t* g_iidIObjectPtr = nullptr;
 
-// Direct-mapped 256-entry cache reusing TmplRotCacheEntry from frame_opt.h.
-TmplRotCacheEntry g_rotCache[256]{};
-
 uint64_t g_statFiUpdates = 0;
 uint64_t g_statFiNodes = 0;
 uint64_t g_statFiSnapshots = 0;
@@ -936,10 +971,6 @@ inline Mat4* ensureInterpMat(uint8_t* objBytes) {
     Mat4* dst = *reinterpret_cast<Mat4**>(objBytes + 0x08);
     if (!dst && g_fnExeOpNew) {
         dst = static_cast<Mat4*>(g_fnExeOpNew(sizeof(Mat4)));
-        if (dst) {
-            std::memset(dst, 0, sizeof(Mat4));
-            dst->m[0] = dst->m[5] = dst->m[10] = dst->m[15] = 1.0f;
-        }
         *reinterpret_cast<Mat4**>(objBytes + 0x08) = dst;
     }
     return dst;
@@ -958,24 +989,21 @@ void snapshotObjectFast(void* object, uint32_t cidCam, uint32_t cidFreeCam,
         void* sibling = *reinterpret_cast<void* const*>(ob + 0x2C);
         void* geom = *reinterpret_cast<void* const*>(ob + 0x38);
         void* tmpl = *reinterpret_cast<void* const*>(ob + 0x14);
+        const TmplRotCacheEntry* tc = tmpl
+            ? &lookupTmplRotCached(g_sharedTmplRotCache, tmpl, cidRotBundle)
+            : nullptr;
 
         if (!child && !sibling && !geom) {
-            if (tmpl) {
-                const auto& tc = lookupTmplRotCached(g_rotCache, tmpl, cidRotBundle);
-                if (tc.classId != cidCam && tc.classId != cidFreeCam) {
-                    return; // matches retail early return
-                }
-            } else {
-                return;
+            if (!tc || (tc->classId != cidCam && tc->classId != cidFreeCam)) {
+                return; // matches retail early return
             }
         }
 
         void* parent = *reinterpret_cast<void* const*>(ob + 0x28);
         if (parent) {
-            if (tmpl) {
-                const auto& tc = lookupTmplRotCached(g_rotCache, tmpl, cidRotBundle);
-                const bool isParentSoldier = (cidSoldier != 0 && tc.classId == cidSoldier);
-                if (tc.isRotBundle || isParentSoldier) {
+            if (tc) {
+                const bool isParentSoldier = (cidSoldier != 0 && tc->classId == cidSoldier);
+                if (tc->isRotBundle || isParentSoldier) {
                     if (Mat4* dst = ensureInterpMat(ob)) {
                         const Mat4* rel = reinterpret_cast<FnGetMat>(oVt[0xE4 / 4])(cur);
                         copyMat4Sse(dst, rel);
@@ -1092,11 +1120,11 @@ bool installSimOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, SimO
     g_gameLogicPtr        = reinterpret_cast<void**>(g_exeBase + kGlobal_GameLogic);
     g_cullUpdateFactorPtr = reinterpret_cast<float**>(g_exeBase + kGlobal_CullUpdateFactor);
     g_cidSoldierPtr       = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_SoldierTemplate);
-    g_cidEnginePtr        = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_EngineTmpl);
-    g_cidFireArmPtr       = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_GenericFireArmTmpl);
-    g_cidEffectBundlePtr  = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_EffectBundleTmpl);
-    g_cidAirDraftEffPtr   = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_AirDraftEffTmpl);
-    g_cidWheelEffPtr      = reinterpret_cast<uint32_t*>(g_exeBase + kGlobal_CID_WheelEffTmpl);
+    g_cidEngine           = *reinterpret_cast<const uint32_t*>(g_exeBase + kGlobal_CID_EngineTmpl);
+    g_cidFireArm          = *reinterpret_cast<const uint32_t*>(g_exeBase + kGlobal_CID_GenericFireArmTmpl);
+    g_cidEffectBundle     = *reinterpret_cast<const uint32_t*>(g_exeBase + kGlobal_CID_EffectBundleTmpl);
+    g_cidAirDraftEff      = *reinterpret_cast<const uint32_t*>(g_exeBase + kGlobal_CID_AirDraftEffTmpl);
+    g_cidWheelEff         = *reinterpret_cast<const uint32_t*>(g_exeBase + kGlobal_CID_WheelEffTmpl);
     g_basicPhysSysPtr     = reinterpret_cast<void**>(g_exeBase + kGlobal_BasicPhysicsSystem);
 
     g_playerMgrPtr        = reinterpret_cast<void**>(g_exeBase + kGlobal_PlayerManager);
@@ -1171,9 +1199,16 @@ void setSimFrameInterpGuards(bool enabled) {
 }
 
 void resetSimCaches() {
-    std::fill(std::begin(g_rotCache), std::end(g_rotCache), TmplRotCacheEntry{});
+    std::fill(std::begin(g_sharedTmplRotCache), std::end(g_sharedTmplRotCache), TmplRotCacheEntry{});
     g_compactMetaBuf.clear();
     g_mergeUpdateBuf.clear();
+    g_flatPhysNodes.clear();
+    g_physLiveCount = 0;
+    g_physTombstones = 0;
+    g_physDirty = true;
+    g_trackedPhysMgr = nullptr;
+    g_flatDirty = true;
+    g_nonEbDirty = false;
 }
 
 void logSimOptStats(SimOptLogFn logFn) {

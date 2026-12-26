@@ -11,22 +11,11 @@ alignas(16) static float g_userDataBuf[28 * 4] = {};
 alignas(16) static float g_bonePackBuf[26 * 16] = {};
 
 static inline bool equalLightFloats(const float* cached, const float* src, uint32_t nFloats) noexcept {
-    uint32_t diff = 0;
-    for (uint32_t i = 0; i < nFloats; ++i) {
-        uint32_t a, b;
-        std::memcpy(&a, cached + i, 4);
-        std::memcpy(&b, src + i, 4);
-        diff |= (a ^ b);
-    }
-    return diff == 0u;
+    return std::memcmp(cached, src, static_cast<size_t>(nFloats) * sizeof(float)) == 0;
 }
 
 static inline void copyLightFloats(float* dst, const float* src, uint32_t nFloats) noexcept {
-    for (uint32_t i = 0; i < nFloats; ++i) {
-        uint32_t v;
-        std::memcpy(&v, src + i, 4);
-        std::memcpy(dst + i, &v, 4);
-    }
+    std::memcpy(dst, src, static_cast<size_t>(nFloats) * sizeof(float));
 }
 
 static inline void bindCachedTexture(IDirect3DDevice9* dev,
@@ -73,18 +62,18 @@ bool flushPreDrawApply(void* sm, ID3DXEffect* eff) {
             activeEff = nullptr;
             g_stateMgrPreDraw(sm);
             activeEff = eff;
-            ++g_statCommitSkipped;
+            if (g_profileEnabled) ++g_statCommitSkipped;
         } else {
             g_stateMgrPreDraw(sm);
             resetDirectCachesAfterPreDraw();
-            ++g_statCommitRun;
+            if (g_profileEnabled) ++g_statCommitRun;
             committed = true;
         }
     } else {
         g_stateMgrPreDraw(sm);
         g_effectDirty = false;
         resetDirectCachesAfterPreDraw();
-        ++g_statCommitRun;
+        if (g_profileEnabled) ++g_statCommitRun;
         committed = true;
     }
     g_materialStateDirty = false;
@@ -149,7 +138,7 @@ bool flushPreDrawApply(void* sm, ID3DXEffect* eff) {
         const uint32_t regs = packBones(g_bonePackBuf, ptrs, nMat, op.vsTranspose, op.u.bone.vsRegsPerMat, op.vsCount);
         if (regs > 0) {
             dev->SetVertexShaderConstantF(static_cast<UINT>(op.vsReg), g_bonePackBuf, regs);
-            ++g_statConstWrites;
+            if (g_profileEnabled) ++g_statConstWrites;
         }
         packedVs = true;
     }
@@ -163,7 +152,7 @@ bool flushPreDrawApply(void* sm, ID3DXEffect* eff) {
         }
         if (regs > 0) {
             dev->SetPixelShaderConstantF(static_cast<UINT>(op.psReg), g_bonePackBuf, regs);
-            ++g_statConstWrites;
+            if (g_profileEnabled) ++g_statConstWrites;
         }
     }
 }
@@ -178,8 +167,10 @@ bool flushPreDrawApply(void* sm, ID3DXEffect* eff) {
     void** vt = *reinterpret_cast<void***>(holder);
     reinterpret_cast<ApplyFn>(vt[0])(holder, effect, meta.fallbackHandle);
     g_effectDirty = true;
-    ++g_statEffectFallbackOps;
-    if (meta.debugName[0]) ++g_fallbackNameCounts[std::string(meta.debugName)];
+    if (g_profileEnabled) {
+        ++g_statEffectFallbackOps;
+        if (meta.debugName[0]) ++g_fallbackNameCounts[std::string(meta.debugName)];
+    }
 }
 
 void executeDirectOps(IDirect3DDevice9* dev,
@@ -194,13 +185,8 @@ void executeDirectOps(IDirect3DDevice9* dev,
 
     using namespace proffsets::renddx9;
 
-    uint8_t* const blocks[5] = {
-        static_cast<uint8_t*>(entry->materialParameters),
-        static_cast<uint8_t*>(entry->objectParameters),
-        globalConstBlk,
-        entry->lighting,
-        entry->lightArray
-    };
+    uint8_t* blocks[5];
+    fillEntryBlocks(blocks, entry, globalConstBlk);
 
     // Pre-pass: only for shaders containing HolderKind::Bytes ops, run any unaligned
     // fallbacks and CommitChanges() BEFORE issuing direct D3D9 uploads.
@@ -247,11 +233,27 @@ void executeDirectOps(IDirect3DDevice9* dev,
             if (!block2) break;
             const float* m1 = reinterpret_cast<const float*>(payload);
             const float* m2 = reinterpret_cast<const float*>(block2 + op.u.fused.byteOffset2 + 4);
+            const bool psReuseFullLo =
+                (op.psReg >= 0 && op.psTranspose == op.vsTranspose &&
+                 op.psCount == 4u && op.vsCount == 3u);
+            __m128 savedLoRow3 = _mm_setzero_ps();
             if (op.vsTranspose) {
-                if (op.vsCount == 3) transpose4x3Aligned(m1, g_fusedMatBuf);
-                else transpose4x4Aligned(m1, g_fusedMatBuf);
+                if (op.vsCount == 3u) {
+                    __m128 r0 = _mm_loadu_ps(m1 + 0);
+                    __m128 r1 = _mm_loadu_ps(m1 + 4);
+                    __m128 r2 = _mm_loadu_ps(m1 + 8);
+                    __m128 r3 = _mm_loadu_ps(m1 + 12);
+                    _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+                    _mm_store_ps(g_fusedMatBuf + 0, r0);
+                    _mm_store_ps(g_fusedMatBuf + 4, r1);
+                    _mm_store_ps(g_fusedMatBuf + 8, r2);
+                    if (psReuseFullLo) savedLoRow3 = r3;
+                } else {
+                    transpose4x4Aligned(m1, g_fusedMatBuf);
+                }
             } else {
                 copyMat4Regs(g_fusedMatBuf, m1, op.vsCount);
+                if (psReuseFullLo) savedLoRow3 = _mm_loadu_ps(m1 + 12);
             }
             float* dst2 = g_fusedMatBuf + static_cast<size_t>(op.vsCount) * 4u;
             const bool psReuseFullHi =
@@ -270,7 +272,13 @@ void executeDirectOps(IDirect3DDevice9* dev,
             if (op.psReg >= 0) {
                 const float* psSrc = g_fusedMatBuf;
                 alignas(16) float psTmp[16];
-                if (op.psTranspose != op.vsTranspose || op.psCount > op.vsCount) {
+                if (psReuseFullLo) {
+                    _mm_store_ps(psTmp + 0,  _mm_load_ps(g_fusedMatBuf + 0));
+                    _mm_store_ps(psTmp + 4,  _mm_load_ps(g_fusedMatBuf + 4));
+                    _mm_store_ps(psTmp + 8,  _mm_load_ps(g_fusedMatBuf + 8));
+                    _mm_store_ps(psTmp + 12, savedLoRow3);
+                    psSrc = psTmp;
+                } else if (op.psTranspose != op.vsTranspose || op.psCount > op.vsCount) {
                     if (op.psTranspose) {
                         if (op.psCount == 3) transpose4x3Aligned(m1, psTmp);
                         else transpose4x4Aligned(m1, psTmp);
@@ -584,10 +592,12 @@ void executeDirectOps(IDirect3DDevice9* dev,
         }
     }
 
-    g_statConstWrites += localConstWrites;
-    g_statConstSkipped += localConstSkipped;
-    g_statTexWrites += localTexWrites;
-    g_statTexSkipped += localTexSkipped;
+    if (g_profileEnabled) {
+        g_statConstWrites += localConstWrites;
+        g_statConstSkipped += localConstSkipped;
+        g_statTexWrites += localTexWrites;
+        g_statTexSkipped += localTexSkipped;
+    }
 }
 
 } // namespace propti::ra

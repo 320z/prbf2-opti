@@ -9,6 +9,9 @@
 
 namespace propti {
 
+// Main-thread-only shared cache for template -> (classId, isRotationalBundle).
+TmplRotCacheEntry g_sharedTmplRotCache[256]{};
+
 namespace frame {
 
 bool g_logEnabled = false;
@@ -34,6 +37,9 @@ struct GasCloudCached {
     Vec3 pos;
     float radSq;
     float radSq5;
+    float damage;
+    float holdTime;
+    float blurTime;
 };
 
 FnPlayerFloat g_origHandleGasClouds = nullptr;
@@ -101,7 +107,15 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPlayerHandleGasClouds(void* pla
                     const Vec3& pos = reinterpret_cast<FnGetPos>(vtblOf(sys)[0xA0 / 4])(sys);
                     const float r = reinterpret_cast<FnGetRadius>(vtblOf(sys)[0xAC / 4])(sys);
                     const float rSq = r * r;
-                    g_gasClouds.push_back(GasCloudCached{tmpl, gasType, pos, rSq, rSq * 5.0f});
+                    float damage = 0.0f, holdTime = 0.0f, blurTime = 0.0f;
+                    if (gasType == 1) {
+                        using FnGetFloat = float (__attribute__((thiscall)) *)(void*);
+                        void** tv = vtblOf(tmpl);
+                        damage = reinterpret_cast<FnGetFloat>(tv[0x160 / 4])(tmpl);
+                        holdTime = reinterpret_cast<FnGetFloat>(tv[0x140 / 4])(tmpl);
+                        blurTime = reinterpret_cast<FnGetFloat>(tv[0x138 / 4])(tmpl);
+                    }
+                    g_gasClouds.push_back(GasCloudCached{tmpl, gasType, pos, rSq, rSq * 5.0f, damage, holdTime, blurTime});
                 }
             }
         }
@@ -145,14 +159,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPlayerHandleGasClouds(void* pla
         if (distSq >= gc.radSq) continue;
         if (gc.gasType != 1) continue;
 
-        // Exact retail parameter fetch & call: setBlurryVision(blurTime, holdTime, damage) (+0x2B0)
-        using FnGetFloat = float (__attribute__((thiscall)) *)(void*);
+        // Exact retail parameter order: setBlurryVision(blurTime, holdTime, damage) (+0x2B0)
         using FnSetBlurry = void (__attribute__((thiscall)) *)(void*, float, float, float);
-        void** tv = vtblOf(gc.tmpl);
-        const float damage = reinterpret_cast<FnGetFloat>(tv[0x160 / 4])(gc.tmpl);
-        const float holdTime = reinterpret_cast<FnGetFloat>(tv[0x140 / 4])(gc.tmpl);
-        const float blurTime = reinterpret_cast<FnGetFloat>(tv[0x138 / 4])(gc.tmpl);
-        reinterpret_cast<FnSetBlurry>(vtblOf(player)[0x2B0 / 4])(player, blurTime, holdTime, damage);
+        reinterpret_cast<FnSetBlurry>(vtblOf(player)[0x2B0 / 4])(player, gc.blurTime, gc.holdTime, gc.damage);
         ++g_statGasBlursTriggered;
     }
 }
@@ -164,7 +173,9 @@ using FnGeomStreamTick = void (__attribute__((thiscall)) *)(void*);
 FnGeomStreamTick g_origGeomStreamTick = nullptr;
 
 bool g_streamHasLast = false;
-int64_t g_lastStreamQpc = 0;
+uint64_t g_lastStreamTs = 0;
+bool g_streamUseTsc = false;
+uint64_t g_geomStreamMinIntervalTsc = 0;
 float g_lastCamPos[3] = {0.0f, 0.0f, 0.0f};
 float g_lastCamFwd[3] = {0.0f, 0.0f, 1.0f};
 
@@ -183,8 +194,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) 
         return;
     }
 
-    const int64_t nowQpc = qpcNow();
-    const int64_t minIntervalTicks = g_geomStreamMinIntervalTicks;
+    const uint64_t nowTs = g_streamUseTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
+    const uint64_t minIntervalTicks = g_streamUseTsc
+        ? g_geomStreamMinIntervalTsc
+        : static_cast<uint64_t>(g_geomStreamMinIntervalTicks);
 
     // Fetch camera transform via Renderer::getRenderViewDup (+0x50) -> getViewMatrixPtr (+0x64)
     using FnGetView = void* (__attribute__((thiscall)) *)(void*);
@@ -192,7 +205,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) 
     void* view = reinterpret_cast<FnGetView>(vtblOf(renderer)[0x50 / 4])(renderer);
     const Mat4* vm = view ? reinterpret_cast<FnGetMat>(vtblOf(view)[0x64 / 4])(view) : nullptr;
 
-    bool shouldRun = !g_streamHasLast || nowQpc < g_lastStreamQpc || (nowQpc - g_lastStreamQpc) >= minIntervalTicks || !vm;
+    bool shouldRun = !g_streamHasLast || nowTs < g_lastStreamTs || (nowTs - g_lastStreamTs) >= minIntervalTicks || !vm;
     if (!shouldRun && vm) {
         const float dx = vm->m[12] - g_lastCamPos[0];
         const float dy = vm->m[13] - g_lastCamPos[1];
@@ -210,7 +223,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) 
     }
 
     g_streamHasLast = true;
-    g_lastStreamQpc = nowQpc;
+    g_lastStreamTs = nowTs;
     if (vm) {
         g_lastCamPos[0] = vm->m[12];
         g_lastCamPos[1] = vm->m[13];
@@ -241,11 +254,19 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
     frame::g_logEnabled = cfg.logEnabled;
     frame::g_geomStreamCadenceEnabled = cfg.optCullPrep;
 
-    // Hoist QPC frequency once at init for geomStreamTick & ragdoll deadline checks.
+    // Hoist QPC frequency & TSC calibration once at init for geomStreamTick & ragdoll deadline checks.
     frame::g_qpcFreq = qpcFreq();
     frame::g_qpcFreqMs = static_cast<double>(frame::g_qpcFreq) / 1000.0;
     frame::g_qpcToMs = 1000.0 / static_cast<double>(frame::g_qpcFreq);
     frame::g_geomStreamMinIntervalTicks = (frame::g_qpcFreq * 60) / 1000;
+    const uint64_t tscPerUs = calibrateTscPerUs();
+    if (tscPerUs > 1u) {
+        frame::g_streamUseTsc = true;
+        frame::g_geomStreamMinIntervalTsc = tscPerUs * 60000ULL;
+    } else {
+        frame::g_streamUseTsc = false;
+        frame::g_geomStreamMinIntervalTsc = 0u;
+    }
 
     uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
     uint8_t* rendBase = reinterpret_cast<uint8_t*>(rendMod);
@@ -378,6 +399,11 @@ void resetFrameCaches() {
     frame::resetInterpSkelCaches();
     frame::resetAnimLodCaches();
     frame::g_streamHasLast = false;
+    frame::g_lastStreamTs = 0u;
+    frame::g_gasClouds.clear();
+    frame::g_lastGasScanFrame = 0xFFFFFFFFu;
+    frame::g_lastGasVecFirst = nullptr;
+    frame::g_lastGasVecLast = nullptr;
 }
 
 void logFrameOptStats(LogFn logFn) {

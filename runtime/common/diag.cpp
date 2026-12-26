@@ -601,15 +601,16 @@ constexpr uint32_t kBinVerifyBitExe = 1u << 0;
 constexpr uint32_t kBinVerifyBitRend = 1u << 1;
 
 struct SharedBinVerify {
-    uint32_t magic;
+    std::atomic<uint32_t> magic;
     uint32_t pid;
     uint64_t exeSize;
     uint64_t exeWriteTime;
     uint64_t rendSize;
     uint64_t rendWriteTime;
-    uint32_t verifiedMask;
-    uint32_t okMask;
+    std::atomic<uint32_t> verifiedMask;
+    std::atomic<uint32_t> okMask;
 };
+static_assert(std::atomic<uint32_t>::is_always_lock_free, "SharedBinVerify atomics must be lock-free");
 
 struct BinVerifyMapping {
     HANDLE handle = nullptr;
@@ -642,10 +643,9 @@ PR_HOOK_ALIGN BOOL CALLBACK initSharedBinVerifyOnce(PINIT_ONCE, PVOID, PVOID*) {
         sbv->exeWriteTime = 0;
         sbv->rendSize = 0;
         sbv->rendWriteTime = 0;
-        sbv->verifiedMask = 0;
-        sbv->okMask = 0;
-        std::atomic_thread_fence(std::memory_order_release);
-        sbv->magic = kSharedBinVerifyMagic;
+        sbv->verifiedMask.store(0u, std::memory_order_relaxed);
+        sbv->okMask.store(0u, std::memory_order_relaxed);
+        sbv->magic.store(kSharedBinVerifyMagic, std::memory_order_release);
     }
     m.handle = hMap;
     m.view = sbv;
@@ -681,11 +681,8 @@ bool verifyRetailBinaries(HMODULE exeMod, HMODULE rendMod, bool allowUnverified,
     const BinVerifyMapping& shared = getSharedBinVerifyMapping();
     SharedBinVerify* sbv = shared.view;
     const bool sbvReady = (sbv != nullptr &&
-                           sbv->magic == kSharedBinVerifyMagic &&
+                           sbv->magic.load(std::memory_order_acquire) == kSharedBinVerifyMagic &&
                            sbv->pid == shared.pid);
-    if (sbvReady) {
-        std::atomic_thread_fence(std::memory_order_acquire);
-    }
 
     auto verifyOne = [&](ModuleFingerprint& fp, uint32_t bit, const char* expectedSha256,
                          uint64_t& cachedSize, uint64_t& cachedWriteTime,
@@ -700,11 +697,11 @@ bool verifyRetailBinaries(HMODULE exeMod, HMODULE rendMod, bool allowUnverified,
         const bool haveStamp = queryFileStamp(fp.path, fileSize, writeTime);
 
         if (sbvReady && haveStamp &&
-            (sbv->verifiedMask & bit) != 0 &&
+            (sbv->verifiedMask.load(std::memory_order_acquire) & bit) != 0u &&
             cachedSize == fileSize &&
             cachedWriteTime == writeTime) {
             outKnown = true;
-            outOk = (sbv->okMask & bit) != 0;
+            outOk = (sbv->okMask.load(std::memory_order_relaxed) & bit) != 0u;
             outCached = true;
             return;
         }
@@ -717,12 +714,11 @@ bool verifyRetailBinaries(HMODULE exeMod, HMODULE rendMod, bool allowUnverified,
             cachedSize = fileSize;
             cachedWriteTime = writeTime;
             if (outOk) {
-                sbv->okMask |= bit;
+                sbv->okMask.fetch_or(bit, std::memory_order_relaxed);
             } else {
-                sbv->okMask &= ~bit;
+                sbv->okMask.fetch_and(~bit, std::memory_order_relaxed);
             }
-            std::atomic_thread_fence(std::memory_order_release);
-            sbv->verifiedMask |= bit;
+            sbv->verifiedMask.fetch_or(bit, std::memory_order_release);
         }
     };
 
@@ -911,9 +907,7 @@ void logEnvironmentCensus(LogFn logFn, HMODULE selfMod) {
         "mangohud", "vkbasalt", "galaxygaming", "epicgames", "eosovh"
     };
 
-    char sysDir[MAX_PATH] = {};
     char winDir[MAX_PATH] = {};
-    GetSystemDirectoryA(sysDir, MAX_PATH);
     GetWindowsDirectoryA(winDir, MAX_PATH);
     std::string winDirLow = toLowerCopy(winDir);
     if (!winDirLow.empty() && winDirLow.back() != '\\') winDirLow.push_back('\\');

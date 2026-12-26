@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 
+#include "pr_math_sse.h"
 #include "pr_offsets.h"
 #include "pr_patch.h"
 #include "pr_vc71.h"
@@ -26,7 +27,6 @@ using FnSampleShadowMap = float (__attribute__((thiscall)) *)(void* self, float 
 
 uint8_t* g_rendBase = nullptr;
 bool g_enabled = false;
-bool g_attached = false;
 bool g_vtblMismatchLogged = false;
 bool g_gatherDone = false;
 bool g_shadowDone = false;
@@ -50,13 +50,6 @@ static_assert(
         proffsets::renddx9::kSlot_LightMgr_SampleShadow + 1,
     "kSlot_LightMgr_SampleShadowIO must immediately follow kSlot_LightMgr_SampleShadow");
 
-inline int fastFloorInt(float v) {
-    // Reject NaN, Inf, and floats outside signed 32-bit int range.
-    if (!(v >= -2147483648.0f && v < 2147483648.0f)) return 0;
-    const int i = static_cast<int>(v);
-    return i - (v < static_cast<float>(i) ? 1 : 0);
-}
-
 struct SimpleShadowGridSample {
     int ix0;
     int ix1;
@@ -75,8 +68,8 @@ inline SimpleShadowGridSample computeSimpleShadowGrid(float x, float z, float li
 
     x = x * 0.5f - 0.5f;
     z = z * 0.5f - 0.5f;
-    const int ix0 = fastFloorInt(x);
-    const int iz0 = fastFloorInt(z);
+    const int ix0 = fastFloorIntGuarded(x);
+    const int iz0 = fastFloorIntGuarded(z);
     const float fx = x - static_cast<float>(ix0);
     const float fz = z - static_cast<float>(iz0);
     const int ix1 = ix0 + 1;
@@ -114,7 +107,7 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* se
     const int32_t idxB = static_cast<int32_t>(g.row0) + bx1;
     const int32_t idxC = static_cast<int32_t>(g.row1) + bx0;
     const int32_t idxD = static_cast<int32_t>(g.row1) + bx1;
-    if (idxA < 0 || idxB < 0 || idxC < 0 || idxD < 0) {
+    if ((idxA | idxB | idxC | idxD) < 0) {
         return g_origSampleShadow ? g_origSampleShadow(self, x, z) : 1.0f;
     }
 
@@ -148,7 +141,7 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMapIO(void* 
     const int32_t bitB = static_cast<int32_t>(g.row0) + g.ix1;
     const int32_t bitC = static_cast<int32_t>(g.row1) + g.ix0;
     const int32_t bitD = static_cast<int32_t>(g.row1) + g.ix1;
-    if (bitA < 0 || bitB < 0 || bitC < 0 || bitD < 0) {
+    if ((bitA | bitB | bitC | bitD) < 0) {
         return g_origSampleShadowIO ? g_origSampleShadowIO(self, x, z) : 1.0f;
     }
 
@@ -179,10 +172,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGatherLightsForGeometry(
         static_cast<const uint8_t*>(self) + 0x1D0);
     if (!visLights->first || visLights->first == visLights->last) {
         if (out) out->last = out->first;
-        ++g_statFastSkips;
+        if (g_logEnabled) ++g_statFastSkips;
         return;
     }
-    ++g_statFullCalls;
+    if (g_logEnabled) ++g_statFullCalls;
     g_origGather(self, geometry, out, maxLights, required, forbidden, occlusionTest);
 }
 
@@ -207,8 +200,7 @@ void initLightManagerOpt(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_enabled = cfg.optLightFast && (rendMod != nullptr);
     g_logEnabled = cfg.logEnabled;
-    g_attached = false;
-    g_lightMgrAttached = false;
+    g_lightMgrAttached = !g_enabled;
     g_vtblMismatchLogged = false;
     g_gatherDone = false;
     g_shadowDone = false;
@@ -220,8 +212,14 @@ void initLightManagerOpt(HMODULE rendMod, const Config& cfg, LogFn logFn) {
 }
 
 void tryAttachLightManagerHook() {
-    if (!g_enabled || !g_rendBase) return;
-    if (g_gatherDone && g_shadowDone && g_shadowIODone) return;
+    if (!g_enabled || !g_rendBase) {
+        g_lightMgrAttached = true;
+        return;
+    }
+    if (g_gatherDone && g_shadowDone && g_shadowIODone) {
+        g_lightMgrAttached = true;
+        return;
+    }
 
     void* mgr = *reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kGlobal_LightManager);
     if (!mgr) return;
@@ -236,6 +234,7 @@ void tryAttachLightManagerHook() {
             g_logFn("LightManager hooks skipped: vtable mismatch (actual=%p expected=%p)",
                     vtbl, expectedVtbl);
         }
+        g_lightMgrAttached = true;
         return;
     }
 
@@ -278,10 +277,10 @@ void tryAttachLightManagerHook() {
     }
 
     const int shadowHooks = (g_shadowAttached ? 1 : 0) + (g_shadowIOAttached ? 1 : 0);
-    g_attached = g_gatherAttached || g_shadowAttached || g_shadowIOAttached;
-    g_lightMgrAttached = g_attached;
+    const bool anyAttached = g_gatherAttached || g_shadowAttached || g_shadowIOAttached;
+    g_lightMgrAttached = true;
 
-    if (newlyTried && g_attached && g_logFn) {
+    if (newlyTried && anyAttached && g_logFn) {
         g_logFn("LightManager Phase 1B/4C hooks installed (mgr=%p gather=%d origGather=%p shadowHooks=%d/2)",
                 mgr, g_gatherAttached ? 1 : 0, reinterpret_cast<void*>(g_origGather), shadowHooks);
     }

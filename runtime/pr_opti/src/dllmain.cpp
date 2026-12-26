@@ -281,6 +281,7 @@ void shutdownOnce() {
     g_pool.stop();
     propti::shutdownFrameOpt();
     propti::shutdownTexPrefetch();
+    propti::resetRaShaderCaches();
     logAllStatsOnce();
 }
 
@@ -301,6 +302,8 @@ void notifyLevelReset() {
     resetOverGrowthCaches();
     resetSimCaches();
     resetFrameCaches();
+    resetOverlapCaches();
+    resetLoadOptSessionCaches();
     invalidateConsoleCache();
     invalidatePrefetchCdCache();
 }

@@ -13,6 +13,7 @@ using LoadOptLogFn = LogFn;
 void installLoadOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg,
                          const char* cacheFallbackDir, LoadOptLogFn logFn);
 void flushLoadOptCaches();
+void resetLoadOptSessionCaches();
 void logLoadOptStats(LoadOptLogFn logFn);
 
 } // namespace propti

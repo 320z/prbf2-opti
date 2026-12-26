@@ -122,7 +122,6 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
             __builtin_prefetch(particles[i + 4u], 0, 1);
         }
         uint8_t* p = particles[i];
-        *reinterpret_cast<uint16_t*>(p + 0x04) = tmplId;
 
         const float px = *reinterpret_cast<const float*>(p + 0x18);
         const float py = *reinterpret_cast<const float*>(p + 0x1C);
@@ -137,7 +136,6 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
             const float s = 1.0f - t;
             alpha = s * s * alpha;
         }
-        *reinterpret_cast<float*>(p + 0x2C) = alpha;
         if (!(alpha > minAlpha)) continue;
 
         z -= nearPlane;
@@ -147,11 +145,13 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
                 float af = (age - camFadeAge0) * camFadeAgeInv;
                 float ageFactor = (af > 1.0f) ? 0.0f : (1.0f - af);
                 float df = (camFadeDist - z) * camFadeInv;
-                float newAlpha = (df > 1.0f) ? ageFactor : (df * ageFactor + (1.0f - df));
-                *reinterpret_cast<float*>(p + 0x2C) = newAlpha;
-                if (!(newAlpha > camFadeMinA)) continue;
+                alpha = (df > 1.0f) ? ageFactor : (df * ageFactor + (1.0f - df));
+                if (!(alpha > camFadeMinA)) continue;
             }
         }
+
+        *reinterpret_cast<uint16_t*>(p + 0x04) = tmplId;
+        *reinterpret_cast<float*>(p + 0x2C) = alpha;
 
         const float dx = camPos.x - px;
         const float dy = camPos.y - py;
@@ -350,11 +350,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSpriteParticlePrep(
             __builtin_prefetch(emits[i + 4u], 0, 1);
         }
         auto* emit = static_cast<uint8_t*>(emits[i]);
-        if (reinterpret_cast<FnGetType>(vtblOf(emit)[0x04 / 4])(emit) != 0u) continue;
         if ((emit[0x08] != 0u) != wantFlag) continue;
 
         const uint32_t pCount = *reinterpret_cast<const uint32_t*>(emit + 0x28);
         if (emit[0x14C] == 0u && pCount == 0u) continue;
+        if (reinterpret_cast<FnGetType>(vtblOf(emit)[0x04 / 4])(emit) != 0u) continue;
 
         const float minX = *reinterpret_cast<const float*>(emit + 0xFC);
         const float minY = *reinterpret_cast<const float*>(emit + 0x100);

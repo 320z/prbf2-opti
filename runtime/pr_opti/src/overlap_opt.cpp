@@ -228,29 +228,38 @@ bool g_enqueueBarrierActive = false;
 bool g_renderEndBarrierActive = false;
 
 // Telemetry
+double   g_qpcToUs = 1.0;
 uint64_t g_statPsmAsync = 0;
 uint64_t g_statPsmJoinWaits = 0;
 int64_t  g_ticksPsmJoinWait = 0;
 int64_t  g_maxTicksPsmJoinWait = 0;
-int64_t  g_ticksPsmWorker = 0;
-int64_t  g_maxTicksPsmWorker = 0;
+std::atomic<uint32_t> g_usPsmWorker{0};
+std::atomic<uint32_t> g_maxUsPsmWorker{0};
 
 uint64_t g_statSoundAsync = 0;
 uint64_t g_statSoundSync = 0;
 uint64_t g_statSoundJoinWaits = 0;
 int64_t  g_ticksSoundJoinWait = 0;
 int64_t  g_maxTicksSoundJoinWait = 0;
-int64_t  g_ticksSoundWorker = 0;
-int64_t  g_maxTicksSoundWorker = 0;
+std::atomic<uint32_t> g_usSoundWorker{0};
+std::atomic<uint32_t> g_maxUsSoundWorker{0};
+
+inline void recordWorkerUs(int64_t dtTicks, std::atomic<uint32_t>& totalUs, std::atomic<uint32_t>& maxUs) noexcept {
+    if (dtTicks <= 0) return;
+    const uint32_t us = static_cast<uint32_t>(static_cast<double>(dtTicks) * g_qpcToUs);
+    totalUs.fetch_add(us, std::memory_order_relaxed);
+    uint32_t cur = maxUs.load(std::memory_order_relaxed);
+    if (us > cur) {
+        maxUs.store(us, std::memory_order_relaxed);
+    }
+}
 
 void runPsmJob(void* raw) {
     auto* job = static_cast<PsmJobCtx*>(raw);
     if (g_logEnabled) {
         const int64_t t0 = qpcNow();
         g_origPsmUpdate(job->self, job->dt);
-        const int64_t dt = qpcNow() - t0;
-        g_ticksPsmWorker += dt;
-        if (dt > g_maxTicksPsmWorker) g_maxTicksPsmWorker = dt;
+        recordWorkerUs(qpcNow() - t0, g_usPsmWorker, g_maxUsPsmWorker);
     } else {
         g_origPsmUpdate(job->self, job->dt);
     }
@@ -265,9 +274,7 @@ void runSoundJob(void* raw) {
         } else {
             g_origSoundUpdateLive(job->self, job->steps);
         }
-        const int64_t dt = qpcNow() - t0;
-        g_ticksSoundWorker += dt;
-        if (dt > g_maxTicksSoundWorker) g_maxTicksSoundWorker = dt;
+        recordWorkerUs(qpcNow() - t0, g_usSoundWorker, g_maxUsSoundWorker);
     } else {
         if (job->isDemo) {
             g_origSoundUpdateDemo(job->self, job->steps, &job->listener, &job->velocity, job->windActive);
@@ -277,46 +284,36 @@ void runSoundJob(void* raw) {
     }
 }
 
-inline void joinPsmIfNeeded() {
-    if (!g_psmInFlight) return;
-    if (!g_psmLane.active() || g_psmLane.isSameThread()) return;
-    if (!g_psmLane.isBusy()) {
-        g_psmInFlight = false;
+inline void joinLaneIfNeeded(AsyncLane& lane, bool& inFlight, uint64_t& joinWaits,
+                             int64_t& ticksWait, int64_t& maxTicksWait) {
+    if (!inFlight) return;
+    if (!lane.active() || lane.isSameThread()) return;
+    if (!lane.isBusy()) {
+        inFlight = false;
         return;
     }
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;
-    const int res = g_psmLane.join();
+    const int res = lane.join();
     if (res < 0) return;
     if (res > 0) {
-        ++g_statPsmJoinWaits;
+        ++joinWaits;
         if (g_logEnabled) {
             const int64_t dt = qpcNow() - t0;
-            g_ticksPsmJoinWait += dt;
-            if (dt > g_maxTicksPsmJoinWait) g_maxTicksPsmJoinWait = dt;
+            ticksWait += dt;
+            if (dt > maxTicksWait) maxTicksWait = dt;
         }
     }
-    g_psmInFlight = false;
+    inFlight = false;
+}
+
+inline void joinPsmIfNeeded() {
+    joinLaneIfNeeded(g_psmLane, g_psmInFlight, g_statPsmJoinWaits,
+                     g_ticksPsmJoinWait, g_maxTicksPsmJoinWait);
 }
 
 inline void joinSoundIfNeeded() {
-    if (!g_soundInFlight) return;
-    if (!g_soundLane.active() || g_soundLane.isSameThread()) return;
-    if (!g_soundLane.isBusy()) {
-        g_soundInFlight = false;
-        return;
-    }
-    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
-    const int res = g_soundLane.join();
-    if (res < 0) return;
-    if (res > 0) {
-        ++g_statSoundJoinWaits;
-        if (g_logEnabled) {
-            const int64_t dt = qpcNow() - t0;
-            g_ticksSoundJoinWait += dt;
-            if (dt > g_maxTicksSoundJoinWait) g_maxTicksSoundJoinWait = dt;
-        }
-    }
-    g_soundInFlight = false;
+    joinLaneIfNeeded(g_soundLane, g_soundInFlight, g_statSoundJoinWaits,
+                     g_ticksSoundJoinWait, g_maxTicksSoundJoinWait);
 }
 
 void launchPendingSoundAsync() {
@@ -395,7 +392,9 @@ void ensureTerrainHooked() {
 // ---------------------------------------------------------------------------
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt) {
-    ensureTerrainHooked();
+    if (__builtin_expect(!g_terrainHooked, 0)) {
+        ensureTerrainHooked();
+    }
     ++g_renderFrameSeq;
     g_stage2LaunchedThisFrame = false;
 
@@ -513,6 +512,8 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     if (!cfg.mtOverlap || !rendMod) return false;
 
     g_logEnabled = cfg.logEnabled;
+    const int64_t freq = qpcFreq();
+    g_qpcToUs = (freq > 0) ? (1000000.0 / static_cast<double>(freq)) : 1.0;
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_logFn = logFn;
     uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
@@ -520,6 +521,7 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     int psmOk = 0;
     using namespace proffsets::renddx9;
     void* orig = nullptr;
+    const bool patchPsmGuards = g_enqueueBarrierActive;
 
     if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_ParticleMgr_Update),
                            g_rendBase, kFn_PSM_Update, reinterpret_cast<const void*>(&hookPsmUpdate), &orig, logFn, "PSM::update")) {
@@ -531,38 +533,40 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
         g_origPsmOnPathDraw = reinterpret_cast<FnPsmOnPathDraw>(orig);
         ++psmOk;
     }
-    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_CreateInstance),
-                           g_rendBase, kFn_PSM_CreateInstance, reinterpret_cast<const void*>(&hookPsmCreateInstance), &orig, logFn, "PSM::createInst")) {
-        g_origPsmCreateInst = reinterpret_cast<FnPsmCreateInst>(orig);
-        ++psmOk;
-    }
-    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_RemoveInstance),
-                           g_rendBase, kFn_PSM_RemoveInstance, reinterpret_cast<const void*>(&hookPsmRemoveInstance), &orig, logFn, "PSM::removeInst")) {
-        g_origPsmRemoveInst = reinterpret_cast<FnPsmRemoveInst>(orig);
-        ++psmOk;
-    }
-    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_ClearAll),
-                           g_rendBase, kFn_PSM_ClearAll, reinterpret_cast<const void*>(&hookPsmClearAll), &orig, logFn, "PSM::clearAll")) {
-        g_origPsmClearAll = reinterpret_cast<FnPsmVoid>(orig);
-        ++psmOk;
-    }
-    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_TogglePause),
-                           g_rendBase, kFn_PSM_TogglePause, reinterpret_cast<const void*>(&hookPsmTogglePause), &orig, logFn, "PSM::togglePause")) {
-        g_origPsmTogglePause = reinterpret_cast<FnPsmVoid>(orig);
-        ++psmOk;
-    }
-    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_ApplySettings),
-                           g_rendBase, kFn_PSM_ApplySettings, reinterpret_cast<const void*>(&hookPsmApplySettings), &orig, logFn, "PSM::applySettings")) {
-        g_origPsmApplySettings = reinterpret_cast<FnPsmApplySettings>(orig);
-        ++psmOk;
-    }
-    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_ClearMeshList),
-                           g_rendBase, kFn_PSM_ClearMeshList, reinterpret_cast<const void*>(&hookPsmClearMeshList), &orig, logFn, "PSM::clearMeshList")) {
-        g_origPsmClearMeshList = reinterpret_cast<FnPsmVoid>(orig);
-        ++psmOk;
+    if (patchPsmGuards) {
+        if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_CreateInstance),
+                               g_rendBase, kFn_PSM_CreateInstance, reinterpret_cast<const void*>(&hookPsmCreateInstance), &orig, logFn, "PSM::createInst")) {
+            g_origPsmCreateInst = reinterpret_cast<FnPsmCreateInst>(orig);
+            ++psmOk;
+        }
+        if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_RemoveInstance),
+                               g_rendBase, kFn_PSM_RemoveInstance, reinterpret_cast<const void*>(&hookPsmRemoveInstance), &orig, logFn, "PSM::removeInst")) {
+            g_origPsmRemoveInst = reinterpret_cast<FnPsmRemoveInst>(orig);
+            ++psmOk;
+        }
+        if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_ClearAll),
+                               g_rendBase, kFn_PSM_ClearAll, reinterpret_cast<const void*>(&hookPsmClearAll), &orig, logFn, "PSM::clearAll")) {
+            g_origPsmClearAll = reinterpret_cast<FnPsmVoid>(orig);
+            ++psmOk;
+        }
+        if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_TogglePause),
+                               g_rendBase, kFn_PSM_TogglePause, reinterpret_cast<const void*>(&hookPsmTogglePause), &orig, logFn, "PSM::togglePause")) {
+            g_origPsmTogglePause = reinterpret_cast<FnPsmVoid>(orig);
+            ++psmOk;
+        }
+        if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_ApplySettings),
+                               g_rendBase, kFn_PSM_ApplySettings, reinterpret_cast<const void*>(&hookPsmApplySettings), &orig, logFn, "PSM::applySettings")) {
+            g_origPsmApplySettings = reinterpret_cast<FnPsmApplySettings>(orig);
+            ++psmOk;
+        }
+        if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_ClearMeshList),
+                               g_rendBase, kFn_PSM_ClearMeshList, reinterpret_cast<const void*>(&hookPsmClearMeshList), &orig, logFn, "PSM::clearMeshList")) {
+            g_origPsmClearMeshList = reinterpret_cast<FnPsmVoid>(orig);
+            ++psmOk;
+        }
     }
 
-    if (psmOk == 8) {
+    if (patchPsmGuards && psmOk == 8) {
         g_psmLane.start(THREAD_PRIORITY_NORMAL);
     }
 
@@ -586,9 +590,10 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
         }
     }
 
-    g_enabled = (psmOk == 8) || (soundOk == 2);
-    logFn("overlap hooks installed: psm=%d/8 (lane=%d) sound=%d/2 (lane=%d)",
-          psmOk, g_psmLane.active() ? 1 : 0, soundOk, g_soundLane.active() ? 1 : 0);
+    const int psmTarget = patchPsmGuards ? 8 : 2;
+    g_enabled = (psmOk == psmTarget) || (soundOk == 2);
+    logFn("overlap hooks installed: psm=%d/%d (lane=%d) sound=%d/2 (lane=%d)",
+          psmOk, psmTarget, g_psmLane.active() ? 1 : 0, soundOk, g_soundLane.active() ? 1 : 0);
     return g_enabled;
 }
 
@@ -624,6 +629,12 @@ void onRenderFrameEndOverlapHook() {
     joinSoundIfNeeded();
 }
 
+void resetOverlapCaches() {
+    g_terrainHooked = false;
+    g_hookedTerrainVtbl = nullptr;
+    g_lastRejectedTerrainVtbl = nullptr;
+}
+
 void shutdownOverlapHooks() {
     g_enabled = false;
     g_psmLane.stop();
@@ -637,21 +648,23 @@ void logOverlapStats(LogFn logFn) {
     if (!logFn || !g_enabled) return;
     const double toMs = 1000.0 / static_cast<double>(qpcFreq());
     const double psmAvgWorker = g_statPsmAsync
-        ? (g_ticksPsmWorker * toMs / g_statPsmAsync) : 0.0;
+        ? (static_cast<double>(g_usPsmWorker.load(std::memory_order_relaxed)) * 0.001 / g_statPsmAsync) : 0.0;
+    const double psmMaxWorker = static_cast<double>(g_maxUsPsmWorker.load(std::memory_order_relaxed)) * 0.001;
     const double psmAvgWait   = g_statPsmAsync
         ? (g_ticksPsmJoinWait * toMs / g_statPsmAsync) : 0.0;
     const double sndAvgWorker = g_statSoundAsync
-        ? (g_ticksSoundWorker * toMs / g_statSoundAsync) : 0.0;
+        ? (static_cast<double>(g_usSoundWorker.load(std::memory_order_relaxed)) * 0.001 / g_statSoundAsync) : 0.0;
+    const double sndMaxWorker = static_cast<double>(g_maxUsSoundWorker.load(std::memory_order_relaxed)) * 0.001;
     const double sndAvgWait   = g_statSoundAsync
         ? (g_ticksSoundJoinWait * toMs / g_statSoundAsync) : 0.0;
     logFn("overlap stats: psmAsync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms maxWait=%.2fms waits=%llu) "
           "soundAsync=%llu sync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms maxWait=%.2fms waits=%llu)",
-          static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, g_maxTicksPsmWorker * toMs,
+          static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, psmMaxWorker,
           psmAvgWait, g_maxTicksPsmJoinWait * toMs,
           static_cast<unsigned long long>(g_statPsmJoinWaits),
           static_cast<unsigned long long>(g_statSoundAsync),
           static_cast<unsigned long long>(g_statSoundSync),
-          sndAvgWorker, g_maxTicksSoundWorker * toMs,
+          sndAvgWorker, sndMaxWorker,
           sndAvgWait, g_maxTicksSoundJoinWait * toMs,
           static_cast<unsigned long long>(g_statSoundJoinWaits));
 }

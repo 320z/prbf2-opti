@@ -34,6 +34,9 @@ void setRenderEndBarrierActive(bool active);
 // Invoked at the end of Renderer::renderFrame() (before returning to mainLoop / next Sim tick).
 void onRenderFrameEndOverlapHook();
 
+// Reset per-level overlap caches/session state on level transitions.
+void resetOverlapCaches();
+
 // Stop background overlap worker threads cleanly (call only when safe outside loader lock).
 void shutdownOverlapHooks();
 

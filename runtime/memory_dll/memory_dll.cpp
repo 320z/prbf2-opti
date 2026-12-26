@@ -122,6 +122,14 @@ inline uint32_t payloadToClass(uint32_t payload) {
     return kSizeClassLut.entries[(payload + 15u) >> 4];
 }
 
+inline ThreadCache* detachedSentinel() noexcept {
+    return reinterpret_cast<ThreadCache*>(static_cast<uintptr_t>(1u));
+}
+
+inline bool isValidThreadCache(const ThreadCache* tc) noexcept {
+    return tc != nullptr && tc != detachedSentinel();
+}
+
 inline void* fastTlsGetValue(DWORD idx) {
 #if defined(_M_IX86) || defined(__i386__)
     if (idx < 64u) {
@@ -132,7 +140,6 @@ inline void* fastTlsGetValue(DWORD idx) {
             "movl 0xE10(%0, %1, 4), %0"
             : "=&r"(val)
             : "r"(idx)
-            : "memory"
         );
         return val;
     }
@@ -176,6 +183,10 @@ ThreadCache* allocThreadCache() {
 ThreadCache* getThreadCacheSlow() {
     DWORD lastErr = GetLastError();
     auto* tc = static_cast<ThreadCache*>(TlsGetValue(g_tlsIdx));
+    if (tc == detachedSentinel()) {
+        SetLastError(lastErr);
+        return nullptr;
+    }
     if (!tc && g_heap) {
         tc = allocThreadCache();
         if (tc) {
@@ -189,9 +200,9 @@ ThreadCache* getThreadCacheSlow() {
 inline ThreadCache* getThreadCache() {
     if (g_tlsIdx == TLS_OUT_OF_INDEXES) return nullptr;
     if (g_tlsIdx < 64u) {
-        if (auto* tc = static_cast<ThreadCache*>(fastTlsGetValue(g_tlsIdx))) {
-            return tc;
-        }
+        auto* tc = static_cast<ThreadCache*>(fastTlsGetValue(g_tlsIdx));
+        if (tc == detachedSentinel()) return nullptr;
+        if (tc) return tc;
     }
     return getThreadCacheSlow();
 }
@@ -220,6 +231,18 @@ FreeNode* carveSlabUnlocked(uint32_t cls, uint32_t& outCount, FreeNode*& outTail
     return reinterpret_cast<FreeNode*>(base);
 }
 
+inline uint32_t splitBatch(FreeNode* start, uint32_t maxCount, FreeNode*& outTail, FreeNode*& outRest) {
+    FreeNode* tail = start;
+    uint32_t taken = 1u;
+    while (taken < maxCount && tail->next) {
+        tail = tail->next;
+        ++taken;
+    }
+    outTail = tail;
+    outRest = tail->next;
+    return taken;
+}
+
 void* allocFromCentral(uint32_t cls, ThreadCache* tc) {
     CentralPool& pool = g_central[cls];
     const uint32_t batchCount = kClassBatchCount[cls];
@@ -227,22 +250,34 @@ void* allocFromCentral(uint32_t cls, ThreadCache* tc) {
     AcquireSRWLockExclusive(&pool.lock);
     if (pool.head) {
         FreeNode* ret = pool.head;
-        pool.head = ret->next;
-        pool.count--;
-
-        if (tc) {
-            uint32_t take = batchCount - 1;
-            while (take > 0 && pool.head) {
-                FreeNode* n = pool.head;
-                pool.head = n->next;
-                pool.count--;
-                n->next = tc->heads[cls];
-                tc->heads[cls] = n;
-                tc->counts[cls]++;
-                --take;
+        FreeNode* batchHead = nullptr;
+        FreeNode* batchTail = nullptr;
+        uint32_t batchTaken = 0u;
+        if (tc && batchCount > 1u && ret->next) {
+            batchHead = ret->next;
+            if (!tc->heads[cls] && pool.count <= batchCount) {
+                pool.head = nullptr;
+                batchTaken = pool.count - 1u;
+                pool.count = 0u;
+            } else {
+                FreeNode* rest = nullptr;
+                batchTaken = splitBatch(batchHead, batchCount - 1u, batchTail, rest);
+                pool.head = rest;
+                pool.count -= (1u + batchTaken);
             }
+        } else {
+            pool.head = ret->next;
+            pool.count -= 1u;
         }
         ReleaseSRWLockExclusive(&pool.lock);
+
+        if (batchHead) {
+            if (batchTail) {
+                batchTail->next = tc->heads[cls];
+            }
+            tc->heads[cls] = batchHead;
+            tc->counts[cls] += batchTaken;
+        }
         return ret;
     }
     ReleaseSRWLockExclusive(&pool.lock);
@@ -255,19 +290,18 @@ void* allocFromCentral(uint32_t cls, ThreadCache* tc) {
 
     FreeNode* ret = slabHead;
     FreeNode* cur = ret->next;
-    uint32_t rem = numBlocks - 1;
+    uint32_t rem = numBlocks - 1u;
 
-    if (tc) {
-        uint32_t take = batchCount - 1;
-        while (take > 0 && cur) {
-            FreeNode* n = cur;
-            cur = n->next;
-            --rem;
-            n->next = tc->heads[cls];
-            tc->heads[cls] = n;
-            tc->counts[cls]++;
-            --take;
-        }
+    if (tc && batchCount > 1u && cur) {
+        FreeNode* batchHead = cur;
+        FreeNode* batchTail = nullptr;
+        FreeNode* rest = nullptr;
+        const uint32_t batchTaken = splitBatch(batchHead, batchCount - 1u, batchTail, rest);
+        cur = rest;
+        rem -= batchTaken;
+        batchTail->next = tc->heads[cls];
+        tc->heads[cls] = batchHead;
+        tc->counts[cls] += batchTaken;
     }
 
     if (cur) {
@@ -302,19 +336,26 @@ void flushToCentral(uint32_t cls, ThreadCache* tc, uint32_t countToFlush) {
 
 void detachThreadCache() {
     if (g_tlsIdx == TLS_OUT_OF_INDEXES) return;
+    DWORD lastErr = GetLastError();
     auto* tc = static_cast<ThreadCache*>(TlsGetValue(g_tlsIdx));
-    if (!tc) return;
-    TlsSetValue(g_tlsIdx, nullptr);
+    if (tc == detachedSentinel()) {
+        SetLastError(lastErr);
+        return;
+    }
+    TlsSetValue(g_tlsIdx, detachedSentinel());
+    if (!tc) {
+        SetLastError(lastErr);
+        return;
+    }
     for (uint32_t cls = 0; cls < kNumClasses; ++cls) {
         if (tc->counts[cls] > 0) {
             flushToCentral(cls, tc, tc->counts[cls]);
         }
     }
     if (g_heap) {
-        DWORD lastErr = GetLastError();
         HeapFree(g_heap, 0, tc->rawAlloc ? tc->rawAlloc : tc);
-        SetLastError(lastErr);
     }
+    SetLastError(lastErr);
 }
 
 bool stricmpAscii(const char* a, const char* b) {
@@ -349,11 +390,10 @@ int resolveResourceSlotLocked(int& id, const char* name) {
 
 } // namespace
 
+#pragma GCC visibility push(default)
 extern "C" {
 
 void* __cdecl mem_bf_malloc(unsigned int size, int /*unused*/) {
-    if (!g_initialized.load(std::memory_order_acquire)) ensureInit();
-    if (size > std::numeric_limits<size_t>::max() - kHeaderSize) return nullptr;
     if (size == 0) size = 1;
 
     if (size <= kMaxSmallPayload) {
@@ -375,6 +415,9 @@ void* __cdecl mem_bf_malloc(unsigned int size, int /*unused*/) {
             return static_cast<char*>(raw) + kHeaderSize;
         }
     }
+
+    if (!g_initialized.load(std::memory_order_acquire)) ensureInit();
+    if (size > std::numeric_limits<uint32_t>::max() - kHeaderSize) return nullptr;
 
     // Large allocation (or VirtualAlloc fallback) -> dedicated LFH Win32 heap
     if (!g_heap) return nullptr;
@@ -405,7 +448,7 @@ void __cdecl mem_bf_free(void* p) {
                 SetLastError(lastErr);
             }
         }
-        if (tc) {
+        if (isValidThreadCache(tc)) {
             auto* node = reinterpret_cast<FreeNode*>(raw);
             node->next = tc->heads[tag];
             tc->heads[tag] = node;
@@ -415,7 +458,7 @@ void __cdecl mem_bf_free(void* p) {
             }
             return;
         }
-        // Fallback if TLS unavailable: return straight to central pool
+        // Fallback if TLS unavailable or thread detached: return straight to central pool
         CentralPool& pool = g_central[tag];
         auto* node = reinterpret_cast<FreeNode*>(raw);
         AcquireSRWLockExclusive(&pool.lock);
@@ -513,6 +556,7 @@ void __cdecl mem_resourceTraceFree(int& id, const char* name, int size) {
 }
 
 } // extern "C"
+#pragma GCC visibility pop
 
 BOOL WINAPI DllMain(HINSTANCE /*hinstDLL*/, DWORD fdwReason, LPVOID /*lpvReserved*/) {
     switch (fdwReason) {

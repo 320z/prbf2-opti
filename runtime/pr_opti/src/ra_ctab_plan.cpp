@@ -857,9 +857,9 @@ static void buildInstancingPlan(PassPlan& plan,
 
 const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
     const uint64_t key = makePlanKey(self, self->activeTechnique);
-    auto it = g_planCache.find(key);
-    if (it != g_planCache.end() && it->second.effect == self->effect) {
-        return &it->second;
+    size_t slotHint = PassPlanCache::kInvalidSlot;
+    if (const PassPlan* hit = g_planCache.find(key, self->effect, &slotHint)) {
+        return hit;
     }
 
     PassPlan plan;
@@ -1027,12 +1027,7 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
         g_compiledPlanSummary.emplace_back(buf);
     }
 
-    if (it != g_planCache.end()) {
-        it->second = std::move(plan);
-        return &it->second;
-    }
-    auto res = g_planCache.emplace(key, std::move(plan));
-    return &res.first->second;
+    return g_planCache.insertAtHint(slotHint, key, std::move(plan));
 }
 
 } // namespace propti::ra

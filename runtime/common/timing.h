@@ -52,12 +52,12 @@ inline int64_t cachedQpcFreq() noexcept {
 
 PR_HOOK_ALIGN inline BOOL WINAPI initTscPerUs(PINIT_ONCE, PVOID param, PVOID*) noexcept {
     const int64_t freq = cachedQpcFreq();
-    const int64_t qpcTarget = (freq / 1000 > 0) ? (freq / 1000) : 1;
+    const int64_t qpcTarget = (freq / 2000 > 0) ? (freq / 2000) : 1;
 
-    // Median of 5 ~1ms samples prevents a startup OS preemption from shrinking spin windows.
-    double samples[5] = {};
+    // Median of 3 ~0.5ms samples prevents a startup OS preemption from shrinking spin windows.
+    double samples[3] = {};
     int validCount = 0;
-    for (int s = 0; s < 5; ++s) {
+    for (int s = 0; s < 3; ++s) {
         const int64_t q0 = qpcNow();
         const uint64_t t0 = rdtscNow();
         int64_t q1 = q0;

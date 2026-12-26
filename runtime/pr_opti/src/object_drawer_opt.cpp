@@ -522,8 +522,18 @@ bool wasSoldierVisibleRecentlyImpl(void* soldier) {
 }
 
 void resetObjectDrawerCachesImpl() {
+    resetOdOccluders();
     std::fill(std::begin(g_soldierAnimCache), std::end(g_soldierAnimCache), SoldierAnimCacheSlot{});
     std::fill(std::begin(g_ragDollVisCache), std::end(g_ragDollVisCache), RagDollVisCacheSlot{});
+    std::fill(std::begin(g_soldierVisSeen), std::end(g_soldierVisSeen), SoldierVisSeenSlot{});
+    g_visDistCandidates.clear();
+    g_visDistCandValid = false;
+    g_visDistCandFirst = nullptr;
+    g_visDistCandSize = 0;
+    g_lastCamX = 0.0f;
+    g_lastCamY = 0.0f;
+    g_lastCamZ = 0.0f;
+    g_lastCamVisFrame = 0;
 }
 
 void logObjectDrawerStatsImpl(LogFn logFn) {

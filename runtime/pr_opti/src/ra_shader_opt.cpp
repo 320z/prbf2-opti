@@ -47,7 +47,7 @@ void* g_vtMat4 = nullptr;
 void* g_vtBytes = nullptr;
 void* g_vtLightRecordPtr = nullptr;
 
-std::unordered_map<uint64_t, PassPlan> g_planCache;
+PassPlanCache g_planCache;
 const PassPlan* g_activePlan = nullptr;
 RaShaderRaw* g_pendingShader = nullptr;
 
@@ -120,12 +120,21 @@ struct WalkDefSortKey {
 };
 static std::vector<WalkDefSortKey> g_walkDefSortBuf;
 
+// Lazy pr_qol fast-loop bridge resolution (re-checked once per RaShader::begin until resolved).
+static bool s_qolBridgeResolved = false;
+static bool s_qolRetryDue = true;
+static void* s_qolApplyInst = nullptr;
+static void* s_qolDraw = nullptr;
+static const bool* s_qolBmActive = nullptr;
+static const void* const* s_qolBmShader = nullptr;
+
 // ---------------------------------------------------------------------------
 // RaShader vtable hooks
 // ---------------------------------------------------------------------------
 
 static PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookRaShaderBegin(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
-    if (!g_lightMgrAttached) tryAttachLightManagerHook();
+    if (__builtin_expect(!g_lightMgrAttached, 0)) tryAttachLightManagerHook();
+    if (__builtin_expect(!s_qolBridgeResolved, 0)) s_qolRetryDue = true;
     g_activePlan = nullptr;
     g_pendingShader = nullptr;
     g_cachedMat.material = nullptr;
@@ -134,9 +143,8 @@ static PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookRaShaderBegin(RaShad
     uint32_t passes = g_origBegin(self, entry);
     if (passes == 1 && self && self->effect && self->activeTechnique && self->device) {
         const uint64_t key = makePlanKey(self, self->activeTechnique);
-        auto it = g_planCache.find(key);
-        if (it != g_planCache.end() && it->second.effect == self->effect) {
-            g_activePlan = &it->second;
+        if (const PassPlan* hit = g_planCache.find(key, self->effect)) {
+            g_activePlan = hit;
         } else {
             // Compile on first applyTemplate/applyInstance (after BeginPass(0) binds VS/PS!)
             g_pendingShader = self;
@@ -176,7 +184,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRaShaderApplyTemplate(Ra
     g_materialStateDirty = true;
     g_templateDirectDirty = true;
     if (g_activePlan && g_activePlan->canBypass && g_activePlan->shader == self && entry) {
-        ++g_statBypassTemplate;
+        if (g_profileEnabled) ++g_statBypassTemplate;
         if (!g_activePlan->templateFallbackOps.empty()) {
             executeDirectOps(self->device, self->effect, entry,
                              g_activePlan->templateFallbackOps.data(),
@@ -196,7 +204,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRaShaderApplyInstance(Ra
         g_activePlan = getOrCompilePlan(self, entry);
     }
     if (g_activePlan && g_activePlan->canBypass && g_activePlan->shader == self && entry) {
-        ++g_statBypassInstance;
+        if (g_profileEnabled) ++g_statBypassInstance;
         if (!g_activePlan->instanceFallbackOps.empty()) {
             executeDirectOps(self->device, self->effect, entry,
                              g_activePlan->instanceFallbackOps.data(),
@@ -249,24 +257,17 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw
     }
 
     if (g_inWalkNearBucket && !g_effectDirty && !g_materialStateDirty) {
-        ++g_statPreDrawSkipped;
-        ++g_statCommitSkipped;
+        if (g_profileEnabled) {
+            ++g_statPreDrawSkipped;
+            ++g_statCommitSkipped;
+        }
     } else {
         flushPreDrawApply(*g_stateManagerPtr, self->effect);
     }
 
     uint8_t* const globalConstBlk = getGlobalConstBlock(g_raShaderConstantsPtr);
 
-    if (g_templateDirectDirty) {
-        if (!g_activePlan->directTemplateOps.empty()) {
-            executeDirectOps(self->device, self->effect, entry,
-                             g_activePlan->directTemplateOps.data(),
-                             static_cast<uint32_t>(g_activePlan->directTemplateOps.size()),
-                             g_activePlan->directTemplateMetas.data(),
-                             globalConstBlk, g_activePlan->hasTemplateBytesOp);
-        }
-        g_templateDirectDirty = false;
-    }
+    flushTemplateDirectOps(self->device, self->effect, g_activePlan, entry, globalConstBlk);
 
     executeDirectOps(self->device, self->effect, entry,
                      g_activePlan->directConstOps.data(),
@@ -313,16 +314,7 @@ void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
         }
         flushPreDrawApply(sm, eff);
 
-        if (g_templateDirectDirty) {
-            if (!plan->directTemplateOps.empty()) {
-                executeDirectOps(dev, eff, e,
-                                 plan->directTemplateOps.data(),
-                                 static_cast<uint32_t>(plan->directTemplateOps.size()),
-                                 plan->directTemplateMetas.data(),
-                                 globalConstBlk, plan->hasTemplateBytesOp);
-            }
-            g_templateDirectDirty = false;
-        }
+        flushTemplateDirectOps(dev, eff, plan, e, globalConstBlk);
         executeDirectOps(dev, eff, e, constOps, constCount, constMetas, globalConstBlk, hasConstBytes);
 
         const int startIndex = dip.startIndexBase + static_cast<int>(e->tail10C);
@@ -346,15 +338,8 @@ void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
         if (fbCount > 0) {
             executeDirectOps(dev, eff, e, fbOps, fbCount, fbMetas, globalConstBlk, false);
             if (g_materialStateDirty) {
-                if (flushPreDrawApply(sm, eff) && g_templateDirectDirty) {
-                    if (!plan->directTemplateOps.empty()) {
-                        executeDirectOps(dev, eff, e,
-                                         plan->directTemplateOps.data(),
-                                         static_cast<uint32_t>(plan->directTemplateOps.size()),
-                                         plan->directTemplateMetas.data(),
-                                         globalConstBlk, plan->hasTemplateBytesOp);
-                    }
-                    g_templateDirectDirty = false;
+                if (flushPreDrawApply(sm, eff)) {
+                    flushTemplateDirectOps(dev, eff, plan, e, globalConstBlk);
                 }
             }
         }
@@ -368,10 +353,12 @@ void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
         idx = nextIdx;
     }
 
-    g_statBypassInstance += bucketCount;
-    if (bucketCount > 1) {
-        g_statPreDrawSkipped += (bucketCount - 1);
-        g_statCommitSkipped  += (bucketCount - 1);
+    if (g_profileEnabled) {
+        g_statBypassInstance += bucketCount;
+        if (bucketCount > 1) {
+            g_statPreDrawSkipped += (bucketCount - 1);
+            g_statCommitSkipped  += (bucketCount - 1);
+        }
     }
 }
 
@@ -417,31 +404,33 @@ void emitVirtualFallbackLoop(RaShaderRaw* shader,
     }
 }
 
-static inline bool canUseFastRaSlots(void** shVtbl, const RaShaderRaw* shader) {
-    using namespace proffsets::renddx9;
+[[gnu::noinline]] static void tryResolveQolBridge() {
     using FnPrQolGetRaFastLoopBridge =
         void (WINAPI *)(void** outApplyInst, void** outDraw,
                         const bool** outBmActive, const void* const** outBmShader);
-    static bool s_qolBridgeResolved = false;
-    static void* s_qolApplyInst = nullptr;
-    static void* s_qolDraw = nullptr;
-    static const bool* s_qolBmActive = nullptr;
-    static const void* const* s_qolBmShader = nullptr;
-    if (__builtin_expect(!s_qolBridgeResolved, 0)) {
-        s_qolBridgeResolved = true;
-        if (HMODULE qolMod = GetModuleHandleA("pr_qol.dll")) {
-            auto getBridge = reinterpret_cast<FnPrQolGetRaFastLoopBridge>(
-                reinterpret_cast<void*>(GetProcAddress(qolMod, "PrQol_GetRaFastLoopBridge")));
-            if (getBridge) {
-                getBridge(&s_qolApplyInst, &s_qolDraw, &s_qolBmActive, &s_qolBmShader);
+    if (HMODULE qolMod = GetModuleHandleA("pr_qol.dll")) {
+        auto getBridge = reinterpret_cast<FnPrQolGetRaFastLoopBridge>(
+            reinterpret_cast<void*>(GetProcAddress(qolMod, "PrQol_GetRaFastLoopBridge")));
+        if (getBridge) {
+            getBridge(&s_qolApplyInst, &s_qolDraw, &s_qolBmActive, &s_qolBmShader);
+            if (s_qolApplyInst && s_qolDraw && s_qolBmActive && s_qolBmShader) {
+                s_qolBridgeResolved = true;
             }
         }
     }
+}
+
+static inline bool canUseFastRaSlots(void** shVtbl, const RaShaderRaw* shader) {
+    using namespace proffsets::renddx9;
     if (shVtbl[kSlot_RaShader_ApplyInstance] == reinterpret_cast<void*>(&hookRaShaderApplyInstance) &&
         shVtbl[kSlot_RaShader_Draw] == reinterpret_cast<void*>(&hookRaShaderDraw)) {
         return true;
     }
-    return (s_qolApplyInst && s_qolDraw && s_qolBmActive && s_qolBmShader &&
+    if (__builtin_expect(!s_qolBridgeResolved && s_qolRetryDue, 0)) {
+        s_qolRetryDue = false;
+        tryResolveQolBridge();
+    }
+    return (s_qolBridgeResolved &&
             shVtbl[kSlot_RaShader_ApplyInstance] == s_qolApplyInst &&
             shVtbl[kSlot_RaShader_Draw] == s_qolDraw &&
             !(*s_qolBmActive && *s_qolBmShader == shader));
@@ -463,12 +452,14 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
 
     if (count <= 8 || !g_raBeginPass || !g_raEndPass) {
         g_origDrawWalkNear(rawSelf);
-        g_ticksWalkNear += (qpcNowRa() - t0);
+        if (g_profileEnabled) g_ticksWalkNear += (qpcNowRa() - t0);
         return;
     }
 
-    ++g_statWalkNearCalls;
-    g_statWalkNearEntries += count;
+    if (g_profileEnabled) {
+        ++g_statWalkNearCalls;
+        g_statWalkNearEntries += count;
+    }
 
     RenderQueueEntryRaw** items = vec.first;
     RenderQueueEntryRaw* firstNonNull = nullptr;
@@ -480,7 +471,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
         : nullptr;
     if (!shader) {
         g_origDrawWalkNear(rawSelf);
-        g_ticksWalkNear += (qpcNowRa() - t0);
+        if (g_profileEnabled) g_ticksWalkNear += (qpcNowRa() - t0);
         return;
     }
 
@@ -531,7 +522,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
 
     if (overflow) {
         g_origDrawWalkNear(rawSelf);
-        g_ticksWalkNear += (qpcNowRa() - t0);
+        if (g_profileEnabled) g_ticksWalkNear += (qpcNowRa() - t0);
         return;
     }
     for (const auto& b : g_walkNearBuckets) {
@@ -541,13 +532,13 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
     *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(shader) + kRaShader_QueueProfilerOff) = q + kRenderQueue_ProfilerOff;
     void** shVtbl = *reinterpret_cast<void***>(shader);
     if (!reinterpret_cast<FnBegin>(shVtbl[kSlot_RaShader_Begin])(shader, firstNonNull)) {
-        g_ticksWalkNear += (qpcNowRa() - t0);
+        if (g_profileEnabled) g_ticksWalkNear += (qpcNowRa() - t0);
         return;
     }
     g_raBeginPass(shader, 0);
 
     const uint32_t numBuckets = static_cast<uint32_t>(g_walkNearBuckets.size());
-    g_statWalkNearGroups += numBuckets;
+    if (g_profileEnabled) g_statWalkNearGroups += numBuckets;
 
     const bool fastRaSlotsOk =
         (g_stateManagerPtr && *g_stateManagerPtr && g_stateMgrPreDraw &&
@@ -625,7 +616,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
     if (__builtin_expect(failedBucket < numBuckets, 0)) {
         reconstructAndFallbackWalkNear(rawSelf, vec, items, nextArr, count, failedBucket, numBuckets);
     }
-    g_ticksWalkNear += (qpcNowRa() - t0);
+    if (g_profileEnabled) g_ticksWalkNear += (qpcNowRa() - t0);
 }
 
 // ---------------------------------------------------------------------------
@@ -659,8 +650,10 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
     if (initialCount == 0) return;
 
     const int64_t t0 = qpcNowRa();
-    ++g_statWalkDefCalls;
-    g_statWalkDefEntries += initialCount;
+    if (g_profileEnabled) {
+        ++g_statWalkDefCalls;
+        g_statWalkDefEntries += initialCount;
+    }
 
     const uint32_t sharedKey = *reinterpret_cast<const uint32_t*>(q + kRenderQueue_SharedKeyOff);
     const bool transparentPass = (q[kRenderQueue_TransparentPassOff] != 0);
@@ -763,7 +756,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
             lastMaterial = nullptr;
             lastMatParams = nullptr;
             transparentStatesReady = false;
-            ++g_statWalkDefShaderSwitches;
+            if (g_profileEnabled) ++g_statWalkDefShaderSwitches;
 
             *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(shader) + kRaShader_QueueProfilerOff) = q + kRenderQueue_ProfilerOff;
             shaderChanged = true;
@@ -803,7 +796,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
                 if (draw) {
                     void** shVtbl = *reinterpret_cast<void***>(shader);
                     if (sameMaterial && lastMatParams == e->materialParameters) {
-                        ++g_statWalkDefTmplSkipped;
+                        if (g_profileEnabled) ++g_statWalkDefTmplSkipped;
                     } else {
                         lastMatParams = e->materialParameters;
                         reinterpret_cast<FnApplyTemplate>(shVtbl[kSlot_RaShader_ApplyTemplate])(shader, e);
@@ -849,29 +842,13 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
                                         ++runPreDrawSkip;
                                         ++runCommitSkip;
                                     }
-                                    if (g_templateDirectDirty) {
-                                        if (!plan->directTemplateOps.empty()) {
-                                            executeDirectOps(dev, eff, fe,
-                                                             plan->directTemplateOps.data(),
-                                                             static_cast<uint32_t>(plan->directTemplateOps.size()),
-                                                             plan->directTemplateMetas.data(),
-                                                             globalConstBlk, plan->hasTemplateBytesOp);
-                                        }
-                                        g_templateDirectDirty = false;
-                                    }
+                                    flushTemplateDirectOps(dev, eff, plan, fe, globalConstBlk);
                                 } else if (fbCount > 0 && g_materialStateDirty) {
                                     if (transparentPass) {
                                         applyTransparentPassStates(sm);
                                     }
-                                    if (flushPreDrawApply(sm, eff) && g_templateDirectDirty) {
-                                        if (!plan->directTemplateOps.empty()) {
-                                            executeDirectOps(dev, eff, fe,
-                                                             plan->directTemplateOps.data(),
-                                                             static_cast<uint32_t>(plan->directTemplateOps.size()),
-                                                             plan->directTemplateMetas.data(),
-                                                             globalConstBlk, plan->hasTemplateBytesOp);
-                                        }
-                                        g_templateDirectDirty = false;
+                                    if (flushPreDrawApply(sm, eff)) {
+                                        flushTemplateDirectOps(dev, eff, plan, fe, globalConstBlk);
                                     }
                                 } else {
                                     ++runPreDrawSkip;
@@ -887,30 +864,41 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
                             const uint32_t runStartIdx = i;
                             emitFastEntry(e, true);
                             while (i + 1u < static_cast<uint32_t>(vec.size())) {
-                                RenderQueueEntryRaw* ne = vec.first[i + 1u];
+                                const uint32_t nextIdx = i + 1u;
+                                RenderQueueEntryRaw* ne = vec.first[nextIdx];
                                 auto* nShader = *reinterpret_cast<RaShaderRaw**>(
                                     reinterpret_cast<uint8_t*>(ne) + kRqEntry_ShaderOff);
                                 uint32_t& nKey = *reinterpret_cast<uint32_t*>(
                                     reinterpret_cast<uint8_t*>(ne) + kRqEntry_KeyOff);
-                                if (sharedKey) nKey = sharedKey;
-                                if (nShader != shader || nKey != lastKey ||
+                                const uint32_t effKey = sharedKey ? sharedKey : nKey;
+                                if (nShader != shader || effKey != lastKey ||
                                     ne->material != runMat || ne->materialParameters != runMatParams) {
                                     break;
+                                }
+                                if (sharedKey) nKey = sharedKey;
+                                if (nextIdx + 1u < static_cast<uint32_t>(vec.size())) {
+                                    RenderQueueEntryRaw* pe = vec.first[nextIdx + 1u];
+                                    if (pe) {
+                                        __builtin_prefetch(pe, 0, 1);
+                                        if (pe->objectParameters) __builtin_prefetch(pe->objectParameters, 0, 1);
+                                    }
                                 }
                                 ++i;
                                 emitFastEntry(ne, false);
                                 ++runCount;
                             }
-                            g_statPreDrawSkipped += runPreDrawSkip;
-                            g_statCommitSkipped  += runCommitSkip;
-                            if (runCount > 1) {
-                                g_statWalkDefTmplSkipped += (runCount - 1);
+                            if (g_profileEnabled) {
+                                g_statPreDrawSkipped += runPreDrawSkip;
+                                g_statCommitSkipped  += runCommitSkip;
+                                if (runCount > 1) {
+                                    g_statWalkDefTmplSkipped += (runCount - 1);
+                                }
+                                g_statBypassInstance += runCount;
                             }
                             if (__builtin_expect(isInstProbeEnabled(), 0)) {
                                 probeAnalyzeWalkDefaultRun(plan, dev, vec.first + runStartIdx,
                                                            static_cast<uint32_t>(runCount));
                             }
-                            g_statBypassInstance += runCount;
                         }
                         continue;
                     }
@@ -945,7 +933,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
         }
     }
 
-    g_ticksWalkDef += (qpcNowRa() - t0);
+    if (g_profileEnabled) g_ticksWalkDef += (qpcNowRa() - t0);
 }
 
 } // namespace ra
@@ -1074,9 +1062,6 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
 
 void resetRaShaderCaches() {
     using namespace ra;
-    for (auto& kv : g_planCache) {
-        kv.second.instProg.release();
-    }
     g_planCache.clear();
     g_instDeclCache.releaseAll();
     g_instVbRing.release();

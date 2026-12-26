@@ -194,7 +194,7 @@ for s in "${ZLIB_SRCS[@]}"; do
     if [ "$zlib_newest_hdr" -gt "$om" ]; then need=1; fi
   fi
   if [ "$need" -eq 1 ]; then
-    i686-w64-mingw32-gcc -O3 -msse2 -mfpmath=sse -DNO_GZIP -fno-strict-aliasing -fno-asynchronous-unwind-tables -w "-I${RT}/pr_opti/third_party/zlib" -c "$s" -o "$obj" &
+    i686-w64-mingw32-gcc -O3 -msse2 -mfpmath=sse -DNO_GZIP -fno-strict-aliasing -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -fvisibility=hidden -flto -w "-I${RT}/pr_opti/third_party/zlib" -c "$s" -o "$obj" &
     PIDS+=($!)
   fi
 done
@@ -206,7 +206,7 @@ OPTI_RES="$(build_version_res pr_opti "$RUNTIME_VERSION" "PR:BF2 Client CPU & Re
 OPTI_LINK_EXTRA=()
 [ -n "$OPTI_RES" ] && OPTI_LINK_EXTRA+=("$OPTI_RES")
 
-i686-w64-mingw32-g++ -shared -m32 -g -flto \
+i686-w64-mingw32-g++ -shared -m32 -O2 -g -flto=auto \
   -static -static-libgcc -static-libstdc++ \
   -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--gc-sections \
   "-Wl,-Map=$OUT/symbols/pr_opti.dll.map" \
@@ -219,8 +219,11 @@ ls -lh "$OUT/pr_opti.dll"
 
 # Build Phase 0 drop-in thread-safe Memory.dll
 MEM_OBJ="$OUT/obj/memory_dll.o"
-if [ ! -f "$MEM_OBJ" ] || [ "$RT/memory_dll/memory_dll.cpp" -nt "$MEM_OBJ" ] || [ "$RT/memory_dll/Memory.def" -nt "$MEM_OBJ" ]; then
-  i686-w64-mingw32-g++ -O2 -g -msse2 -mfpmath=sse -mstackrealign -fno-math-errno -flto -std=c++17 -Wall -Wextra -Wno-unused-parameter \
+if [ ! -f "$MEM_OBJ" ] || [ "$RT/build.sh" -nt "$MEM_OBJ" ] || [ "$RT/VERSION" -nt "$MEM_OBJ" ] || [ "$RT/memory_dll/memory_dll.cpp" -nt "$MEM_OBJ" ] || [ "$RT/memory_dll/Memory.def" -nt "$MEM_OBJ" ]; then
+  i686-w64-mingw32-g++ -O2 -g -msse2 -mfpmath=sse -mstackrealign -fno-math-errno -flto -std=c++17 \
+    -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
+    -ffunction-sections -fdata-sections -fvisibility=hidden \
+    -Wall -Wextra -Wno-unused-parameter \
     -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX \
     -c "$RT/memory_dll/memory_dll.cpp" -o "$MEM_OBJ"
 fi
@@ -228,8 +231,10 @@ MEM_RES="$(build_version_res Memory "$RUNTIME_VERSION" "PR:BF2 Thread-Safe Slab 
 MEM_LINK_EXTRA=()
 [ -n "$MEM_RES" ] && MEM_LINK_EXTRA+=("$MEM_RES")
 
-i686-w64-mingw32-g++ -shared -m32 -g -flto \
-  -static -static-libgcc -static-libstdc++ \
+i686-w64-mingw32-g++ -shared -m32 -O2 -g -flto=auto \
+  -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
+  -static -static-libgcc \
+  -Wl,--gc-sections \
   "-Wl,-Map=$OUT/symbols/Memory.dll.map" \
   "$MEM_OBJ" "${MEM_LINK_EXTRA[@]}" "$RT/memory_dll/Memory.def" \
   -o "$OUT/Memory.dll" \
@@ -240,8 +245,11 @@ ls -lh "$OUT/Memory.dll"
 
 # Build standalone zero-overhead d3d9.dll loader shim (auto-loads sibling pr_opti.dll + optional pr_qol.dll in PRBF2.exe)
 LOADER_OBJ="$OUT/obj/d3d9_loader.o"
-if [ ! -f "$LOADER_OBJ" ] || [ "$RT/loader/d3d9_loader.cpp" -nt "$LOADER_OBJ" ] || [ "$RT/loader/d3d9.def" -nt "$LOADER_OBJ" ] || [ "$RT/VERSION" -nt "$LOADER_OBJ" ] || [ "$OUT/git_sha.txt" -nt "$LOADER_OBJ" ]; then
-  i686-w64-mingw32-g++ -O2 -g -msse2 -mfpmath=sse -mstackrealign -std=c++17 -Wall -Wextra -Wno-unused-parameter \
+if [ ! -f "$LOADER_OBJ" ] || [ "$RT/build.sh" -nt "$LOADER_OBJ" ] || [ "$RT/loader/d3d9_loader.cpp" -nt "$LOADER_OBJ" ] || [ "$RT/loader/d3d9.def" -nt "$LOADER_OBJ" ] || [ "$RT/VERSION" -nt "$LOADER_OBJ" ] || [ "$OUT/git_sha.txt" -nt "$LOADER_OBJ" ]; then
+  i686-w64-mingw32-g++ -O2 -g -msse2 -mfpmath=sse -mstackrealign -flto -std=c++17 \
+    -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
+    -ffunction-sections -fdata-sections -fvisibility=hidden \
+    -Wall -Wextra -Wno-unused-parameter \
     -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX \
     "-DPR_OPTI_VERSION_STR=\"${RUNTIME_VERSION}\"" \
     "-DPR_OPTI_GIT_SHA_STR=\"${GIT_SHA}\"" \
@@ -251,9 +259,10 @@ LOADER_RES="$(build_version_res d3d9 "$RUNTIME_VERSION" "PR:BF2 Direct3D9 Loader
 LOADER_LINK_EXTRA=()
 [ -n "$LOADER_RES" ] && LOADER_LINK_EXTRA+=("$LOADER_RES")
 
-i686-w64-mingw32-g++ -shared -m32 -g \
-  -static -static-libgcc -static-libstdc++ \
-  -Wl,--enable-stdcall-fixup -Wl,--kill-at \
+i686-w64-mingw32-g++ -shared -m32 -O2 -g -flto=auto \
+  -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
+  -static -static-libgcc \
+  -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--gc-sections \
   "-Wl,-Map=$OUT/symbols/d3d9.dll.map" \
   "$LOADER_OBJ" "${LOADER_LINK_EXTRA[@]}" "$RT/loader/d3d9.def" \
   -o "$OUT/d3d9.dll" \
@@ -321,7 +330,7 @@ QOL_RES="$(build_version_res pr_qol "$QOL_VERSION" "PR:BF2 Client QoL & Retail B
 QOL_LINK_EXTRA=()
 [ -n "$QOL_RES" ] && QOL_LINK_EXTRA+=("$QOL_RES")
 
-i686-w64-mingw32-g++ -shared -m32 -g -flto \
+i686-w64-mingw32-g++ -shared -m32 -O2 -g -flto=auto \
   -static -static-libgcc -static-libstdc++ \
   -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--gc-sections \
   "-Wl,-Map=$OUT/symbols/pr_qol.dll.map" \

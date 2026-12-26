@@ -153,7 +153,32 @@ inline void walkVc71Tree(const Vc71MapHead* mapHead, uint32_t maxNodes, Fn&& cb)
     if (!mapHead || !isReadable(mapHead, sizeof(Vc71MapHead))) return;
     if (!mapHead->head || mapHead->size == 0u || mapHead->size > maxNodes) return;
     Vc71TreeNode* head = mapHead->head;
-    if (!isReadable(head, sizeof(Vc71TreeNode))) return;
+
+    uintptr_t validBase = 0u;
+    uintptr_t validEnd = 0u;
+    auto isNodeReadable = [&](const void* ptr) noexcept -> bool {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+        if (p >= validBase && p < validEnd && (validEnd - p) >= sizeof(Vc71TreeNode)) {
+            return true;
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (p < base) return false;
+        const uintptr_t offset = p - base;
+        if (offset >= mbi.RegionSize || sizeof(Vc71TreeNode) > (mbi.RegionSize - offset)) {
+            return false;
+        }
+        if (mbi.RegionSize <= UINTPTR_MAX - base) {
+            validBase = base;
+            validEnd = base + mbi.RegionSize;
+        }
+        return true;
+    };
+
+    if (!isNodeReadable(head)) return;
     Vc71TreeNode* root = head->parent;
     if (!root || root == head) return;
 
@@ -174,7 +199,7 @@ inline void walkVc71Tree(const Vc71MapHead* mapHead, uint32_t maxNodes, Fn&& cb)
 
     while ((cur && cur != head) || stackTop > 0u) {
         while (cur && cur != head) {
-            if (visited >= maxNodes || !isReadable(cur, sizeof(Vc71TreeNode))) return;
+            if (visited >= maxNodes || !isNodeReadable(cur)) return;
             ++visited;
             if (stackTop >= stackCap) {
                 const size_t newCap = stackCap * 2u;

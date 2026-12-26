@@ -170,6 +170,11 @@ void reserveOccluderArenas() {
     g_hiddenFlags.reserve(4096);
 }
 
+void resetOdOccluders() {
+    g_flatPlanes.clear();
+    g_flatRanges.clear();
+}
+
 // ---------------------------------------------------------------------------
 // Flat occluder plane arena builder (zero heap allocs per occluder)
 // ---------------------------------------------------------------------------

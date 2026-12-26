@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <emmintrin.h>
 #include <iterator>
 #include <vector>
 
@@ -34,26 +35,31 @@ inline void quatSlerpFast(Quat& out, const Quat& a, const Quat& b, float t, Skel
         sign = -1.0f;
     }
     if (dot >= 0.98f) {
-        const float s0 = 1.0f - t;
-        const float s1 = sign * t;
-        const float rx = a.x * s0 + b.x * s1;
-        const float ry = a.y * s0 + b.y * s1;
-        const float rz = a.z * s0 + b.z * s1;
-        const float rw = a.w * s0 + b.w * s1;
-        if (dot >= 0.999999f) {
-            out = {rx, ry, rz, rw};
-        } else {
-            const float invLen = 1.0f / std::sqrt(rx * rx + ry * ry + rz * rz + rw * rw);
-            out = {rx * invLen, ry * invLen, rz * invLen, rw * invLen};
+        const __m128 va = _mm_loadu_ps(&a.x);
+        const __m128 vb = _mm_loadu_ps(&b.x);
+        const __m128 vs0 = _mm_set1_ps(1.0f - t);
+        const __m128 vs1 = _mm_set1_ps(sign * t);
+        __m128 vr = _mm_add_ps(_mm_mul_ps(va, vs0), _mm_mul_ps(vb, vs1));
+        if (dot < 0.999999f) {
+            const __m128 sq = _mm_mul_ps(vr, vr);
+            const __m128 sh1 = _mm_shuffle_ps(sq, sq, _MM_SHUFFLE(2, 3, 0, 1));
+            const __m128 sum1 = _mm_add_ps(sq, sh1);
+            const __m128 sh2 = _mm_shuffle_ps(sum1, sum1, _MM_SHUFFLE(1, 0, 3, 2));
+            const __m128 lenSq = _mm_add_ps(sum1, sh2);
+            const __m128 invLen = _mm_div_ss(_mm_set_ss(1.0f), _mm_sqrt_ss(lenSq));
+            vr = _mm_mul_ps(vr, _mm_shuffle_ps(invLen, invLen, 0));
         }
+        _mm_storeu_ps(&out.x, vr);
         if (ls) ++ls->nlerp;
         return;
     }
     if (dot > 1.0f) dot = 1.0f;
     const float theta = std::acos(dot);
-    const float invSin = 1.0f / std::sin(theta);
-    const float s0 = std::sin((1.0f - t) * theta) * invSin;
-    const float s1 = sign * std::sin(t * theta) * invSin;
+    const float tTheta = t * theta;
+    const float sinTheta = std::sqrt(1.0f - dot * dot);
+    const float s1Abs = std::sin(tTheta) / sinTheta;
+    const float s0 = std::cos(tTheta) - dot * s1Abs;
+    const float s1 = sign * s1Abs;
     out.x = a.x * s0 + b.x * s1;
     out.y = a.y * s0 + b.y * s1;
     out.z = a.z * s0 + b.z * s1;
@@ -151,8 +157,6 @@ uint64_t g_statInterpFastVertSaved = 0;
 // via PrOpti_SetFrameInterpGuards(1) when fix_frame_interp_guards = 1.
 std::atomic<bool> g_frameOptInterpGuards{false};
 
-TmplRotCacheEntry g_interpRotCache[256]{};
-
 inline void pushInterpEntry(FrameInterpRaw* self, void* obj, const Mat4& mat) {
     auto& vec = self->entries;
     if (vec.last && vec.last < vec.end) {
@@ -178,7 +182,7 @@ void interpObjectImpl(FrameInterpRaw* self, void* obj, float fraction, bool useG
         uint32_t classId = 0;
         bool isRotBundle = false;
         if (tmpl) {
-            const TmplRotCacheEntry& tc = lookupTmplRotCached(g_interpRotCache, tmpl, g_cidRotBundleTemplate);
+            const TmplRotCacheEntry& tc = lookupTmplRotCached(g_sharedTmplRotCache, tmpl, g_cidRotBundleTemplate);
             classId = tc.classId;
             isRotBundle = (tc.isRotBundle != 0u);
         }
@@ -193,18 +197,12 @@ void interpObjectImpl(FrameInterpRaw* self, void* obj, float fraction, bool useG
         }
 
         void* const parent = *reinterpret_cast<void* const*>(cb + 0x28);
-        const Mat4* currentTransform = nullptr;
-        bool eligible = true;
-        if (parent) {
-            currentTransform = &reinterpret_cast<FnGetMat>(vtblOf(cur)[0xE4 / 4])(cur);
-            if (classId != g_cidSoldierTemplate) {
-                eligible = isRotBundle;
-            }
-        } else {
-            currentTransform = &reinterpret_cast<FnGetMat>(vtblOf(cur)[0x80 / 4])(cur);
-        }
+        const bool eligible = !parent || (classId == g_cidSoldierTemplate) || isRotBundle;
 
         if (eligible) {
+            const Mat4* currentTransform = parent
+                ? &reinterpret_cast<FnGetMat>(vtblOf(cur)[0xE4 / 4])(cur)
+                : &reinterpret_cast<FnGetMat>(vtblOf(cur)[0x80 / 4])(cur);
             const Mat4* previous = *reinterpret_cast<const Mat4* const*>(cb + 0x08);
             if (previous) {
                 bool passGuard = false;
@@ -229,20 +227,22 @@ void interpObjectImpl(FrameInterpRaw* self, void* obj, float fraction, bool useG
 
                 if (passGuard) {
                     ++g_statInterpVisited;
-                    if (std::memcmp(previous, currentTransform, sizeof(Mat4)) == 0) {
+                    const float* pm = previous->m;
+                    const float* cm = currentTransform->m;
+                    const int m0 = _mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps(pm + 0),  _mm_loadu_ps(cm + 0)));
+                    const int m1 = _mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps(pm + 4),  _mm_loadu_ps(cm + 4)));
+                    const int m2 = _mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps(pm + 8),  _mm_loadu_ps(cm + 8)));
+                    const int m3 = _mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps(pm + 12), _mm_loadu_ps(cm + 12)));
+                    const bool allSame = ((m0 & m1 & m2 & m3) == 0xF);
+                    if (allSame) {
                         // Stationary between sim ticks: A -> A interpolation is an exact identity no-op,
                         // avoiding Quat conversions, setTransformation dirtying, and postRender restore.
                         ++g_statInterpSkipSame;
                     } else {
                         pushInterpEntry(self, cur, *currentTransform);
 
-                        const float* pm = previous->m;
-                        const float* cm = currentTransform->m;
                         Mat4 out;
-                        const bool rotSame =
-                            (pm[0] == cm[0] && pm[1] == cm[1] && pm[2]  == cm[2] &&
-                             pm[4] == cm[4] && pm[5] == cm[5] && pm[6]  == cm[6] &&
-                             pm[8] == cm[8] && pm[9] == cm[9] && pm[10] == cm[10]);
+                        const bool rotSame = ((m0 & m1 & m2 & 0x7) == 0x7);
 
                         if (rotSame) {
                             ++g_statInterpTransOnly;
@@ -370,38 +370,46 @@ struct PreppedStage {
 
 constexpr int kSkelMaxBones = 256;
 constexpr int kSkelMaxStagesPerBone = 5;
+constexpr size_t kSkelMaxPreppedStages = 128u;
+static_assert(kSkelMaxPreppedStages <= 128u, "stageIdx must fit in uint8_t (< 128)");
 
 struct BoneStagingSlot {
-    int stageIdx[kSkelMaxStagesPerBone];
-    int count;
+    uint8_t stageIdx[kSkelMaxStagesPerBone];
+    uint8_t count;
+    uint8_t pad[2];
 };
+static_assert(sizeof(BoneStagingSlot) == 8, "BoneStagingSlot must be 8 bytes");
 
 struct SkelTlsScratch {
     BoneStagingSlot boneStaging[kSkelMaxBones];
-    PreppedStage preppedStages[128];
+    PreppedStage preppedStages[kSkelMaxPreppedStages];
 };
 
 using FnSkelExecAnims = void (__attribute__((thiscall)) *)(SkeletonRaw*);
 FnSkelExecAnims g_origSkelExecAnims = nullptr;
 
-DWORD g_skelTlsIndex = TLS_OUT_OF_INDEXES;
+std::atomic<DWORD> g_skelTlsIndex{TLS_OUT_OF_INDEXES};
 INIT_ONCE g_skelTlsOnce = INIT_ONCE_STATIC_INIT;
 SRWLOCK g_skelTlsListLock = SRWLOCK_INIT;
 std::vector<SkelTlsScratch*> g_skelTlsAllocs;
 
 PR_HOOK_ALIGN BOOL CALLBACK initSkelTlsOnce(PINIT_ONCE, PVOID, PVOID*) {
-    g_skelTlsIndex = TlsAlloc();
+    g_skelTlsIndex.store(TlsAlloc(), std::memory_order_release);
     return TRUE;
 }
 
 SkelTlsScratch* acquireSkelTlsScratch() {
-    InitOnceExecuteOnce(&g_skelTlsOnce, initSkelTlsOnce, nullptr, nullptr);
-    if (g_skelTlsIndex == TLS_OUT_OF_INDEXES) return nullptr;
-    auto* scratch = static_cast<SkelTlsScratch*>(TlsGetValue(g_skelTlsIndex));
+    DWORD tlsIdx = g_skelTlsIndex.load(std::memory_order_acquire);
+    if (__builtin_expect(tlsIdx == TLS_OUT_OF_INDEXES, 0)) {
+        InitOnceExecuteOnce(&g_skelTlsOnce, initSkelTlsOnce, nullptr, nullptr);
+        tlsIdx = g_skelTlsIndex.load(std::memory_order_acquire);
+        if (tlsIdx == TLS_OUT_OF_INDEXES) return nullptr;
+    }
+    auto* scratch = static_cast<SkelTlsScratch*>(TlsGetValue(tlsIdx));
     if (scratch) return scratch;
     scratch = static_cast<SkelTlsScratch*>(std::calloc(1, sizeof(SkelTlsScratch)));
     if (!scratch) return nullptr;
-    if (!TlsSetValue(g_skelTlsIndex, scratch)) {
+    if (!TlsSetValue(tlsIdx, scratch)) {
         std::free(scratch);
         return nullptr;
     }
@@ -689,7 +697,7 @@ inline void mat3RotMult(Mat4& out, const Mat4& a, const Mat4& b) {
     out.m[15] = 1.0f;
 }
 
-inline void pushBoneStageIdx(BoneStagingSlot& slot, float weight, int stageIdx) {
+inline void pushBoneStageIdx(BoneStagingSlot& slot, float weight, uint8_t stageIdx) {
     int count = slot.count;
     if (weight >= 1.0f && count > 0) {
         count = 0;
@@ -701,7 +709,7 @@ inline void pushBoneStageIdx(BoneStagingSlot& slot, float weight, int stageIdx) 
         count = kSkelMaxStagesPerBone - 1;
     }
     slot.stageIdx[count] = stageIdx;
-    slot.count = count + 1;
+    slot.count = static_cast<uint8_t>(count + 1);
 }
 
 } // namespace
@@ -811,12 +819,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(Skele
     BoneStagingSlot* const stagingBase = scratch->boneStaging;
     PreppedStage* const preppedStages = scratch->preppedStages;
     const int clampedBones = (boneCount < kSkelMaxBones) ? boneCount : kSkelMaxBones;
-    for (int i = 0; i < clampedBones; ++i) {
-        stagingBase[i].count = 0;
-    }
 
     // Precompute decoded frame indices once per ApplyStage (instead of 75x per bone).
-    const size_t stageLimit = (pendingCount < 128u) ? pendingCount : 128u;
+    // All BoneStagingSlot::count entries are guaranteed 0 on entry (calloc + per-bone clear below).
+    const size_t stageLimit = (pendingCount < kSkelMaxPreppedStages) ? pendingCount : kSkelMaxPreppedStages;
     const ApplyStageRaw* pending = skel->pending.first;
     for (size_t s = 0; s < stageLimit; ++s) {
         PreppedStage& ps = preppedStages[s];
@@ -833,7 +839,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(Skele
         const int baseBone = animA->baseBone;
         const bool isBlended = (ps.raw.animB != nullptr);
         const float w = ps.raw.weight;
-        const int sIdx = static_cast<int>(s);
+        const uint8_t sIdx = static_cast<uint8_t>(s);
 
         for (int bi = 0; bi < aBones; ++bi) {
             const uint16_t boneIdx = ids[bi];
@@ -944,14 +950,14 @@ void setInterpGuards(bool enabled) {
 }
 
 void resetInterpSkelCaches() {
-    std::fill(std::begin(g_interpRotCache), std::end(g_interpRotCache), TmplRotCacheEntry{});
+    std::fill(std::begin(g_sharedTmplRotCache), std::end(g_sharedTmplRotCache), TmplRotCacheEntry{});
 }
 
 void shutdownInterpSkel() {
     AcquireSRWLockExclusive(&g_skelTlsListLock);
-    if (g_skelTlsIndex != TLS_OUT_OF_INDEXES) {
-        TlsFree(g_skelTlsIndex);
-        g_skelTlsIndex = TLS_OUT_OF_INDEXES;
+    const DWORD tlsIdx = g_skelTlsIndex.exchange(TLS_OUT_OF_INDEXES, std::memory_order_acq_rel);
+    if (tlsIdx != TLS_OUT_OF_INDEXES) {
+        TlsFree(tlsIdx);
     }
     for (SkelTlsScratch* p : g_skelTlsAllocs) {
         std::free(p);
