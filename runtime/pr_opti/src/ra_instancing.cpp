@@ -381,7 +381,12 @@ IDirect3DVertexDeclaration9* InstDeclCache::getOrCreate(IDirect3DDevice9* dev,
         return lastInstDecl;
     }
 
-    for (const auto& e : entries) {
+    const uint32_t hSlot = static_cast<uint32_t>(
+        ((reinterpret_cast<uintptr_t>(origDecl) ^ (reinterpret_cast<uintptr_t>(prog.instVs) * 2654435761u)) >> 4)) & (kHashSize - 1u);
+    for (uint32_t probe = 0u; probe < kHashSize; ++probe) {
+        const uint32_t idx1 = hashIdx[(hSlot + probe) & (kHashSize - 1u)];
+        if (idx1 == 0u) break;
+        const auto& e = entries[idx1 - 1u];
         if (e.origDecl == origDecl && e.instVs == prog.instVs) {
             lastOrigDecl = e.origDecl;
             lastInstVs = e.instVs;
@@ -445,6 +450,14 @@ IDirect3DVertexDeclaration9* InstDeclCache::getOrCreate(IDirect3DDevice9* dev,
     }
 
     entries.push_back(Entry{origDecl, prog.instVs, created, instStream});
+    const uint32_t newIdx1 = static_cast<uint32_t>(entries.size());
+    for (uint32_t probe = 0u; probe < kHashSize; ++probe) {
+        uint32_t& slot = hashIdx[(hSlot + probe) & (kHashSize - 1u)];
+        if (slot == 0u) {
+            slot = newIdx1;
+            break;
+        }
+    }
     lastOrigDecl = origDecl;
     lastInstVs = prog.instVs;
     lastInstDecl = created;
@@ -458,6 +471,7 @@ void InstDeclCache::releaseAll() {
         if (e.instDecl) e.instDecl->Release();
     }
     entries.clear();
+    std::memset(hashIdx, 0, sizeof(hashIdx));
     lastOrigDecl = nullptr;
     lastInstVs = nullptr;
     lastInstDecl = nullptr;

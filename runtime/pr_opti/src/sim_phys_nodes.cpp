@@ -493,6 +493,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
 
     uint32_t& clientUpdateTick = *reinterpret_cast<uint32_t*>(om + 0x13C);
     const bool is2HzSweep = (tick >= clientUpdateTick);
+    static uint32_t g_sweepPhase = 0u;
+    const uint32_t curSweepBucket = g_sweepPhase & 7u;
 
     using FnGetU32    = uint32_t (__attribute__((thiscall)) *)(void*);
     using FnHandleUpd = void (__attribute__((thiscall)) *)(void*, float, uint32_t);
@@ -513,7 +515,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
             return;
         }
 
-        bool shouldCall = (isExemptFar != 0u) || is2HzSweep;
+        // Stagger distant non-EB updates across 8 sweep buckets to avoid all-at-once tick spikes.
+        bool shouldCall = (isExemptFar != 0u) || (is2HzSweep && ((e.id & 7u) == curSweepBucket));
         if (!shouldCall) {
             const Vec3& p = getObjAbsPosFast(obj, objFlags, g_fnObjGetAbsPos);
             const float dx = camX - p.x;
@@ -601,6 +604,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
 
     if (is2HzSweep) {
         clientUpdateTick = tick + 15u;
+        ++g_sweepPhase;
     }
 
     // Drain mid-loop smaller-ID adds before m_removeFromUpdateList (preserves add+remove in same tick!)

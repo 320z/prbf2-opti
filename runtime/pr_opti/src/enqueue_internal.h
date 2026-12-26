@@ -156,8 +156,8 @@ struct DynamicLightSphere {
     float radius;
 };
 
-constexpr uint32_t kMaxWindAffectors = 32u;
-constexpr uint32_t kMaxDynamicLights = 32u;
+constexpr uint32_t kMaxWindAffectors = 128u;
+constexpr uint32_t kMaxDynamicLights = 128u;
 
 struct FrameSnapshot {
     bool valid = false;
@@ -260,8 +260,8 @@ struct alignas(64) WorkerScratch {
     uint32_t poolCur = 0;
     uint32_t poolEnd = 0;
     uint32_t poolChunkSize = kPoolChunkSize;
-    ShaderLookupEntry staticShaderCache[kShaderCacheMask + 1u];
-    ShaderLookupEntry skinnedShaderCache[kShaderCacheMask + 1u];
+    ShaderLookupEntry staticShaderCache[kShaderCacheMask + 1u][2];
+    ShaderLookupEntry skinnedShaderCache[kShaderCacheMask + 1u][2];
 
     inline uint32_t claimPoolSlot(std::atomic<uint32_t>& nextPoolSlot) {
         if (poolCur == poolEnd) {
@@ -272,24 +272,32 @@ struct alignas(64) WorkerScratch {
     }
 
     inline void* lookupStaticShader(uint32_t key) {
-        ShaderLookupEntry& e = staticShaderCache[((key ^ (key >> 16) ^ (key >> 7)) * 2654435761u >> 24) & kShaderCacheMask];
-        if (e.key == key) return e.shader;
+        ShaderLookupEntry* set = staticShaderCache[((key ^ (key >> 16) ^ (key >> 7)) * 2654435761u >> 24) & kShaderCacheMask];
+        if (set[0].key == key) return set[0].shader;
+        if (set[1].key == key) {
+            std::swap(set[0], set[1]);
+            return set[0].shader;
+        }
         AcquireSRWLockExclusive(&g_shaderLookupLock);
         void* s = g_findShaderBits(key);
         ReleaseSRWLockExclusive(&g_shaderLookupLock);
-        e.key = key;
-        e.shader = s;
+        set[1] = set[0];
+        set[0] = ShaderLookupEntry{key, s};
         return s;
     }
 
     inline void* lookupSkinnedShader(uint32_t key) {
-        ShaderLookupEntry& e = skinnedShaderCache[(key * 2654435761u >> 24) & kShaderCacheMask];
-        if (e.key == key) return e.shader;
+        ShaderLookupEntry* set = skinnedShaderCache[(key * 2654435761u >> 24) & kShaderCacheMask];
+        if (set[0].key == key) return set[0].shader;
+        if (set[1].key == key) {
+            std::swap(set[0], set[1]);
+            return set[0].shader;
+        }
         AcquireSRWLockExclusive(&g_shaderLookupLock);
         void* s = g_skinnedFindShaderBits(key);
         ReleaseSRWLockExclusive(&g_shaderLookupLock);
-        e.key = key;
-        e.shader = s;
+        set[1] = set[0];
+        set[0] = ShaderLookupEntry{key, s};
         return s;
     }
 };

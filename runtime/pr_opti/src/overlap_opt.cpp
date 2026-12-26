@@ -22,19 +22,23 @@ class AsyncLane {
 public:
     using JobFn = void (*)(void* ctx);
 
-    void start(int threadPriority = THREAD_PRIORITY_NORMAL) {
+    void start(int threadPriority = THREAD_PRIORITY_NORMAL, uint32_t spinUs = 150u) {
         if (thread_) return;
         const int64_t f = qpcFreq();
-        // ~150us main-thread join spin avoids kernel sleep under Wine when an async job is nearly done.
-        spinTicks_ = std::max<int64_t>(1, f / 6667);
-        // Reuse process-wide calibrated TSC ticks/us; fall back to QPC if unavailable.
-        const uint64_t tscPerUs = calibrateTscPerUs();
-        if (tscPerUs > 1u) {
-            const double ticksPerSec = static_cast<double>(tscPerUs) * 1000000.0;
-            tscSpinTicks_ = std::max<uint64_t>(1u, static_cast<uint64_t>(ticksPerSec / 6667.0));
-            useTsc_ = true;
-        } else {
+        if (spinUs == 0u) {
+            spinTicks_ = 0;
+            tscSpinTicks_ = 0;
             useTsc_ = false;
+        } else {
+            spinTicks_ = std::max<int64_t>(1, (f * static_cast<int64_t>(spinUs)) / 1000000);
+            // Reuse process-wide calibrated TSC ticks/us; fall back to QPC if unavailable.
+            const uint64_t tscPerUs = calibrateTscPerUs();
+            if (tscPerUs > 1u) {
+                tscSpinTicks_ = std::max<uint64_t>(1u, tscPerUs * static_cast<uint64_t>(spinUs));
+                useTsc_ = true;
+            } else {
+                useTsc_ = false;
+            }
         }
         stopFlag_.store(false, std::memory_order_relaxed);
         busy_.store(false, std::memory_order_relaxed);
@@ -87,7 +91,8 @@ public:
         if (!busy_.load(std::memory_order_acquire)) return 0;
 
         const uint64_t limit = useTsc_ ? tscSpinTicks_ : static_cast<uint64_t>(spinTicks_);
-        if (spinWaitUntil([this]() noexcept { return !busy_.load(std::memory_order_acquire); },
+        if (limit > 0u &&
+            spinWaitUntil([this]() noexcept { return !busy_.load(std::memory_order_acquire); },
                           useTsc_, limit)) {
             return 1;
         }
@@ -284,36 +289,38 @@ void runSoundJob(void* raw) {
     }
 }
 
-inline void joinLaneIfNeeded(AsyncLane& lane, bool& inFlight, uint64_t& joinWaits,
-                             int64_t& ticksWait, int64_t& maxTicksWait) {
-    if (!inFlight) return;
-    if (!lane.active() || lane.isSameThread()) return;
+inline int64_t joinLaneIfNeeded(AsyncLane& lane, bool& inFlight, uint64_t& joinWaits,
+                                int64_t& ticksWait, int64_t& maxTicksWait) {
+    if (!inFlight) return 0;
+    if (!lane.active() || lane.isSameThread()) return 0;
     if (!lane.isBusy()) {
         inFlight = false;
-        return;
+        return 0;
     }
-    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
+    const int64_t t0 = qpcNow();
     const int res = lane.join();
-    if (res < 0) return;
+    if (res < 0) return 0;
+    int64_t dt = 0;
     if (res > 0) {
         ++joinWaits;
+        dt = qpcNow() - t0;
         if (g_logEnabled) {
-            const int64_t dt = qpcNow() - t0;
             ticksWait += dt;
             if (dt > maxTicksWait) maxTicksWait = dt;
         }
     }
     inFlight = false;
+    return dt;
 }
 
-inline void joinPsmIfNeeded() {
-    joinLaneIfNeeded(g_psmLane, g_psmInFlight, g_statPsmJoinWaits,
-                     g_ticksPsmJoinWait, g_maxTicksPsmJoinWait);
+inline int64_t joinPsmIfNeeded() {
+    return joinLaneIfNeeded(g_psmLane, g_psmInFlight, g_statPsmJoinWaits,
+                            g_ticksPsmJoinWait, g_maxTicksPsmJoinWait);
 }
 
-inline void joinSoundIfNeeded() {
-    joinLaneIfNeeded(g_soundLane, g_soundInFlight, g_statSoundJoinWaits,
-                     g_ticksSoundJoinWait, g_maxTicksSoundJoinWait);
+inline int64_t joinSoundIfNeeded() {
+    return joinLaneIfNeeded(g_soundLane, g_soundInFlight, g_statSoundJoinWaits,
+                            g_ticksSoundJoinWait, g_maxTicksSoundJoinWait);
 }
 
 void launchPendingSoundAsync() {
@@ -585,7 +592,7 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     }
 
     if (patchPsmGuards && psmOk == 8) {
-        g_psmLane.start(THREAD_PRIORITY_NORMAL);
+        g_psmLane.start(THREAD_PRIORITY_NORMAL, 150u);
     }
 
     int soundOk = 0;
@@ -604,7 +611,7 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
             ++soundOk;
         }
         if (soundOk == 2) {
-            g_soundLane.start(THREAD_PRIORITY_NORMAL);
+            g_soundLane.start(THREAD_PRIORITY_NORMAL, 150u);
         }
     }
 
@@ -639,12 +646,13 @@ void setRenderEndBarrierActive(bool active) {
     g_renderEndBarrierActive = active;
 }
 
-void onRenderFrameEndOverlapHook() {
-    if (!g_enabled) return;
+bool onRenderFrameEndOverlapHook() {
+    if (!g_enabled) return false;
     if (g_pendingSound.valid) {
         flushPendingSoundSync();
     }
-    joinSoundIfNeeded();
+    const int64_t waitTicks = joinSoundIfNeeded();
+    return waitTicks > (qpcFreq() / 2000); // > 500 us
 }
 
 void resetOverlapCaches() {
@@ -671,15 +679,15 @@ void logOverlapStats(LogFn logFn) {
     const double psmAvgWorker = g_statPsmAsync
         ? (static_cast<double>(g_usPsmWorker.load(std::memory_order_relaxed)) * 0.001 / g_statPsmAsync) : 0.0;
     const double psmMaxWorker = static_cast<double>(g_maxUsPsmWorker.load(std::memory_order_relaxed)) * 0.001;
-    const double psmAvgWait   = g_statPsmAsync
-        ? (g_ticksPsmJoinWait * toMs / g_statPsmAsync) : 0.0;
+    const double psmAvgWait   = g_statPsmJoinWaits
+        ? (g_ticksPsmJoinWait * toMs / g_statPsmJoinWaits) : 0.0;
     const double sndAvgWorker = g_statSoundAsync
         ? (static_cast<double>(g_usSoundWorker.load(std::memory_order_relaxed)) * 0.001 / g_statSoundAsync) : 0.0;
     const double sndMaxWorker = static_cast<double>(g_maxUsSoundWorker.load(std::memory_order_relaxed)) * 0.001;
-    const double sndAvgWait   = g_statSoundAsync
-        ? (g_ticksSoundJoinWait * toMs / g_statSoundAsync) : 0.0;
-    logFn("overlap stats: psmAsync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms maxWait=%.2fms waits=%llu) "
-          "soundAsync=%llu sync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms maxWait=%.2fms waits=%llu drawBypass=%llu drawJoin=%llu)",
+    const double sndAvgWait   = g_statSoundJoinWaits
+        ? (g_ticksSoundJoinWait * toMs / g_statSoundJoinWaits) : 0.0;
+    logFn("overlap stats: psmAsync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu) "
+          "soundAsync=%llu sync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu drawBypass=%llu drawJoin=%llu)",
           static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, psmMaxWorker,
           psmAvgWait, g_maxTicksPsmJoinWait * toMs,
           static_cast<unsigned long long>(g_statPsmJoinWaits),

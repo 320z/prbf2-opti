@@ -87,6 +87,7 @@ inline void invalidateFlatCache(void* culler, bool remove) {
         if (g_flatBinCaches[i].culler == culler) {
             g_flatBinCaches[i].dirty = true;
             g_flatBinCaches[i].cachedRoot = nullptr;
+            g_flatBinCaches[i].buildFailedRoot = nullptr;
             g_flatBinCaches[i].extraLeaves.clear();
             g_flatBinCaches[i].cullerObjToLeaf.clear();
             g_flatBinCaches[i].tombstones = 0;
@@ -460,6 +461,7 @@ void markFlatBinCachesDirty() {
         if (g_flatBinCaches[i].culler) {
             g_flatBinCaches[i].dirty = true;
             g_flatBinCaches[i].cachedRoot = nullptr;
+            g_flatBinCaches[i].buildFailedRoot = nullptr;
             g_flatBinCaches[i].extraLeaves.clear();
             g_flatBinCaches[i].cullerObjToLeaf.clear();
             g_flatBinCaches[i].tombstones = 0;
@@ -501,6 +503,9 @@ FlatBinCache* ensureFlatBinTree(void* culler) {
         cache->tombstones < kMaxFlatTombstones) {
         return cache;
     }
+    if (cache->buildFailedRoot == root) {
+        return nullptr;
+    }
     cache->nodes.clear();
     cache->leaves.clear();
     cache->extraLeaves.clear();
@@ -512,8 +517,10 @@ FlatBinCache* ensureFlatBinTree(void* culler) {
     uint32_t rootIdx = 0u;
     if (!buildFlatBinRec(root, *cache, 0u, rootIdx)) {
         invalidateFlatCache(culler, false);
+        cache->buildFailedRoot = root;
         return nullptr;
     }
+    cache->buildFailedRoot = nullptr;
     cache->cachedRoot = root;
     cache->dirty = false;
     ++g_statFlatRebuilds;

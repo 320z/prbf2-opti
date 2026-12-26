@@ -395,7 +395,7 @@ bool uploadBatchBuffers(OverGrowthBatchRaw* batch,
         batch->curIdxCount = 0;
         return true;
     }
-    if (!batch->vb || !batch->ib) return false;
+    if (!batch->vb || !batch->ib || batch->isLocked) return false;
     const uint32_t vCount = static_cast<uint32_t>(verts.size());
     const uint32_t iCount = static_cast<uint32_t>(idxs.size());
     if (static_cast<int32_t>(vCount) > batch->maxVertCount ||

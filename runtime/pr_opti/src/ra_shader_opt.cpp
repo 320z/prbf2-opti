@@ -410,6 +410,8 @@ void emitVirtualFallbackLoop(RaShaderRaw* shader,
     g_cachedMat.material = nullptr;
 }
 
+static std::vector<RenderQueueEntryRaw*> g_walkNearRemScratch;
+
 [[gnu::noinline]] static void reconstructAndFallbackWalkNear(void* rawSelf,
                                                              VC71Vector<RenderQueueEntryRaw*>& vec,
                                                              RenderQueueEntryRaw** items,
@@ -417,18 +419,18 @@ void emitVirtualFallbackLoop(RaShaderRaw* shader,
                                                              uint32_t count,
                                                              uint32_t failedBucket,
                                                              uint32_t numBuckets) {
-    std::vector<RenderQueueEntryRaw*> rem;
-    rem.reserve(count);
+    g_walkNearRemScratch.clear();
+    if (g_walkNearRemScratch.capacity() < count) g_walkNearRemScratch.reserve(count);
     for (uint32_t b = failedBucket; b < numBuckets; ++b) {
         uint32_t idx = g_walkNearBuckets[b].head;
         while (idx != 0xFFFFFFFFu) {
-            rem.push_back(items[idx]);
+            g_walkNearRemScratch.push_back(items[idx]);
             idx = nextArr[idx];
         }
     }
-    const uint32_t w = static_cast<uint32_t>(rem.size());
+    const uint32_t w = static_cast<uint32_t>(g_walkNearRemScratch.size());
     if (w > 0) {
-        std::memcpy(items, rem.data(), w * sizeof(RenderQueueEntryRaw*));
+        std::memcpy(items, g_walkNearRemScratch.data(), w * sizeof(RenderQueueEntryRaw*));
         vec.last = vec.first + w;
         g_origDrawWalkNear(rawSelf);
     }
@@ -1012,6 +1014,11 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_raEndPass = reinterpret_cast<FnEndPass>(base + kFn_RaShader_EndPass);
     g_walkNearBuckets.reserve(512);
     g_walkNearNext.reserve(4096);
+    if (g_walkNearHash.empty()) {
+        g_walkNearHash.resize(4096u);
+        g_walkNearHashMask = 4095u;
+        g_walkNearHashShift = 20u;
+    }
 
     g_vtVec4               = base + kVtable_RaParam_Vec4;
     g_vtTexture            = base + kVtable_RaParam_Texture;

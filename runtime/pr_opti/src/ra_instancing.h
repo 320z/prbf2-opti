@@ -60,6 +60,9 @@ struct InstDeclCache {
     IDirect3DVertexShader9* lastInstVs = nullptr;
     IDirect3DVertexDeclaration9* lastInstDecl = nullptr;
     uint8_t lastInstStream = 0;
+    // Open-addressed index table (index + 1, 0 = empty) into entries[] for O(1) miss lookup.
+    static constexpr uint32_t kHashSize = 256u;
+    uint32_t hashIdx[kHashSize] = {};
 
     IDirect3DVertexDeclaration9* getOrCreate(IDirect3DDevice9* dev,
                                              IDirect3DVertexDeclaration9* origDecl,
@@ -71,7 +74,7 @@ struct InstDeclCache {
 // Dynamic D3DPOOL_DEFAULT ring-buffer vertex buffer for per-instance float4 streams.
 // Must be released on onLostDevice / onResetDevice / level reset / shutdown.
 struct InstanceBufferRing {
-    static constexpr uint32_t kCapacityBytes = 4u * 1024u * 1024u; // 4 MB (~32K 128B instances)
+    static constexpr uint32_t kCapacityBytes = 16u * 1024u * 1024u; // 16 MB (~131K 128B instances)
 
     IDirect3DVertexBuffer9* vb = nullptr;
     IDirect3DDevice9* ownerDev = nullptr;

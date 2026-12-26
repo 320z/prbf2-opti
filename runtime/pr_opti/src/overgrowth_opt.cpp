@@ -520,6 +520,27 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
 
     if (dirtyCount > 0u) {
         const uint32_t typeCount = static_cast<uint32_t>(self->geometries.size());
+        // Pre-warm atlas/submesh metadata once per map load so VirtualQuery never spikes mid-combat.
+        if (g_cachedLodGeoms.size() < typeCount) {
+            for (uint32_t gi = 0u; gi < typeCount; ++gi) {
+                ensureCachedLodGeom(self, static_cast<int32_t>(gi));
+            }
+        }
+        // Budget dirty-cell rebuilds nearest-first (max 4 cells/frame; keep old low-LOD buffer on deferred far cells).
+        constexpr uint32_t kMaxDirtyRebuildsPerFrame = 4u;
+        if (dirtyCount > kMaxDirtyRebuildsPerFrame) {
+            std::sort(g_fastRebJobs.begin(), g_fastRebJobs.begin() + dirtyCount,
+                      [&camPos](const OgFastRebuildJob& a, const OgFastRebuildJob& b) {
+                          const float ha = a.job->cell->size * 0.5f;
+                          const float hb = b.job->cell->size * 0.5f;
+                          const float dax = a.job->cell->pos.x + ha - camPos.x;
+                          const float daz = a.job->cell->pos.z + ha - camPos.z;
+                          const float dbx = b.job->cell->pos.x + hb - camPos.x;
+                          const float dbz = b.job->cell->pos.z + hb - camPos.z;
+                          return (dax * dax + daz * daz) < (dbx * dbx + dbz * dbz);
+                      });
+            dirtyCount = kMaxDirtyRebuildsPerFrame;
+        }
         if (g_geomStamp.size() < typeCount) {
             g_geomStamp.assign(typeCount, 0u);
             g_geomStampGen = 0u;

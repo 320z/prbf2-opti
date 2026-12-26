@@ -190,8 +190,11 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         if (workers <= 0) {
             SYSTEM_INFO si{};
             GetSystemInfo(&si);
-            workers = static_cast<int>(si.dwNumberOfProcessors > 1 ? si.dwNumberOfProcessors - 1 : 1);
-            if (workers > 6) workers = 6;
+            const int logical = static_cast<int>(si.dwNumberOfProcessors);
+            // Physical-core-aware cap so pool workers + async lanes + DXVK don't oversubscribe SMT siblings.
+            workers = (logical > 4) ? (logical / 2 - 1) : (logical > 1 ? logical - 1 : 1);
+            if (workers < 1) workers = 1;
+            if (workers > 4) workers = 4;
         }
         g_pool.start(static_cast<uint32_t>(workers));
         logLine("worker pool started: %u workers", g_pool.workerCount());

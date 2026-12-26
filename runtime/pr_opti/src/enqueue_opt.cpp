@@ -618,11 +618,13 @@ bool enqueueStaticMeshBatchImpl(void* const* geometries, uint32_t count, void* r
 void resetEnqueueCachesImpl() {
     resetBundledMeshShaderCache();
     for (uint32_t w = 0; w < kMaxWorkers; ++w) {
-        for (auto& e : g_workerScratch[w].staticShaderCache) {
-            e = ShaderLookupEntry{};
+        for (auto& set : g_workerScratch[w].staticShaderCache) {
+            set[0] = ShaderLookupEntry{};
+            set[1] = ShaderLookupEntry{};
         }
-        for (auto& e : g_workerScratch[w].skinnedShaderCache) {
-            e = ShaderLookupEntry{};
+        for (auto& set : g_workerScratch[w].skinnedShaderCache) {
+            set[0] = ShaderLookupEntry{};
+            set[1] = ShaderLookupEntry{};
         }
     }
     for (auto& s : g_heightCache) {

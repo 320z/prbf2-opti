@@ -263,8 +263,8 @@ void initSpriteOpt(uint8_t* rendBase) {
     g_fnRendSafeAcos          = reinterpret_cast<FnRendSafeAcos>(rendBase + proffsets::renddx9::kFn_Rend_SafeAcos);
     g_fnSpriteEmitInsert      = reinterpret_cast<FnEmitVecInsert>(rendBase + proffsets::renddx9::kFn_PSM_SpriteEmitVecInsert);
     g_fnSpritePrepareEmitAddr = rendBase + proffsets::renddx9::kFn_PSM_SpritePrepareEmit;
-    g_partSortA.reserve(4096);
-    g_partSortB.reserve(4096);
+    g_partSortA.reserve(16384);
+    g_partSortB.reserve(16384);
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookSpriteParticlePrep(

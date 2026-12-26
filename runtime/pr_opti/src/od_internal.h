@@ -304,8 +304,8 @@ struct FlatBinLeaf {
 };
 static_assert(sizeof(FlatBinLeaf) == 32, "FlatBinLeaf must be 32 bytes");
 
-constexpr uint32_t kMaxFlatExtraLeaves = 128u;
-constexpr uint32_t kMaxFlatTombstones  = 256u;
+constexpr uint32_t kMaxFlatExtraLeaves = 512u;
+constexpr uint32_t kMaxFlatTombstones  = 1024u;
 constexpr uint32_t kExtraLeafBit       = 0x80000000u;
 
 // Compact open-addressed power-of-two pointer -> uint32_t hash table.
@@ -444,6 +444,7 @@ private:
 struct FlatBinCache {
     void* culler = nullptr;
     BinTreeNodeRaw* cachedRoot = nullptr;
+    BinTreeNodeRaw* buildFailedRoot = nullptr;
     bool dirty = true;
     std::vector<FlatBinNode> nodes;
     std::vector<FlatBinLeaf> leaves;

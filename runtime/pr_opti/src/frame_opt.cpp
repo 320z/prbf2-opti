@@ -179,7 +179,7 @@ int64_t g_maxTicksOrigGeomStream = 0;
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) {
     // Join deferred Stage 2 audio lane strictly at the end of Renderer::renderFrame()
     // (after ParticleMgr::draw + PostProduction + HudMgr::render + EndScene + Present).
-    onRenderFrameEndOverlapHook();
+    const bool waitedLongForSound = onRenderFrameEndOverlapHook();
     if (!renderer) return;
     if (!g_geomStreamCadenceEnabled) {
         g_origGeomStreamTick(renderer);
@@ -190,6 +190,13 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) 
     const uint64_t minIntervalTicks = g_streamUseTsc
         ? g_geomStreamMinIntervalTsc
         : static_cast<uint64_t>(g_geomStreamMinIntervalTicks);
+    const uint64_t whipCooldownTicks = minIntervalTicks / 3u; // ~20ms minimum whip cooldown
+
+    // Avoid stacking a synchronous geomStreamTick stall directly on top of a >500us sound join.
+    if (waitedLongForSound && g_streamHasLast) {
+        ++g_statStreamSkip;
+        return;
+    }
 
     // Fetch camera transform via Renderer::getRenderViewDup (+0x50) -> getViewMatrixPtr (+0x64)
     using FnGetView = void* (__attribute__((thiscall)) *)(void*);
@@ -197,14 +204,15 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) 
     void* view = reinterpret_cast<FnGetView>(vtblOf(renderer)[0x50 / 4])(renderer);
     const Mat4* vm = view ? reinterpret_cast<FnGetMat>(vtblOf(view)[0x64 / 4])(view) : nullptr;
 
-    bool shouldRun = !g_streamHasLast || nowTs < g_lastStreamTs || (nowTs - g_lastStreamTs) >= minIntervalTicks || !vm;
-    if (!shouldRun && vm) {
+    const uint64_t elapsed = (g_streamHasLast && nowTs >= g_lastStreamTs) ? (nowTs - g_lastStreamTs) : minIntervalTicks;
+    bool shouldRun = !g_streamHasLast || nowTs < g_lastStreamTs || elapsed >= minIntervalTicks || !vm;
+    if (!shouldRun && vm && elapsed >= whipCooldownTicks) {
         const float dx = vm->m[12] - g_lastCamPos[0];
         const float dy = vm->m[13] - g_lastCamPos[1];
         const float dz = vm->m[14] - g_lastCamPos[2];
         const float moveSq = dx * dx + dy * dy + dz * dz;
         const float fwdDot = vm->m[8] * g_lastCamFwd[0] + vm->m[9] * g_lastCamFwd[1] + vm->m[10] * g_lastCamFwd[2];
-        if (moveSq > 16.0f || fwdDot < 0.985f) {
+        if (moveSq > 16.0f || fwdDot < 0.94f) {
             shouldRun = true;
         }
     }

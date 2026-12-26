@@ -169,7 +169,9 @@ bool flushPreDrawApply(void* sm, ID3DXEffect* eff) {
     g_effectDirty = true;
     if (g_profileEnabled) {
         ++g_statEffectFallbackOps;
-        if (meta.debugName[0]) ++g_fallbackNameCounts[std::string(meta.debugName)];
+        if (meta.debugName[0] && g_fallbackNameCounts.size() < 256u) {
+            ++g_fallbackNameCounts[std::string(meta.debugName)];
+        }
     }
 }
 

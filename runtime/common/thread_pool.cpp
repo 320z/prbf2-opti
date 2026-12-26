@@ -273,13 +273,20 @@ void ThreadPool::parallelFor(uint32_t count, uint32_t minGrain, SliceFn fn, void
     impl_->done.slots.store(needed, std::memory_order_release);
     impl_->dispatch.jobGen.fetch_add(1, std::memory_order_seq_cst);
 
-    if (impl_->work.sleepingWorkers.load(std::memory_order_seq_cst) > 0) {
-        AcquireSRWLockExclusive(&impl_->work.workLock);
-        ReleaseSRWLockExclusive(&impl_->work.workLock);
-        if (needed == 1u) {
-            WakeConditionVariable(&impl_->work.cvWork);
-        } else {
-            WakeAllConditionVariable(&impl_->work.cvWork);
+    const uint32_t sleeping = impl_->work.sleepingWorkers.load(std::memory_order_seq_cst);
+    if (sleeping > 0u) {
+        const uint32_t awake = (sleeping < workerCount_) ? (workerCount_ - sleeping) : 0u;
+        if (needed > awake) {
+            const uint32_t deficit = needed - awake;
+            AcquireSRWLockExclusive(&impl_->work.workLock);
+            ReleaseSRWLockExclusive(&impl_->work.workLock);
+            if (deficit >= sleeping) {
+                WakeAllConditionVariable(&impl_->work.cvWork);
+            } else {
+                for (uint32_t w = 0; w < deficit; ++w) {
+                    WakeConditionVariable(&impl_->work.cvWork);
+                }
+            }
         }
     }
 
