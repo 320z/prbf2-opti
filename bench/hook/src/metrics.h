@@ -201,6 +201,7 @@ public:
     void releaseQueries();
     void setGameWindow(HWND hwnd) { gameHwnd_ = hwnd; }
     void onPresentError();
+    void onDeviceResetError() { deviceResetErrors_++; }
 
     // Per-call D3D9 hooks
     void onBeginScene(IDirect3DDevice9* realDev);
@@ -336,6 +337,10 @@ private:
     uint32_t recordedUnfocusedFrames_ = 0;
     uint32_t recordedFocusTransitions_ = 0;
     uint32_t recordedPresentErrors_ = 0;
+    uint32_t deviceResetErrors_ = 0;
+    double peakWorkingSetMb_ = 0.0;
+    double peakPrivateMb_ = 0.0;
+    double minFreeVaMb_ = -1.0;
     int8_t lastRecordedFocused_ = -1;
     bool recording_ = false;
     bool flushed_ = false;

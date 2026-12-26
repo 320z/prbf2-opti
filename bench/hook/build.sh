@@ -20,6 +20,7 @@ SRCS=(
   /hook/src/metrics.cpp
   /hook/src/overlay.cpp
   /hook/src/proxy_d3d9.cpp
+  /hook/src/win_sandbox.cpp
   /hook/third_party/imgui/imgui.cpp
   /hook/third_party/imgui/imgui_draw.cpp
   /hook/third_party/imgui/imgui_tables.cpp
@@ -60,7 +61,7 @@ i686-w64-mingw32-g++ -shared -m32 \
   -Wl,--enable-stdcall-fixup -Wl,--kill-at \
   "${OBJS[@]}" /hook/d3d9.def \
   -o /out/d3d9.dll \
-  -lgdi32 -luser32 -ldwmapi -luuid -lpsapi
+  -lgdi32 -luser32 -ldwmapi -luuid -lpsapi -lole32
 i686-w64-mingw32-strip --strip-unneeded /out/d3d9.dll
 i686-w64-mingw32-objdump -p /out/d3d9.dll | grep -E "DLL Name:|Direct3DCreate9|D3DPERF_"
 ls -lh /out/d3d9.dll

@@ -1,6 +1,7 @@
 #include "metrics.h"
 #include "fast_forward.h"
 #include "load_profiler.h"
+#include "win_sandbox.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -141,6 +142,7 @@ void MetricsTracker::loadConfigFromEnv() {
     }
 
     ensureOutDir();
+    writePhaseHeartbeat(cfg_.outDir, "loading", 0, 0, true);
     std::string logPath = cfg_.outDir + "\\prbench.log";
     if (std::FILE* fp = std::fopen(logPath.c_str(), "wb")) {
         std::fprintf(fp, "[prbench] init label=%s overlay=%d cpuProf=%d skipRender=%d warmup=%d maxFrames=%d min3dDc=%d\n",
@@ -673,13 +675,21 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
             std::fclose(fp);
         }
         if (recording_ && skipRenderRemaining_ > 0) {
+            writePhaseHeartbeat(cfg_.outDir, "fast_forward", 0, cfg_.skipRenderFrames, true);
             FastForward::activate(this);
         } else if (cfg_.cpuProfile && skipRenderRemaining_ == 0) {
+            writePhaseHeartbeat(cfg_.outDir, warmupRemaining_ > 0 ? "warmup" : "recording", 0, cfg_.maxFrames, true);
             cpuProf_.ensureHooksInstalled();
             if (recording_ && warmupRemaining_ == 0) {
                 cpuProf_.setSamplingActive(true);
             }
+        } else {
+            writePhaseHeartbeat(cfg_.outDir, warmupRemaining_ > 0 ? "warmup" : "recording", 0, cfg_.maxFrames, true);
         }
+    }
+
+    if (!scene3dActive_ && (cur_.frameIndex % 60) == 0) {
+        writePhaseHeartbeat(cfg_.outDir, "loading", cur_.frameIndex, 0, false);
     }
 
     const bool ffActive = (scene3dActive_ && skipRenderRemaining_ > 0);
@@ -725,6 +735,9 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
         } else if (warmupRemaining_ > 0) {
             cpuProf_.onFrameEnd(false);
             warmupRemaining_--;
+            writePhaseHeartbeat(cfg_.outDir, "warmup",
+                                cfg_.warmupFrames - warmupRemaining_, cfg_.warmupFrames,
+                                warmupRemaining_ == 0);
             if (cfg_.cpuProfile && warmupRemaining_ == 0) {
                 cpuProf_.ensureHooksInstalled();
                 cpuProf_.setSamplingActive(true);
@@ -732,8 +745,19 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
         } else {
             if (recorded_.empty()) {
                 recordStartEpochMs_ = currentUnixEpochMs();
+                writePhaseHeartbeat(cfg_.outDir, "recording", 0, cfg_.maxFrames, true);
             }
             const size_t recIdx = recorded_.size();
+            if (recIdx == 0 || (recIdx % 30u) == 0) {
+                ProcessMemSample ms = sampleProcessMemory();
+                if (ms.workingSetMb > peakWorkingSetMb_) peakWorkingSetMb_ = ms.workingSetMb;
+                if (ms.privateMb > peakPrivateMb_) peakPrivateMb_ = ms.privateMb;
+                if (ms.freeVaMb > 0.0 && (minFreeVaMb_ < 0.0 || ms.freeVaMb < minFreeVaMb_)) {
+                    minFreeVaMb_ = ms.freeVaMb;
+                }
+                writePhaseHeartbeat(cfg_.outDir, "recording",
+                                    static_cast<int>(recIdx), cfg_.maxFrames, false);
+            }
             if (gameHwnd_ && (recIdx == 0 || (recIdx & 3u) == 0 ||
                               (cfg_.maxFrames > 0 && static_cast<int>(recIdx) + 1 >= cfg_.maxFrames))) {
                 HWND fg = GetForegroundWindow();
@@ -783,6 +807,7 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
                 acc.triangles += ps.triangles;
             }
             if (cfg_.maxFrames > 0 && static_cast<int>(recorded_.size()) >= cfg_.maxFrames) {
+                writePhaseHeartbeat(cfg_.outDir, "finished", static_cast<int>(recorded_.size()), cfg_.maxFrames, true);
                 stopAndFlush();
                 shouldExit = true;
             }
@@ -804,6 +829,13 @@ void MetricsTracker::onFastForwardSkippedFrame() {
     if (!recording_ || !scene3dActive_ || skipRenderRemaining_ <= 0) return;
     int fidx = totalFrames_++;
     skipRenderRemaining_--;
+
+    if ((fidx % 600) == 0 || skipRenderRemaining_ == 0) {
+        writePhaseHeartbeat(cfg_.outDir, "fast_forward",
+                            cfg_.skipRenderFrames - skipRenderRemaining_,
+                            cfg_.skipRenderFrames,
+                            skipRenderRemaining_ == 0);
+    }
 
     if ((fidx % 2400) == 0 || skipRenderRemaining_ == 0) {
         LARGE_INTEGER now;
@@ -1050,7 +1082,13 @@ void MetricsTracker::writeSummaryJson(const std::string& path, const SummaryStat
         "  \"record_end_epoch_ms\": %llu,\n"
         "  \"unfocused_frames\": %u,\n"
         "  \"focus_transitions\": %u,\n"
-        "  \"present_errors\": %u,\n",
+        "  \"present_errors\": %u,\n"
+        "  \"assert_count\": %u,\n"
+        "  \"device_reset_errors\": %u,\n"
+        "  \"gpu_queries_supported\": %s,\n"
+        "  \"peak_working_set_mb\": %.1f,\n"
+        "  \"peak_private_mb\": %.1f,\n"
+        "  \"min_free_va_mb\": %.1f,\n",
         cfg_.runLabel.c_str(),
         s.frames, s.totalSec,
         s.avgFps, s.p1LowFps, s.p01LowFps,
@@ -1064,7 +1102,13 @@ void MetricsTracker::writeSummaryJson(const std::string& path, const SummaryStat
         static_cast<unsigned long long>(recordEndEpochMs_),
         recordedUnfocusedFrames_,
         recordedFocusTransitions_,
-        recordedPresentErrors_);
+        recordedPresentErrors_,
+        getAssertCount(),
+        deviceResetErrors_,
+        queriesSupported_ ? "true" : "false",
+        peakWorkingSetMb_,
+        peakPrivateMb_,
+        minFreeVaMb_);
 
     const double invFrames = (s.frames > 0) ? (1.0 / static_cast<double>(s.frames)) : 1.0;
 

@@ -1,6 +1,7 @@
 #include <initguid.h>
 #include "proxy_d3d9.h"
 #include "load_profiler.h"
+#include "win_sandbox.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -40,6 +41,9 @@ ProxyDirect3DDevice9::ProxyDirect3DDevice9(
 
     metrics_.loadConfigFromEnv();
     metrics_.setGameWindow(hwnd_);
+    if (pp && pp->Windowed) {
+        applyBorderlessStyleIfRequested(hwnd_, pp->BackBufferWidth, pp->BackBufferHeight);
+    }
     metrics_.initQueries(dev_);
     refreshBackBufferCache();
     bool ovOk = overlay_.init(dev_, hwnd_, &metrics_);
@@ -119,15 +123,28 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::Reset(D3DPRESENT_PARAMETERS* pp)
     metrics_.releaseQueries();
     cachedBackBuf_ = nullptr;
 
-    HRESULT hr = dev_->Reset(pp);
+    D3DPRESENT_PARAMETERS localPp{};
+    D3DPRESENT_PARAMETERS* usePp = pp;
+    if (pp && shouldForceVsyncOff()) {
+        localPp = *pp;
+        localPp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+        usePp = &localPp;
+    }
+
+    HRESULT hr = dev_->Reset(usePp);
     if (SUCCEEDED(hr)) {
-        if (pp && pp->hDeviceWindow) {
-            hwnd_ = pp->hDeviceWindow;
+        if (usePp && usePp->hDeviceWindow) {
+            hwnd_ = usePp->hDeviceWindow;
             metrics_.setGameWindow(hwnd_);
+        }
+        if (usePp && usePp->Windowed) {
+            applyBorderlessStyleIfRequested(hwnd_, usePp->BackBufferWidth, usePp->BackBufferHeight);
         }
         refreshBackBufferCache();
         metrics_.initQueries(dev_);
         overlay_.onAfterReset(dev_);
+    } else {
+        metrics_.onDeviceResetError();
     }
     return hr;
 }
@@ -579,13 +596,20 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3D9::CreateDevice(
     UINT ad, D3DDEVTYPE dt, HWND focusWnd, DWORD flags,
     D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
     if (!out) return D3DERR_INVALIDCALL;
+    D3DPRESENT_PARAMETERS localPp{};
+    D3DPRESENT_PARAMETERS* usePp = pp;
+    if (pp && shouldForceVsyncOff()) {
+        localPp = *pp;
+        localPp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+        usePp = &localPp;
+    }
     IDirect3DDevice9* realDev = nullptr;
-    HRESULT hr = d3d_->CreateDevice(ad, dt, focusWnd, flags, pp, &realDev);
+    HRESULT hr = d3d_->CreateDevice(ad, dt, focusWnd, flags, usePp, &realDev);
     if (FAILED(hr) || !realDev) {
         *out = nullptr;
         return hr;
     }
-    *out = new ProxyDirect3DDevice9(this, realDev, focusWnd, pp);
+    *out = new ProxyDirect3DDevice9(this, realDev, focusWnd, usePp);
     return hr;
 }
 

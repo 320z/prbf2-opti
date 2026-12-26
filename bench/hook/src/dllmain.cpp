@@ -8,6 +8,7 @@
 
 #include "proxy_d3d9.h"
 #include "load_profiler.h"
+#include "win_sandbox.h"
 
 namespace {
 
@@ -41,6 +42,7 @@ DWORD WINAPI assertDialogWatcher(LPVOID) {
                     }
                     staticCtrl = FindWindowExA(dlg, staticCtrl, "Static", nullptr);
                 }
+                prbench::incrementAssertCount();
                 if (std::FILE* fp = std::fopen(logPath.c_str(), "ab")) {
                     std::fprintf(fp, "[prbench] auto-continued BF2 Error dialog: %s\n", text);
                     std::fclose(fp);
@@ -119,6 +121,8 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         g_selfModule = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
+        prbench::applyDpiAwarenessFromEnv();
+        prbench::installDocsRedirectFromEnv();
         const char* autoCont = std::getenv("PRBENCH_AUTO_CONTINUE_ASSERTS");
         if (!autoCont || std::atoi(autoCont) != 0) {
             g_stopAssertThread.store(false);
@@ -174,6 +178,8 @@ void loadOptDllOnce() {
 }
 
 IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
+    prbench::applyDpiAwarenessFromEnv();
+    prbench::installDocsRedirectFromEnv();
     prbench::LoadProfiler::initAtDirect3DCreate9();
     loadOptDllOnce();
     if (!loadRealD3D9()) return nullptr;
