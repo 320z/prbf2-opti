@@ -105,11 +105,41 @@ struct MatHashSlot {
     uint32_t gen;
 };
 
-static constexpr uint32_t kWalkNearHashMask = 1023u;
-static MatHashSlot g_walkNearHash[kWalkNearHashMask + 1u];
+static constexpr uint32_t kWalkNearHashInitCap = 2048u;
+static constexpr uint32_t kWalkNearHashMaxCap = 1u << 22; // 4M slots (48 MiB) safety ceiling
+static std::vector<MatHashSlot> g_walkNearHash;
+static uint32_t g_walkNearHashMask = 0;
+static uint32_t g_walkNearHashShift = 0;
 static uint32_t g_walkNearGen = 0;
 std::vector<MatBucket> g_walkNearBuckets;
 static std::vector<uint32_t> g_walkNearNext;
+
+static inline uint32_t walkNearMatSlot(void* mat, uint32_t shift, uint32_t mask) noexcept {
+    return (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mat) * 2654435761u) >> shift) & mask;
+}
+
+[[gnu::noinline]] static bool growWalkNearHash(uint32_t gen) {
+    const uint32_t oldCap = static_cast<uint32_t>(g_walkNearHash.size());
+    if (oldCap >= kWalkNearHashMaxCap) return false;
+    const uint32_t newCap = (oldCap == 0u) ? kWalkNearHashInitCap : (oldCap * 2u);
+    const uint32_t newMask = newCap - 1u;
+    const uint32_t newShift = 32u - static_cast<uint32_t>(__builtin_ctz(newCap));
+
+    std::vector<MatHashSlot> newTable(newCap);
+    const uint32_t numBuckets = static_cast<uint32_t>(g_walkNearBuckets.size());
+    for (uint32_t bIdx = 0; bIdx < numBuckets; ++bIdx) {
+        void* mat = g_walkNearBuckets[bIdx].material;
+        uint32_t slot = walkNearMatSlot(mat, newShift, newMask);
+        while (newTable[slot].gen == gen) {
+            slot = (slot + 1u) & newMask;
+        }
+        newTable[slot] = MatHashSlot{mat, bIdx, gen};
+    }
+    g_walkNearHash.swap(newTable);
+    g_walkNearHashMask = newMask;
+    g_walkNearHashShift = newShift;
+    return true;
+}
 
 struct WalkDefSortKey {
     uint8_t rank;
@@ -477,14 +507,22 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
 
     // Build O(N) material buckets preserving exact first-seen material order & per-material entry order.
     if (++g_walkNearGen == 0) {
-        std::memset(g_walkNearHash, 0, sizeof(g_walkNearHash));
+        if (!g_walkNearHash.empty()) {
+            std::memset(g_walkNearHash.data(), 0, g_walkNearHash.size() * sizeof(MatHashSlot));
+        }
         g_walkNearGen = 1;
     }
     const uint32_t gen = g_walkNearGen;
     g_walkNearBuckets.clear();
+    if (__builtin_expect(g_walkNearHash.empty(), 0)) {
+        growWalkNearHash(gen);
+    }
     if (g_walkNearNext.size() < count) g_walkNearNext.resize(count);
     uint32_t* const nextArr = g_walkNearNext.data();
 
+    MatHashSlot* hashTbl = g_walkNearHash.data();
+    uint32_t hashMask = g_walkNearHashMask;
+    uint32_t hashShift = g_walkNearHashShift;
     bool overflow = false;
     for (uint32_t i = 0; i < count; ++i) {
         if (i + 4u < count) {
@@ -493,15 +531,29 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
         RenderQueueEntryRaw* e = items[i];
         if (!e) continue;
         void* mat = e->material;
-        uint32_t slot = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(mat) * 2654435761u) >> 22) & kWalkNearHashMask;
-        uint32_t probed = 0;
+        uint32_t slot = walkNearMatSlot(mat, hashShift, hashMask);
         for (;;) {
-            MatHashSlot& hs = g_walkNearHash[slot];
+            MatHashSlot& hs = hashTbl[slot];
             if (hs.gen != gen) {
                 const uint32_t bIdx = static_cast<uint32_t>(g_walkNearBuckets.size());
-                hs.gen = gen;
-                hs.material = mat;
-                hs.bucketIdx = bIdx;
+                if (__builtin_expect(bIdx > (hashMask >> 1), 0)) {
+                    if (!growWalkNearHash(gen)) {
+                        overflow = true;
+                        break;
+                    }
+                    hashTbl = g_walkNearHash.data();
+                    hashMask = g_walkNearHashMask;
+                    hashShift = g_walkNearHashShift;
+                    uint32_t nSlot = walkNearMatSlot(mat, hashShift, hashMask);
+                    while (hashTbl[nSlot].gen == gen) {
+                        nSlot = (nSlot + 1u) & hashMask;
+                    }
+                    hashTbl[nSlot] = MatHashSlot{mat, bIdx, gen};
+                } else {
+                    hs.gen = gen;
+                    hs.material = mat;
+                    hs.bucketIdx = bIdx;
+                }
                 g_walkNearBuckets.push_back(MatBucket{mat, i, i});
                 break;
             }
@@ -511,11 +563,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
                 b.tail = i;
                 break;
             }
-            slot = (slot + 1u) & kWalkNearHashMask;
-            if (++probed > 256u) {
-                overflow = true;
-                break;
-            }
+            slot = (slot + 1u) & hashMask;
         }
         if (overflow) break;
     }

@@ -585,6 +585,36 @@ void logObjectDrawerStatsImpl(LogFn logFn) {
 
 } // namespace
 
+void filterVisDistCandidates(size_t newSize, void* const* hiddenCands, size_t hiddenCandCount) {
+    if (!g_visDistCandValid) return;
+    if (hiddenCandCount > 0u) {
+        size_t w = 0u;
+        const size_t n = g_visDistCandidates.size();
+        if (hiddenCandCount <= 8u) {
+            for (size_t i = 0u; i < n; ++i) {
+                void* obj = g_visDistCandidates[i];
+                bool hide = false;
+                for (size_t j = 0u; j < hiddenCandCount; ++j) {
+                    if (hiddenCands[j] == obj) {
+                        hide = true;
+                        break;
+                    }
+                }
+                if (!hide) g_visDistCandidates[w++] = obj;
+            }
+        } else {
+            for (size_t i = 0u; i < n; ++i) {
+                void* obj = g_visDistCandidates[i];
+                if (!std::binary_search(hiddenCands, hiddenCands + hiddenCandCount, obj)) {
+                    g_visDistCandidates[w++] = obj;
+                }
+            }
+        }
+        g_visDistCandidates.resize(w);
+    }
+    g_visDistCandSize = newSize;
+}
+
 } // namespace propti::od
 
 namespace propti {

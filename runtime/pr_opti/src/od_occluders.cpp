@@ -1,10 +1,12 @@
 #include "od_internal.h"
 
+#include <algorithm>
 #include <cmath>
+#include <malloc.h>
 
 namespace propti::od {
 
-std::vector<Plane3> g_flatPlanes;
+std::vector<OccluderPlaneSoA4> g_flatPlanesSoA;
 std::vector<OccluderRange> g_flatRanges;
 uint64_t g_statBuildCalls = 0;
 uint64_t g_statOccludersBuilt = 0;
@@ -17,7 +19,43 @@ int64_t g_ticksCull = 0;
 
 namespace {
 
-std::vector<uint8_t> g_hiddenFlags;
+constexpr uint8_t kFlagHidden      = 1u;
+constexpr uint8_t kFlagHasGeom     = 2u;
+constexpr uint8_t kFlagVisDistCand = 4u;
+
+struct AlignedFlagBuffer {
+    uint8_t* ptr = nullptr;
+    size_t cap = 0;
+
+    ~AlignedFlagBuffer() {
+        if (ptr) {
+            _aligned_free(ptr);
+            ptr = nullptr;
+            cap = 0;
+        }
+    }
+
+    void reserve(size_t n) {
+        if (n <= cap) return;
+        size_t newCap = cap ? cap : 4096u;
+        while (newCap < n) newCap *= 2u;
+        newCap = (newCap + 63u) & ~static_cast<size_t>(63u);
+        uint8_t* next = static_cast<uint8_t*>(_aligned_malloc(newCap, 64u));
+        if (!next) return;
+        if (ptr) _aligned_free(ptr);
+        ptr = next;
+        cap = newCap;
+    }
+
+    bool ensure(size_t n) {
+        if (n > cap) reserve(n);
+        return ptr != nullptr && cap >= n;
+    }
+};
+
+AlignedFlagBuffer g_hiddenFlags;
+std::vector<Plane3> g_buildPlanesScratch;
+std::vector<void*> g_hiddenCandsScratch;
 
 inline void normalizeNormal(float& nx, float& ny, float& nz) {
     const float lenSq = nx * nx + ny * ny + nz * nz;
@@ -33,9 +71,22 @@ inline void normalizeNormal(float& nx, float& ny, float& nz) {
     nz *= invLen;
 }
 
-// Unified O(1) sphere + OBB projected-radius (p-vertex) occluder containment test.
-// Replaces the previous 3x O(8) corner loops across testObjectHidden, hookIsGeometryOccluded,
-// and objectDrawerIsSphereBoxOccluded.
+inline void appendPlanesSoA4(const Plane3* planes, size_t count, std::vector<OccluderPlaneSoA4>& out) {
+    for (size_t i = 0; i < count; i += 4u) {
+        OccluderPlaneSoA4 chunk;
+        for (size_t k = 0; k < 4u; ++k) {
+            const Plane3& pl = planes[(i + k < count) ? (i + k) : (count - 1u)];
+            chunk.nx[k] = pl.nx;
+            chunk.ny[k] = pl.ny;
+            chunk.nz[k] = pl.nz;
+            chunk.d[k]  = pl.d;
+        }
+        out.push_back(chunk);
+    }
+}
+
+// Unified O(1) sphere + OBB/AABB projected-radius (p-vertex) SSE2 4-plane-per-iteration
+// occluder containment test.
 //
 // BF2 Mat4 is row-major (row-vector * matrix):
 //   row 0 = local X world basis (m[0], m[1], m[2])
@@ -43,61 +94,84 @@ inline void normalizeNormal(float& nx, float& ny, float& nz) {
 //   row 2 = local Z world basis (m[8], m[9], m[10])
 //   row 3 = world translation   (m[12], m[13], m[14])
 //
-// For a local AABB with center lc and half-extents (hx, hy, hz), the maximum signed
-// plane distance across all 8 transformed corners is:
-//   max_corner(dot(c, n) + d) = (bc . n + d) + |ux . n|*|hx| + |uy . n|*|hy| + |uz . n|*|hz|
-// Matching retail semantics, the box is hidden by plane pl iff max_corner <= 0.0f
-// (written as !(bDist + rProj <= 0.0f) so NaN conservatively stays visible).
+// When outWorldMat == nullptr, bounds are treated as a world-space AABB (identity transform).
+// Exact IEEE-754 NaN semantics are preserved via _mm_cmpnle_ps (i.e. !(x <= 0.0f) / !(dist <= negRadius))
+// so NaN conservatively stays visible.
 template <typename FetchBoxFn>
 inline bool isObbOccludedByArena(float cx, float cy, float cz, float radius,
                                  bool precise,
-                                 const Plane3* planes,
+                                 const OccluderPlaneSoA4* planesSoA,
                                  const OccluderRange* ranges,
                                  size_t numOccluders,
                                  FetchBoxFn&& fetchBox) {
-    const float negRadius = -radius;
+    const __m128 vCx = _mm_set1_ps(cx);
+    const __m128 vCy = _mm_set1_ps(cy);
+    const __m128 vCz = _mm_set1_ps(cz);
+    const __m128 vNegRadius = _mm_set1_ps(-radius);
+    const __m128 vZero = _mm_setzero_ps();
+    const __m128 absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
 
     bool boxReady = false;
     bool hasBox = false;
     const float* m = nullptr;
-    float bcx = 0.0f, bcy = 0.0f, bcz = 0.0f;
-    float hx = 0.0f, hy = 0.0f, hz = 0.0f;
+    __m128 vBcx = vZero, vBcy = vZero, vBcz = vZero;
+    __m128 vHx = vZero, vHy = vZero, vHz = vZero;
+    __m128 m00 = vZero, m01 = vZero, m02 = vZero;
+    __m128 m10 = vZero, m11 = vZero, m12 = vZero;
+    __m128 m20 = vZero, m21 = vZero, m22 = vZero;
 
     for (size_t o = 0; o < numOccluders; ++o) {
-        const Plane3* p = planes + ranges[o].start;
-        const uint32_t pCount = ranges[o].count;
+        const OccluderPlaneSoA4* p = planesSoA + ranges[o].soaStart;
+        const uint32_t cCount = ranges[o].soaCount;
         bool hidden = true;
 
-        for (uint32_t i = 0; i < pCount; ++i) {
-            const Plane3& pl = p[i];
-            const float dist = pl.nx * cx + pl.ny * cy + pl.nz * cz + pl.d;
+        for (uint32_t i = 0; i < cCount; ++i) {
+            const __m128 nx = _mm_loadu_ps(p[i].nx);
+            const __m128 ny = _mm_loadu_ps(p[i].ny);
+            const __m128 nz = _mm_loadu_ps(p[i].nz);
+            const __m128 d  = _mm_loadu_ps(p[i].d);
+
+            const __m128 vDist = _mm_add_ps(
+                _mm_add_ps(_mm_mul_ps(nx, vCx), _mm_mul_ps(ny, vCy)),
+                _mm_add_ps(_mm_mul_ps(nz, vCz), d));
+
             if (!precise) {
-                if (dist > negRadius) {
+                if (_mm_movemask_ps(_mm_cmpnle_ps(vDist, vNegRadius)) != 0) {
                     hidden = false;
                     break;
                 }
                 continue;
             }
-            if (dist > 0.0f) {
+            if (_mm_movemask_ps(_mm_cmpnle_ps(vDist, vZero)) != 0) {
                 hidden = false;
                 break;
             }
-            if (dist > negRadius) {
+            const int needMask = _mm_movemask_ps(_mm_cmpnle_ps(vDist, vNegRadius));
+            if (needMask != 0) {
                 if (!boxReady) {
                     const LocalBoundingBoxRaw* lb = nullptr;
-                    const Mat4* world = nullptr;
-                    hasBox = fetchBox(lb, world);
+                    const float* worldMat = nullptr;
+                    hasBox = fetchBox(lb, worldMat);
                     if (hasBox) {
-                        m = world->m;
+                        m = worldMat;
                         const float lcx = 0.5f * (lb->minPt.x + lb->maxPt.x);
                         const float lcy = 0.5f * (lb->minPt.y + lb->maxPt.y);
                         const float lcz = 0.5f * (lb->minPt.z + lb->maxPt.z);
-                        hx = std::fabs(0.5f * (lb->maxPt.x - lb->minPt.x));
-                        hy = std::fabs(0.5f * (lb->maxPt.y - lb->minPt.y));
-                        hz = std::fabs(0.5f * (lb->maxPt.z - lb->minPt.z));
-                        bcx = lcx * m[0] + lcy * m[4] + lcz * m[8]  + m[12];
-                        bcy = lcx * m[1] + lcy * m[5] + lcz * m[9]  + m[13];
-                        bcz = lcx * m[2] + lcy * m[6] + lcz * m[10] + m[14];
+                        vHx = _mm_set1_ps(std::fabs(0.5f * (lb->maxPt.x - lb->minPt.x)));
+                        vHy = _mm_set1_ps(std::fabs(0.5f * (lb->maxPt.y - lb->minPt.y)));
+                        vHz = _mm_set1_ps(std::fabs(0.5f * (lb->maxPt.z - lb->minPt.z)));
+                        if (m) {
+                            vBcx = _mm_set1_ps(lcx * m[0] + lcy * m[4] + lcz * m[8]  + m[12]);
+                            vBcy = _mm_set1_ps(lcx * m[1] + lcy * m[5] + lcz * m[9]  + m[13]);
+                            vBcz = _mm_set1_ps(lcx * m[2] + lcy * m[6] + lcz * m[10] + m[14]);
+                            m00 = _mm_set1_ps(m[0]); m01 = _mm_set1_ps(m[1]); m02 = _mm_set1_ps(m[2]);
+                            m10 = _mm_set1_ps(m[4]); m11 = _mm_set1_ps(m[5]); m12 = _mm_set1_ps(m[6]);
+                            m20 = _mm_set1_ps(m[8]); m21 = _mm_set1_ps(m[9]); m22 = _mm_set1_ps(m[10]);
+                        } else {
+                            vBcx = _mm_set1_ps(lcx);
+                            vBcy = _mm_set1_ps(lcy);
+                            vBcz = _mm_set1_ps(lcz);
+                        }
                     }
                     boxReady = true;
                 }
@@ -105,12 +179,25 @@ inline bool isObbOccludedByArena(float cx, float cy, float cz, float radius,
                     hidden = false;
                     break;
                 }
-                const float ax = m[0] * pl.nx + m[1] * pl.ny + m[2]  * pl.nz;
-                const float ay = m[4] * pl.nx + m[5] * pl.ny + m[6]  * pl.nz;
-                const float az = m[8] * pl.nx + m[9] * pl.ny + m[10] * pl.nz;
-                const float rProj = std::fabs(ax) * hx + std::fabs(ay) * hy + std::fabs(az) * hz;
-                const float bDist = pl.nx * bcx + pl.ny * bcy + pl.nz * bcz + pl.d;
-                if (!(bDist + rProj <= 0.0f)) {
+                __m128 ax, ay, az;
+                if (m) {
+                    ax = _mm_add_ps(_mm_add_ps(_mm_mul_ps(m00, nx), _mm_mul_ps(m01, ny)), _mm_mul_ps(m02, nz));
+                    ay = _mm_add_ps(_mm_add_ps(_mm_mul_ps(m10, nx), _mm_mul_ps(m11, ny)), _mm_mul_ps(m12, nz));
+                    az = _mm_add_ps(_mm_add_ps(_mm_mul_ps(m20, nx), _mm_mul_ps(m21, ny)), _mm_mul_ps(m22, nz));
+                } else {
+                    ax = nx;
+                    ay = ny;
+                    az = nz;
+                }
+                const __m128 vProj = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(_mm_and_ps(ax, absMask), vHx),
+                               _mm_mul_ps(_mm_and_ps(ay, absMask), vHy)),
+                    _mm_mul_ps(_mm_and_ps(az, absMask), vHz));
+                const __m128 vBDist = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(nx, vBcx), _mm_mul_ps(ny, vBcy)),
+                    _mm_add_ps(_mm_mul_ps(nz, vBcz), d));
+                const int failMask = _mm_movemask_ps(_mm_cmpnle_ps(_mm_add_ps(vBDist, vProj), vZero));
+                if ((failMask & needMask) != 0) {
                     hidden = false;
                     break;
                 }
@@ -123,26 +210,40 @@ inline bool isObbOccludedByArena(float cx, float cy, float cz, float radius,
 
 inline bool testObjectHidden(void* obj,
                              bool precise,
-                             const Plane3* planes,
+                             const OccluderPlaneSoA4* planesSoA,
                              const OccluderRange* ranges,
-                             size_t numOccluders) {
-    const Vec3& centre = objectAbsolutePosition(obj);
-    const float radius = objectVisualBoundingRadius(obj);
-    void* const geom = precise ? objectGeometry(obj) : nullptr;
-    return isObbOccludedByArena(
-        centre.x, centre.y, centre.z, radius, precise, planes, ranges, numOccluders,
-        [obj, geom](const LocalBoundingBoxRaw*& outLb, const Mat4*& outWorld) -> bool {
+                             size_t numOccluders,
+                             bool& outHasGeom,
+                             bool& outIsVisDistCand) {
+    const uint32_t flags = objectFlags(obj);
+    outIsVisDistCand = (flags & 0x00001000u) != 0;
+    const Vec3& centre = fastObjectAbsolutePosition(obj, flags);
+    const float radius = fastObjectVisualBoundingRadius(obj, flags);
+    void* geom = nullptr;
+    bool geomLoaded = false;
+    if (precise) {
+        geom = objectGeometry(obj);
+        geomLoaded = true;
+    }
+    const bool hidden = isObbOccludedByArena(
+        centre.x, centre.y, centre.z, radius, precise, planesSoA, ranges, numOccluders,
+        [obj, geom](const LocalBoundingBoxRaw*& outLb, const float*& outWorldMat) -> bool {
             if (!geom) return false;
             outLb = &geomLocalBounds(geom);
-            outWorld = &objectAbsoluteTransformation(obj);
+            outWorldMat = objectAbsoluteTransformation(obj).m;
             return true;
         });
+    if (hidden && !geomLoaded) {
+        geom = objectGeometry(obj);
+    }
+    outHasGeom = (geom != nullptr);
+    return hidden;
 }
 
 struct ParallelCullCtx {
     void** objects;
     uint8_t* hiddenFlags;
-    const Plane3* planes;
+    const OccluderPlaneSoA4* planesSoA;
     const OccluderRange* ranges;
     size_t numOccluders;
     bool precise;
@@ -152,37 +253,44 @@ void cullSliceWorker(uint32_t begin, uint32_t end, uint32_t /*workerIdx*/, void*
     auto* ctx = static_cast<ParallelCullCtx*>(rawCtx);
     void** objs = ctx->objects;
     uint8_t* flags = ctx->hiddenFlags;
-    const Plane3* planes = ctx->planes;
+    const OccluderPlaneSoA4* planesSoA = ctx->planesSoA;
     const OccluderRange* ranges = ctx->ranges;
     const size_t numOcc = ctx->numOccluders;
     const bool precise = ctx->precise;
 
     for (uint32_t i = begin; i < end; ++i) {
-        flags[i] = testObjectHidden(objs[i], precise, planes, ranges, numOcc) ? 1u : 0u;
+        bool hasGeom = false;
+        bool isCand = false;
+        const bool hidden = testObjectHidden(objs[i], precise, planesSoA, ranges, numOcc, hasGeom, isCand);
+        flags[i] = hidden
+            ? static_cast<uint8_t>(kFlagHidden | (hasGeom ? kFlagHasGeom : 0u) | (isCand ? kFlagVisDistCand : 0u))
+            : 0u;
     }
 }
 
 } // namespace
 
 void reserveOccluderArenas() {
-    g_flatPlanes.reserve(512);
+    g_flatPlanesSoA.reserve(128);
     g_flatRanges.reserve(64);
+    g_buildPlanesScratch.reserve(64);
+    g_hiddenCandsScratch.reserve(64);
     g_hiddenFlags.reserve(4096);
 }
 
 void resetOdOccluders() {
-    g_flatPlanes.clear();
+    g_flatPlanesSoA.clear();
     g_flatRanges.clear();
 }
 
 // ---------------------------------------------------------------------------
-// Flat occluder plane arena builder (zero heap allocs per occluder)
+// Flat SoA4 occluder plane arena builder (zero heap allocs per occluder)
 // ---------------------------------------------------------------------------
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vector<void*>* objects) {
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     ++g_statBuildCalls;
-    g_flatPlanes.clear();
+    g_flatPlanesSoA.clear();
     g_flatRanges.clear();
 
     if (!self || !self->renderView || !objects || objects->empty()) {
@@ -234,7 +342,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
             StaticMeshOccluderEdgeRaw* edges = rec->edges->first;
             const StaticMeshOccluderFaceRaw* faces = rec->faces.first;
 
-            const uint32_t startPlane = static_cast<uint32_t>(g_flatPlanes.size());
+            g_buildPlanesScratch.clear();
 
             for (size_t fIdx = 0; fIdx < faceCount; ++fIdx) {
                 const StaticMeshOccluderFaceRaw& face = faces[fIdx];
@@ -249,7 +357,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
                                           static_cast<double>(fwdY) * plane.ny -
                                           static_cast<double>(fwdZ) * plane.nz;
                     if (facing > angleThreshold) {
-                        g_flatPlanes.push_back(plane);
+                        g_buildPlanesScratch.push_back(plane);
                         selected = 1;
                     }
                 }
@@ -266,7 +374,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
                 }
             }
 
-            if (g_flatPlanes.size() == startPlane) continue;
+            if (g_buildPlanesScratch.empty()) continue;
 
             const Vec3* points = rec->points.first;
             if (!points) continue;
@@ -300,11 +408,13 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
                 sil.d = static_cast<float>(-(static_cast<double>(sil.nx) * b.x +
                                              static_cast<double>(sil.ny) * b.y +
                                              static_cast<double>(sil.nz) * b.z));
-                g_flatPlanes.push_back(sil);
+                g_buildPlanesScratch.push_back(sil);
             }
 
-            const uint32_t count = static_cast<uint32_t>(g_flatPlanes.size()) - startPlane;
-            g_flatRanges.push_back(OccluderRange{startPlane, count});
+            const uint32_t soaStart = static_cast<uint32_t>(g_flatPlanesSoA.size());
+            appendPlanesSoA4(g_buildPlanesScratch.data(), g_buildPlanesScratch.size(), g_flatPlanesSoA);
+            const uint32_t soaCount = static_cast<uint32_t>(g_flatPlanesSoA.size()) - soaStart;
+            g_flatRanges.push_back(OccluderRange{soaStart, soaCount});
         }
     }
 
@@ -332,22 +442,25 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* se
     g_statCullTested += count;
 
     const bool precise = self->byte68 != 0;
-    const Plane3* planes = g_flatPlanes.data();
+    const OccluderPlaneSoA4* planesSoA = g_flatPlanesSoA.data();
     const OccluderRange* ranges = g_flatRanges.data();
+    const bool trackCands = g_visDistCandValid && first == g_visDistCandFirst && count == g_visDistCandSize;
+    if (trackCands) g_hiddenCandsScratch.clear();
 
     uint32_t hiddenWithGeom = 0;
     size_t write = 0;
 
-    if (g_mtCullPrep && g_pool && g_pool->active() && count >= 96) {
+    if (g_mtCullPrep && g_pool && g_pool->active() && count >= 96 && g_hiddenFlags.ensure(count)) {
         ++g_statMtCullDispatches;
-        g_hiddenFlags.resize(count);
-        ParallelCullCtx ctx{first, g_hiddenFlags.data(), planes, ranges, numOcc, precise};
+        ParallelCullCtx ctx{first, g_hiddenFlags.ptr, planesSoA, ranges, numOcc, precise};
         g_pool->parallelFor(static_cast<uint32_t>(count), 64, &cullSliceWorker, &ctx);
 
-        const uint8_t* flags = g_hiddenFlags.data();
+        const uint8_t* flags = g_hiddenFlags.ptr;
         for (size_t i = 0; i < count; ++i) {
-            if (flags[i]) {
-                if (objectGeometry(first[i])) ++hiddenWithGeom;
+            const uint8_t f = flags[i];
+            if (f & kFlagHidden) {
+                if (f & kFlagHasGeom) ++hiddenWithGeom;
+                if (trackCands && (f & kFlagVisDistCand)) g_hiddenCandsScratch.push_back(first[i]);
             } else {
                 first[write++] = first[i];
             }
@@ -355,8 +468,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* se
     } else {
         for (size_t i = 0; i < count; ++i) {
             void* obj = first[i];
-            if (testObjectHidden(obj, precise, planes, ranges, numOcc)) {
-                if (objectGeometry(obj)) ++hiddenWithGeom;
+            bool hasGeom = false;
+            bool isCand = false;
+            if (testObjectHidden(obj, precise, planesSoA, ranges, numOcc, hasGeom, isCand)) {
+                if (hasGeom) ++hiddenWithGeom;
+                if (trackCands && isCand) g_hiddenCandsScratch.push_back(obj);
             } else {
                 first[write++] = obj;
             }
@@ -364,7 +480,14 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* se
     }
 
     if (write != count && first == g_visDistCandFirst) {
-        g_visDistCandValid = false;
+        if (trackCands) {
+            if (g_hiddenCandsScratch.size() > 8u) {
+                std::sort(g_hiddenCandsScratch.begin(), g_hiddenCandsScratch.end());
+            }
+            filterVisDistCandidates(write, g_hiddenCandsScratch.data(), g_hiddenCandsScratch.size());
+        } else {
+            g_visDistCandValid = false;
+        }
     }
     g_statCullHidden += (count - write);
     set->last = first + write;
@@ -373,7 +496,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* se
 }
 
 // ---------------------------------------------------------------------------
-// isGeometryOccluded (+0x38) & isBoundsOccluded (+0x3C) using flat arena
+// isGeometryOccluded (+0x38) & isBoundsOccluded (+0x3C) using flat SoA4 arena
 // ---------------------------------------------------------------------------
 
 PR_HOOK_ALIGN bool __attribute__((thiscall)) hookIsGeometryOccluded(ObjectDrawerRaw* self, void* geometry) {
@@ -385,10 +508,10 @@ PR_HOOK_ALIGN bool __attribute__((thiscall)) hookIsGeometryOccluded(ObjectDrawer
 
     const bool hidden = isObbOccludedByArena(
         transform->m[12], transform->m[13], transform->m[14], radius, precise,
-        g_flatPlanes.data(), g_flatRanges.data(), g_flatRanges.size(),
-        [geometry, transform](const LocalBoundingBoxRaw*& outLb, const Mat4*& outWorld) -> bool {
+        g_flatPlanesSoA.data(), g_flatRanges.data(), g_flatRanges.size(),
+        [geometry, transform](const LocalBoundingBoxRaw*& outLb, const float*& outWorldMat) -> bool {
             outLb = &geomLocalBounds(geometry);
-            outWorld = transform;
+            outWorldMat = transform->m;
             return true;
         });
     if (hidden) {
@@ -405,64 +528,18 @@ PR_HOOK_ALIGN bool __attribute__((thiscall)) hookIsBoundsOccluded(ObjectDrawerRa
         g_meshBoundsFinalize(bounds);
     }
 
-    const float cx = bounds->centre.x;
-    const float cy = bounds->centre.y;
-    const float cz = bounds->centre.z;
-    const float negRadius = -bounds->radiusFromOrigin;
-
-    const Plane3* planes = g_flatPlanes.data();
-    const OccluderRange* ranges = g_flatRanges.data();
-    const size_t numOcc = g_flatRanges.size();
-
-    if (self->byte68) {
-        const float minX = bounds->minPt.x, minY = bounds->minPt.y, minZ = bounds->minPt.z;
-        const float maxX = bounds->maxPt.x, maxY = bounds->maxPt.y, maxZ = bounds->maxPt.z;
-        for (size_t o = 0; o < numOcc; ++o) {
-            const Plane3* p = planes + ranges[o].start;
-            const uint32_t pCount = ranges[o].count;
-            bool hidden = true;
-            for (uint32_t i = 0; i < pCount; ++i) {
-                const Plane3& pl = p[i];
-                const float dist = pl.nx * cx + pl.ny * cy + pl.nz * cz + pl.d;
-                if (dist > 0.0f) {
-                    hidden = false;
-                    break;
-                }
-                if (dist > negRadius) {
-                    // O(1) AABB p-vertex test (most positive corner along plane normal).
-                    const float px = (pl.nx >= 0.0f) ? maxX : minX;
-                    const float py = (pl.ny >= 0.0f) ? maxY : minY;
-                    const float pz = (pl.nz >= 0.0f) ? maxZ : minZ;
-                    if (!(px * pl.nx + py * pl.ny + pz * pl.nz + pl.d <= 0.0f)) {
-                        hidden = false;
-                        break;
-                    }
-                }
-            }
-            if (hidden) {
-                ++self->dword84;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    for (size_t o = 0; o < numOcc; ++o) {
-        const Plane3* p = planes + ranges[o].start;
-        const uint32_t pCount = ranges[o].count;
-        bool hidden = true;
-        for (uint32_t i = 0; i < pCount; ++i) {
-            const Plane3& pl = p[i];
-            const float dist = pl.nx * cx + pl.ny * cy + pl.nz * cz + pl.d;
-            if (dist > negRadius) {
-                hidden = false;
-                break;
-            }
-        }
-        if (hidden) {
-            ++self->dword84;
+    const bool hidden = isObbOccludedByArena(
+        bounds->centre.x, bounds->centre.y, bounds->centre.z, bounds->radiusFromOrigin,
+        self->byte68 != 0,
+        g_flatPlanesSoA.data(), g_flatRanges.data(), g_flatRanges.size(),
+        [bounds](const LocalBoundingBoxRaw*& outLb, const float*& outWorldMat) -> bool {
+            outLb = bounds;
+            outWorldMat = nullptr;
             return true;
-        }
+        });
+    if (hidden) {
+        ++self->dword84;
+        return true;
     }
     return false;
 }
@@ -477,19 +554,37 @@ bool objectDrawerHasOccluders() {
 
 bool objectDrawerIsSphereBoxOccluded(const float worldMat[16], const float boxMin[3], const float boxMax[3], float radius) {
     const size_t numOccluders = od::g_flatRanges.size();
-    if (numOccluders == 0) return false;
+    if (numOccluders == 0 || !worldMat || !boxMin || !boxMax) return false;
 
     LocalBoundingBoxRaw lb{};
-    Mat4 m{};
     return od::isObbOccludedByArena(
         worldMat[12], worldMat[13], worldMat[14], radius, true,
-        od::g_flatPlanes.data(), od::g_flatRanges.data(), numOccluders,
-        [&](const LocalBoundingBoxRaw*& outLb, const Mat4*& outWorld) -> bool {
+        od::g_flatPlanesSoA.data(), od::g_flatRanges.data(), numOccluders,
+        [&](const LocalBoundingBoxRaw*& outLb, const float*& outWorldMat) -> bool {
             lb.minPt = {boxMin[0], boxMin[1], boxMin[2]};
             lb.maxPt = {boxMax[0], boxMax[1], boxMax[2]};
-            std::memcpy(m.m, worldMat, sizeof(m.m));
             outLb = &lb;
-            outWorld = &m;
+            outWorldMat = worldMat;
+            return true;
+        });
+}
+
+bool objectDrawerIsAabbOccluded(const float minPt[3], const float maxPt[3], float radius) {
+    const size_t numOccluders = od::g_flatRanges.size();
+    if (numOccluders == 0 || !minPt || !maxPt) return false;
+
+    const float cx = 0.5f * (minPt[0] + maxPt[0]);
+    const float cy = 0.5f * (minPt[1] + maxPt[1]);
+    const float cz = 0.5f * (minPt[2] + maxPt[2]);
+    LocalBoundingBoxRaw lb{};
+    return od::isObbOccludedByArena(
+        cx, cy, cz, radius, true,
+        od::g_flatPlanesSoA.data(), od::g_flatRanges.data(), numOccluders,
+        [&](const LocalBoundingBoxRaw*& outLb, const float*& outWorldMat) -> bool {
+            lb.minPt = {minPt[0], minPt[1], minPt[2]};
+            lb.maxPt = {maxPt[0], maxPt[1], maxPt[2]};
+            outLb = &lb;
+            outWorldMat = nullptr;
             return true;
         });
 }

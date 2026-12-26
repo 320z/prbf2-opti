@@ -1041,7 +1041,9 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
         MaterialDipParams dip{};
         if (!fetchMaterialDip(mat, matVtbl, dip)) continue;
 
-        if (range.eligible && g_activePlan == callPlan) {
+        // Bypass isolated singleton buckets while instVsBound == false to avoid bind+restore overhead;
+        // preserve instancing for singletons reached while instVsBound == true.
+        if (range.eligible && g_activePlan == callPlan && (range.count >= 2u || instVsBound)) {
             IDirect3DVertexDeclaration9* origDecl =
                 *reinterpret_cast<IDirect3DVertexDeclaration9**>(smBase + kStateMgr_CurVDeclOff);
             uint8_t instStream = 0;
@@ -1158,7 +1160,7 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
             }
         }
 
-        // Rare ineligible bucket (e.g. clipPlanes / tail10C / decl miss): restore and run normal path
+        // Ineligible bucket (e.g. clipPlanes / tail10C / decl miss) or isolated singleton while instVsBound == false
         restoreInstState();
         stmWorldPsUploaded = false;
         stmLightsPsUploaded = false;

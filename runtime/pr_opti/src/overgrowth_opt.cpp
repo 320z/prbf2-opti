@@ -92,7 +92,35 @@ struct OgCellCache {
     bool valid = false;
 };
 
+struct CellCand {
+    OverGrowthCellRaw* cell;
+    float minD2;
+};
+
 OgCellCache g_ogCellCache{};
+std::vector<float> g_cellMinD2;
+bool g_cellMinD2Valid = false;
+
+inline float computeCellMinD2(const OverGrowthCellRaw* cell, const Vec3& camPos) noexcept {
+    const float px = cell->pos.x;
+    const float py = cell->pos.y;
+    const float pz = cell->pos.z;
+    const float sz = cell->size;
+    const float dy = py - camPos.y;
+    const float dy2 = dy * dy;
+    const float dx0 = px - camPos.x;
+    const float dx1 = (px + sz) - camPos.x;
+    const float dz0 = pz - camPos.z;
+    const float dz1 = (pz + sz) - camPos.z;
+    const float d0 = dx0 * dx0 + dy2 + dz0 * dz0;
+    const float d1 = dx1 * dx1 + dy2 + dz0 * dz0;
+    const float d2 = dx1 * dx1 + dy2 + dz1 * dz1;
+    const float d3 = dx0 * dx0 + dy2 + dz1 * dz1;
+    float minD2 = (d0 < d1) ? d0 : d1;
+    if (d2 < minD2) minD2 = d2;
+    if (d3 < minD2) minD2 = d3;
+    return minD2;
+}
 
 inline void recordOgCellCache(OverGrowthRaw* self, int32_t gridSize, int32_t camCellX, int32_t camCellZ,
                               uint32_t cellSizeBits, uint32_t viewDistBits, uint32_t viewDistFadeBits,
@@ -122,6 +150,7 @@ void updateCellsNoScrollFast(OverGrowthRaw* self, void* view) {
         self->cellSize <= 0.0f || self->viewDistance <= 0.0f || !self->cells || !view) {
         g_ogBaseUpdateCells(self, view);
         g_ogCellCache.valid = false;
+        g_cellMinD2Valid = false;
         return;
     }
 
@@ -131,6 +160,7 @@ void updateCellsNoScrollFast(OverGrowthRaw* self, void* view) {
     if (!invView) {
         g_ogBaseUpdateCells(self, view);
         g_ogCellCache.valid = false;
+        g_cellMinD2Valid = false;
         return;
     }
 
@@ -158,6 +188,7 @@ void updateCellsNoScrollFast(OverGrowthRaw* self, void* view) {
         g_ogCellCache.camCellX != camCellX ||
         g_ogCellCache.camCellZ != camCellZ) {
         g_ogBaseUpdateCells(self, view);
+        g_cellMinD2Valid = false;
         recordOgCellCache(self, gridSize, camCellX, camCellZ, cellSizeBits, viewDistBits,
                           viewDistFadeBits, camXBits, camYBits, camZBits, forceAllVisible);
         return;
@@ -180,57 +211,66 @@ void updateCellsNoScrollFast(OverGrowthRaw* self, void* view) {
     const int32_t wrapBase = gridSize * 100;
     const float halfCellSz = cellSize * 0.5f;
     const float invViewDist = 1.0f / viewDist;
+    const float viewDistSq = viewDist * viewDist;
     const bool hasFade = (viewDistFade != 0.0f);
     const float fadeStart = 1.0f - viewDistFade;
+    const float fadeStartDist = viewDist * fadeStart;
+    const float fadeStartDistSq = (fadeStartDist > 0.0f) ? (fadeStartDist * fadeStartDist) : 0.0f;
     const float invFade = hasFade ? (1.0f / viewDistFade) : 0.0f;
     OverGrowthCellRaw** cells = self->cells;
 
+    const size_t cellCount = static_cast<size_t>(gridSize) * static_cast<size_t>(gridSize);
+    if (g_cellMinD2.size() != cellCount) {
+        g_cellMinD2.resize(cellCount);
+    }
+
+    int32_t wz = (wrapBase + camCellZ) % gridSize;
+    if (wz < 0) wz += gridSize;
+    int32_t wxStart = (wrapBase + camCellX) % gridSize;
+    if (wxStart < 0) wxStart += gridSize;
+
     for (int32_t row = 0; row < gridSize; ++row) {
-        const int32_t expZ = half - ((wrapBase + row + camCellZ) % gridSize) + camCellZ;
+        const int32_t expZ = half - wz + camCellZ;
+        if (++wz == gridSize) wz = 0;
         const int32_t rowBase = row * gridSize;
+        int32_t wx = wxStart;
         for (int32_t col = 0; col < gridSize; ++col) {
-            OverGrowthCellRaw* cell = cells[col + rowBase];
-            const int32_t expX = half - ((wrapBase + col + camCellX) % gridSize) + camCellX;
+            const int32_t idx = col + rowBase;
+            OverGrowthCellRaw* cell = cells[idx];
+            const int32_t expX = half - wx + camCellX;
+            if (++wx == gridSize) wx = 0;
             if (!cell || !cell->built || cell->cellX != expX || cell->cellZ != expZ) {
                 g_ogBaseUpdateCells(self, view);
+                g_cellMinD2Valid = false;
                 recordOgCellCache(self, gridSize, camCellX, camCellZ, cellSizeBits, viewDistBits,
                                   viewDistFadeBits, camXBits, camYBits, camZBits, forceAllVisible);
                 return;
             }
 
-            const float px = cell->pos.x;
-            const float py = cell->pos.y;
-            const float pz = cell->pos.z;
-            const float sz = cell->size;
+            const float minD2 = computeCellMinD2(cell, newCam);
+            g_cellMinD2[idx] = minD2;
 
-            const float cdx = (px + halfCellSz) - newCam.x;
-            const float cdy = py - newCam.y;
-            const float cdz = (pz + halfCellSz) - newCam.z;
-            cell->distToCam = std::sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
-
-            const float dx0 = px - newCam.x;
-            const float dx1 = (px + sz) - newCam.x;
-            const float dz0 = pz - newCam.z;
-            const float dz1 = (pz + sz) - newCam.z;
-            const float d0 = dx0 * dx0 + cdy * cdy + dz0 * dz0;
-            const float d1 = dx1 * dx1 + cdy * cdy + dz0 * dz0;
-            const float d2 = dx1 * dx1 + cdy * cdy + dz1 * dz1;
-            const float d3 = dx0 * dx0 + cdy * cdy + dz1 * dz1;
-            float minD2 = (d0 < d1) ? d0 : d1;
-            if (d2 < minD2) minD2 = d2;
-            if (d3 < minD2) minD2 = d3;
-            const float distToPatch = std::sqrt(minD2);
-
-            const float normDist = distToPatch * invViewDist;
-            const bool inRange = (normDist < 1.0f);
-            if (hasFade && normDist > fadeStart) {
-                cell->fade = clampFloat((1.0f - normDist) * invFade, 0.0f, 1.0f);
+            const bool inRange = (minD2 < viewDistSq);
+            const bool visible = (inRange || forceAllVisible != 0);
+            if (hasFade && visible && (fadeStartDist < 0.0f || minD2 > fadeStartDistSq)) {
+                const float normDist = std::sqrt(minD2) * invViewDist;
+                cell->fade = (normDist > fadeStart)
+                    ? clampFloat((1.0f - normDist) * invFade, 0.0f, 1.0f)
+                    : 1.0f;
             } else {
                 cell->fade = 1.0f;
             }
-            cell->visible = (inRange || forceAllVisible != 0) ? 1u : 0u;
+            cell->visible = visible ? 1u : 0u;
+
+            if (visible) {
+                const float cdx = (cell->pos.x + halfCellSz) - newCam.x;
+                const float cdy = cell->pos.y - newCam.y;
+                const float cdz = (cell->pos.z + halfCellSz) - newCam.z;
+                cell->distToCam = std::sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
+            }
         }
     }
+    g_cellMinD2Valid = true;
 
     g_ogCellCache.camXBits = camXBits;
     g_ogCellCache.camYBits = camYBits;
@@ -265,6 +305,7 @@ uint32_t g_geomStampGen = 0;
 std::vector<LowLodJob> g_lowLodJobs;
 std::vector<OgFastRebuildJob> g_fastRebJobs;
 std::vector<uint32_t> g_fastPackIndices;
+std::vector<CellCand> g_visCandCells;
 std::vector<OverGrowthCellRaw*> g_visCells;
 AlignedVec<VisibleInst> g_workerVis[kMaxWorkers];
 std::vector<void*> g_queuedGeoms;
@@ -322,8 +363,13 @@ void populateTypeCullMeta(const OverGrowthRaw* self, bool scaleAndDistReady, boo
 // when self->updateBeforeRender != 0. Eliminates per-frame vector heap allocations, redundant
 // objectTemplate->vptr[+0x70]() + fdivp calls, and unnecessary occlusion calls when there are
 // no active occluders.
-void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHoisted) {
+void updateOverGrowthFast(OverGrowthRaw* self, void* view,
+                          bool& outTypeMetaHoisted,
+                          bool& outPatchSlicesReady,
+                          uint32_t& outPatchTotalInsts) {
     outTypeMetaHoisted = false;
+    outPatchSlicesReady = false;
+    outPatchTotalInsts = 0u;
 
     if (!self->enabled) return;
     if (!self->initialized || self->forceRebuild || self->gridSize <= 0 ||
@@ -331,6 +377,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
         !self->cells || !self->patches || !self->terrain || !view) {
         g_ogUpdate(self, view);
         g_ogCellCache.valid = false;
+        g_cellMinD2Valid = false;
         return;
     }
 
@@ -356,8 +403,9 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
     populateTypeCullMeta(self, /*scaleAndDistReady=*/false, /*includeGeomBounds=*/false);
     outTypeMetaHoisted = true;
 
-    // Step C: lowLodDiff — evaluate membership & precompute dirty cell instance lists in one pass
-    // (parallel when enough work), eliminating redundant main-thread drawRadSq/distSq/inClose work.
+    // Step C: fused grid sweep — evaluates lowLodDiff jobs, caches visible cell candidates
+    // (reusing g_cellMinD2 from Step A when valid), and collects in-range patch slices for
+    // hookOverGrowthRender Step 2 so the full grid is only scanned once per frame.
     const int32_t gridSize = self->gridSize;
     const int32_t patchesX = self->patchCountX;
     const int32_t patchesZ = self->patchCountZ;
@@ -368,20 +416,63 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
     OverGrowthCellRaw** cells = self->cells;
     uint64_t lowLodReb = 0;
 
+    const bool checkDist = g_ogDistanceCullPtr && (*g_ogDistanceCullPtr != 0);
+    const size_t cellCount = static_cast<size_t>(gridSize) * static_cast<size_t>(gridSize);
+    const bool hasCachedMinD2 = g_cellMinD2Valid && (g_cellMinD2.size() == cellCount);
+
+    const bool collectPatchSlices = (self->drawNear != 0);
+    uint32_t stampGen = 0u;
+    uint32_t patchTotalInsts = 0u;
+    if (collectPatchSlices) {
+        g_patchSlices.clear();
+        const size_t totalPatches = (patchesX > 0 && patchesZ > 0)
+            ? static_cast<size_t>(patchesX) * static_cast<size_t>(patchesZ)
+            : 0u;
+        if (g_patchStamp.size() < totalPatches) {
+            g_patchStamp.assign(totalPatches, 0u);
+            g_patchStampGen = 0u;
+        }
+        if (++g_patchStampGen == 0u) {
+            std::fill(g_patchStamp.begin(), g_patchStamp.end(), 0u);
+            g_patchStampGen = 1u;
+        }
+        stampGen = g_patchStampGen;
+    }
+
+    g_visCandCells.clear();
     uint32_t jobCount = 0u;
     size_t totalInsts = 0;
 
     for (int32_t row = 0; row < gridSize; ++row) {
         const int32_t rowBase = row * gridSize;
         for (int32_t col = 0; col < gridSize; ++col) {
-            OverGrowthCellRaw* cell = cells[col + rowBase];
+            const int32_t idx = col + rowBase;
+            OverGrowthCellRaw* cell = cells[idx];
             if (!cell) continue;
+
+            if (cell->visible) {
+                const float minD2 = hasCachedMinD2
+                    ? g_cellMinD2[idx]
+                    : (checkDist ? computeCellMinD2(cell, camPos) : 0.0f);
+                g_visCandCells.push_back(CellCand{cell, minD2});
+            }
+
             const int32_t x = halfX + cell->cellX;
             const int32_t z = halfZ + cell->cellZ;
             if (x < 0 || z < 0 || x >= patchesX || z >= patchesZ) continue;
 
-            OverGrowthPatchRaw* patch = self->patches + (x + z * patchesX);
-            if (!boxIntersectsSphere(patch->bounds, camPos, reach) && !cell->hasCloseOverride) continue;
+            const size_t pIdx = static_cast<size_t>(x + z * patchesX);
+            OverGrowthPatchRaw* patch = self->patches + pIdx;
+            const bool inReach = boxIntersectsSphere(patch->bounds, camPos, reach);
+            if (collectPatchSlices && inReach && g_patchStamp[pIdx] != stampGen) {
+                const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
+                if (cnt > 0u) {
+                    g_patchStamp[pIdx] = stampGen;
+                    g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, patchTotalInsts});
+                    patchTotalInsts += cnt;
+                }
+            }
+            if (!inReach && !cell->hasCloseOverride) continue;
 
             const uint8_t patchChanged = (cell->lastPatch != patch) ? 1u : 0u;
             totalInsts += patch->instances.size();
@@ -395,6 +486,10 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
             job.needsRebuild = 0u;
             job.invalidGeom = 0u;
         }
+    }
+    if (collectPatchSlices) {
+        outPatchSlicesReady = true;
+        outPatchTotalInsts = patchTotalInsts;
     }
 
     LowLodCtx lodCtx{g_lowLodJobs.data(), camPos, &g_typeMeta};
@@ -561,7 +656,6 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
                      self->minHeightFade, 1.0f)
         : 1.0f;
 
-    const bool checkDist = g_ogDistanceCullPtr && (*g_ogDistanceCullPtr != 0);
     const bool checkFrustCfg = g_ogFrustumCullPtr && (*g_ogFrustumCullPtr != 0);
     const float farPlane = checkDist ? reinterpret_cast<FnGetFloat>(vtblOf(view)[0x3C / 4])(view) : 0.0f;
     const float farPlaneSq = farPlane * farPlane;
@@ -574,65 +668,37 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view, bool& outTypeMetaHois
     const float invNearFade = hasNearFade ? (1.0f / self->nearFadeDistance) : 0.0f;
 
     g_visCells.clear();
-    for (int32_t row = 0; row < gridSize; ++row) {
-        const int32_t rowBase = row * gridSize;
-        for (int32_t col = 0; col < gridSize; ++col) {
-            OverGrowthCellRaw* cell = cells[col + rowBase];
-            if (!cell || !cell->visible || cell->empty) continue;
+    for (const CellCand& cand : g_visCandCells) {
+        OverGrowthCellRaw* cell = cand.cell;
+        if (cell->empty) continue;
 
-            if (checkDist) {
-                const float px = cell->pos.x;
-                const float py = cell->pos.y;
-                const float pz = cell->pos.z;
-                const float sz = cell->size;
-                const float dy = py - cullCam.y;
-                const float dy2 = dy * dy;
-                const float dx0 = px - cullCam.x;
-                const float dx1 = (px + sz) - cullCam.x;
-                const float dz0 = pz - cullCam.z;
-                const float dz1 = (pz + sz) - cullCam.z;
-                const float d0 = dx0 * dx0 + dy2 + dz0 * dz0;
-                const float d1 = dx1 * dx1 + dy2 + dz0 * dz0;
-                const float d2 = dx1 * dx1 + dy2 + dz1 * dz1;
-                const float d3 = dx0 * dx0 + dy2 + dz1 * dz1;
-                float minD2 = (d0 < d1) ? d0 : d1;
-                if (d2 < minD2) minD2 = d2;
-                if (d3 < minD2) minD2 = d3;
-                if (farPlane >= 0.0f ? (minD2 > farPlaneSq) : (std::sqrt(minD2) > farPlane)) {
+        if (checkDist) {
+            const float minD2 = cand.minD2;
+            if (farPlane >= 0.0f ? (minD2 > farPlaneSq) : (std::sqrt(minD2) > farPlane)) {
+                continue;
+            }
+        }
+
+        if (checkFrust && !aabbIntersectsFrustum<false>(cell->bounds, *frustum)) {
+            continue;
+        }
+
+        if (hasOccluders) {
+            const LocalBoundingBoxRaw& b = cell->bounds;
+            const float hx = 0.5f * (b.maxPt.x - b.minPt.x);
+            const float hy = 0.5f * (b.maxPt.y - b.minPt.y);
+            const float hz = 0.5f * (b.maxPt.z - b.minPt.z);
+            if (hx >= 0.0f && hy >= 0.0f && hz >= 0.0f) {
+                const float bmin[3] = {b.minPt.x, b.minPt.y, b.minPt.z};
+                const float bmax[3] = {b.maxPt.x, b.maxPt.y, b.maxPt.z};
+                const float rad = std::sqrt(hx * hx + hy * hy + hz * hz);
+                if (objectDrawerIsAabbOccluded(bmin, bmax, rad)) {
                     continue;
                 }
             }
-
-            if (checkFrust && !aabbIntersectsFrustum<false>(cell->bounds, *frustum)) {
-                continue;
-            }
-
-            if (hasOccluders) {
-                const LocalBoundingBoxRaw& b = cell->bounds;
-                const float hx = 0.5f * (b.maxPt.x - b.minPt.x);
-                const float hy = 0.5f * (b.maxPt.y - b.minPt.y);
-                const float hz = 0.5f * (b.maxPt.z - b.minPt.z);
-                if (hx >= 0.0f && hy >= 0.0f && hz >= 0.0f) {
-                    const float cx = b.minPt.x + hx;
-                    const float cy = b.minPt.y + hy;
-                    const float cz = b.minPt.z + hz;
-                    const float worldMat[16] = {
-                        1.0f, 0.0f, 0.0f, 0.0f,
-                        0.0f, 1.0f, 0.0f, 0.0f,
-                        0.0f, 0.0f, 1.0f, 0.0f,
-                        cx,   cy,   cz,   1.0f,
-                    };
-                    const float bmin[3] = {-hx, -hy, -hz};
-                    const float bmax[3] = {hx, hy, hz};
-                    const float rad = std::sqrt(hx * hx + hy * hy + hz * hz);
-                    if (objectDrawerIsSphereBoxOccluded(worldMat, bmin, bmax, rad)) {
-                        continue;
-                    }
-                }
-            }
-
-            g_visCells.push_back(cell);
         }
+
+        g_visCells.push_back(cell);
     }
     const int64_t tCull = g_logEnabled ? qpcNow() : 0;
     if (g_logEnabled) g_ticksOgCull += (tCull - tLod);
@@ -663,7 +729,7 @@ struct alignas(16) OgCullCtx {
     const TypeCullMeta* typeMeta;
     uint32_t typeCount;
     Vec3 camPos;
-    FrustumRaw frustum;
+    FrustumPlanesRaw frustumPlanes;
     bool drawObjInsts;
     bool hasOccluders;
     bool instantCloseSwitch;
@@ -682,7 +748,7 @@ void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* r
     const TypeCullMeta* metas = ctx->typeMeta;
     const uint32_t typeCount = ctx->typeCount;
     const Vec3 camPos = ctx->camPos;
-    const FrustumRaw& frustum = ctx->frustum;
+    const Plane3* frustumPlanes = ctx->frustumPlanes.planes;
     const FrustumSSE& frustumSse = ctx->frustumSse;
     const bool drawObjInsts = ctx->drawObjInsts;
     const bool hasOccluders = ctx->hasOccluders;
@@ -713,7 +779,9 @@ void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* r
 
         for (uint32_t i = localStart; i < localEnd; ++i) {
             if (i + 4 < localEnd) {
-                _mm_prefetch(reinterpret_cast<const char*>(&arr[i + 4]), _MM_HINT_T0);
+                const char* pf = reinterpret_cast<const char*>(&arr[i + 4]);
+                _mm_prefetch(pf, _MM_HINT_T0);
+                _mm_prefetch(pf + 64, _MM_HINT_T0);
             }
             OverGrowthInstanceRaw* inst = &arr[i];
             if (!drawObjInsts && inst->generated) continue;
@@ -722,12 +790,9 @@ void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* r
             if (gIdx >= typeCount) continue;
             const TypeCullMeta& tm = metas[gIdx];
 
-            const float drawRadius = tm.cullRadiusScale * inst->cullRadius + tm.extraDist;
-            const float drawRadSq = drawRadius * drawRadius;
-            const float dx = camPos.x - inst->transform.m[12];
-            const float dy = camPos.y - inst->transform.m[13];
-            const float dz = camPos.z - inst->transform.m[14];
-            const float distSq = dz * dz + dx * dx + dy * dy;
+            float distSq = 0.0f;
+            float drawRadSq = 0.0f;
+            evalInstanceCloseDist(inst, tm, camPos, distSq, drawRadSq);
             // Reject distance BEFORE expensive fdiv / frustum tests (~80% rejected immediately)
             if (!(distSq < drawRadSq)) continue;
 
@@ -738,7 +803,7 @@ void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* r
                 bool fullyInside = false;
                 if (!frustumTestNodeSSE<false>(frustumSse, px, py, pz, tm.radius, fullyInside)) continue;
                 if (!fullyInside) {
-                    if (!obbIntersectsFrustumMask5(tm.bounds, frustum.planes, inst->transform)) continue;
+                    if (!obbIntersectsFrustumMask5(tm.bounds, frustumPlanes, inst->transform)) continue;
                 }
                 if (hasOccluders) {
                     const float bmin[3] = {tm.bounds.minPt.x, tm.bounds.minPt.y, tm.bounds.minPt.z};
@@ -787,8 +852,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw*
 
     // 1. Run cell streaming / distant batched streams
     bool typeMetaHoisted = false;
+    bool patchSlicesReady = false;
+    uint32_t totalInsts = 0u;
     if (self->updateBeforeRender) {
-        updateOverGrowthFast(self, view, typeMetaHoisted);
+        updateOverGrowthFast(self, view, typeMetaHoisted, patchSlicesReady, totalInsts);
     } else {
         const int64_t tBase0 = g_logEnabled ? qpcNow() : 0;
         updateCellsNoScrollFast(self, view);
@@ -813,47 +880,52 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw*
         return;
     }
 
-    // 2. Collect in-range patches
-    const int gridSize = self->gridSize;
-    const int patchesX = self->patchCountX;
-    const int patchesZ = self->patchCountZ;
-    const int halfX = patchesX / 2;
-    const int halfZ = patchesZ / 2;
-    const float reach = (self->closeDistFade + 1.0f) * self->closeDistance;
+    // 2. Collect in-range patches (reuses Step C's fused scan when updateBeforeRender != 0)
     const Vec3 camPos = self->cameraPosition;
+    if (!patchSlicesReady) {
+        const int gridSize = self->gridSize;
+        const int patchesX = self->patchCountX;
+        const int patchesZ = self->patchCountZ;
+        const int halfX = patchesX / 2;
+        const int halfZ = patchesZ / 2;
+        const float reach = (self->closeDistFade + 1.0f) * self->closeDistance;
 
-    g_patchSlices.clear();
-    const size_t totalPatches = static_cast<size_t>(patchesX) * static_cast<size_t>(patchesZ);
-    if (g_patchStamp.size() < totalPatches) {
-        g_patchStamp.assign(totalPatches, 0u);
-        g_patchStampGen = 0u;
-    }
-    if (++g_patchStampGen == 0u) {
-        std::fill(g_patchStamp.begin(), g_patchStamp.end(), 0u);
-        g_patchStampGen = 1u;
-    }
-    const uint32_t stampGen = g_patchStampGen;
-    uint32_t totalInsts = 0;
+        g_patchSlices.clear();
+        const size_t totalPatches = (patchesX > 0 && patchesZ > 0)
+            ? static_cast<size_t>(patchesX) * static_cast<size_t>(patchesZ)
+            : 0u;
+        if (g_patchStamp.size() < totalPatches) {
+            g_patchStamp.assign(totalPatches, 0u);
+            g_patchStampGen = 0u;
+        }
+        if (++g_patchStampGen == 0u) {
+            std::fill(g_patchStamp.begin(), g_patchStamp.end(), 0u);
+            g_patchStampGen = 1u;
+        }
+        const uint32_t stampGen = g_patchStampGen;
+        totalInsts = 0u;
 
-    if (self->cells) {
-        for (int row = 0; row < gridSize; ++row) {
-            for (int col = 0; col < gridSize; ++col) {
-                const OverGrowthCellRaw* cell = self->cells[col + row * gridSize];
-                if (!cell) continue;
-                const int x = halfX + cell->cellX;
-                const int z = halfZ + cell->cellZ;
-                if (x < 0 || z < 0 || x >= patchesX || z >= patchesZ) continue;
+        if (self->cells) {
+            for (int row = 0; row < gridSize; ++row) {
+                const int rowBase = row * gridSize;
+                for (int col = 0; col < gridSize; ++col) {
+                    const OverGrowthCellRaw* cell = self->cells[col + rowBase];
+                    if (!cell) continue;
+                    const int x = halfX + cell->cellX;
+                    const int z = halfZ + cell->cellZ;
+                    if (x < 0 || z < 0 || x >= patchesX || z >= patchesZ) continue;
 
-                const size_t pIdx = static_cast<size_t>(x + z * patchesX);
-                if (g_patchStamp[pIdx] == stampGen) continue;
-                OverGrowthPatchRaw* patch = self->patches + pIdx;
-                if (!boxIntersectsSphere(patch->bounds, camPos, reach)) continue;
+                    const size_t pIdx = static_cast<size_t>(x + z * patchesX);
+                    if (g_patchStamp[pIdx] == stampGen) continue;
+                    OverGrowthPatchRaw* patch = self->patches + pIdx;
+                    if (!boxIntersectsSphere(patch->bounds, camPos, reach)) continue;
 
-                const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
-                if (cnt == 0) continue;
-                g_patchStamp[pIdx] = stampGen;
-                g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, totalInsts});
-                totalInsts += cnt;
+                    const uint32_t cnt = static_cast<uint32_t>(patch->instances.size());
+                    if (cnt == 0) continue;
+                    g_patchStamp[pIdx] = stampGen;
+                    g_patchSlices.push_back(PatchSlice{patch->instances.first, cnt, totalInsts});
+                    totalInsts += cnt;
+                }
             }
         }
     }
@@ -891,7 +963,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw*
     cullCtx.typeMeta = g_typeMeta.data();
     cullCtx.typeCount = typeCount;
     cullCtx.camPos = camPos;
-    cullCtx.frustum = *frustum;
+    std::memcpy(cullCtx.frustumPlanes.planes, frustum->planes, sizeof(cullCtx.frustumPlanes.planes));
     cullCtx.drawObjInsts = g_drawObjInstsPtr ? (*g_drawObjInstsPtr != 0) : true;
     cullCtx.hasOccluders = objectDrawerHasOccluders();
     cullCtx.instantCloseSwitch = instantCloseSwitch;
@@ -1036,6 +1108,8 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
     g_typeMeta.reserve(64);
     g_patchSlices.reserve(128);
     g_lowLodJobs.reserve(256);
+    g_cellMinD2.reserve(256);
+    g_visCandCells.reserve(256);
     g_visCells.reserve(256);
     g_queuedGeoms.reserve(4096);
     for (uint32_t w = 0; w < kMaxWorkers; ++w) {
@@ -1056,6 +1130,7 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
 
 void resetOverGrowthCaches() {
     og::g_ogCellCache.valid = false;
+    og::g_cellMinD2Valid = false;
     og::resetLowLodCaches();
 }
 

@@ -44,19 +44,19 @@ bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryP
         !snap.fnSampleShadow || !snap.fnSampleShadowIO) {
         return false;
     }
-    if (snap.forceAllDynamicLights || snap.dynLightCount > 0u) {
-        if (geometryIntersectsDynamicLight(snap, bm)) {
-            ++g_statDynLightHitFb;
-            return false;
-        }
-        ++g_statDynLightKeptFast;
-    }
-
     uint8_t* tmpl = cfieldAt<uint8_t*>(bm, 0x258);
     if (!tmpl || cfieldAt<uint8_t>(tmpl, 0x4C) == 0) return true; // unloaded -> retail returns immediately
 
     const Mat4** parts = cfieldAt<const Mat4**>(bm, 0x25C);
     if (!parts || !parts[0]) return true;
+
+    if (snap.forceAllDynamicLights || snap.dynLightCount > 0u) {
+        if (geometryIntersectsDynamicLight(snap, bm, parts[0])) {
+            ++g_statDynLightHitFb;
+            return false;
+        }
+        ++g_statDynLightKeptFast;
+    }
 
     const float transparency = cfieldAt<float>(bm, 0x1E4);
     if (transparency < 1.0e-5f) return true;

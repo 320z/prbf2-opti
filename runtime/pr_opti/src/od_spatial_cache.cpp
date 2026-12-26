@@ -47,7 +47,7 @@ inline QuadMirror* findOrAllocQuadMirrorLocked(void* culler) {
         emptySlot->entries.clear();
         emptySlot->objToIdx.clear();
         if (emptySlot->entries.capacity() < 256) emptySlot->entries.reserve(256);
-        if (emptySlot->objToIdx.bucket_count() < 256) emptySlot->objToIdx.reserve(256);
+        if (emptySlot->objToIdx.capacity() < 256) emptySlot->objToIdx.reserve(256);
         return emptySlot;
     }
     return nullptr;
@@ -169,7 +169,7 @@ bool buildFlatBinRec(BinTreeNodeRaw* raw, FlatBinCache& cache, uint32_t depth, u
     } else {
         const uint32_t leafIdx = static_cast<uint32_t>(cache.leaves.size());
         cache.leaves.push_back(makeFlatBinLeaf(raw->object));
-        cache.cullerObjToLeaf[raw] = leafIdx;
+        cache.cullerObjToLeaf.insertOrAssign(raw, leafIdx);
         cache.nodes[idx].leafEnd = static_cast<uint32_t>(cache.leaves.size());
     }
     outIdx = idx;
@@ -185,13 +185,12 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookQuadTreeCreateObject(void* sel
     if (ret && self) {
         AcquireSRWLockExclusive(&g_quadMirrorLock);
         if (QuadMirror* m = findOrAllocQuadMirrorLocked(self)) {
-            auto it = m->objToIdx.find(ret);
-            if (it != m->objToIdx.end()) {
-                m->entries[it->second].obj = obj;
+            if (uint32_t* existing = m->objToIdx.find(ret)) {
+                m->entries[*existing].obj = obj;
             } else {
                 const uint32_t idx = static_cast<uint32_t>(m->entries.size());
                 m->entries.push_back(QuadMirrorEntry{ret, obj});
-                m->objToIdx.emplace(ret, idx);
+                m->objToIdx.insertOrAssign(ret, idx);
             }
         }
         ReleaseSRWLockExclusive(&g_quadMirrorLock);
@@ -204,17 +203,15 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadTreeDestroyObject(void* sel
     if (cullerObj && self) {
         AcquireSRWLockExclusive(&g_quadMirrorLock);
         if (QuadMirror* m = findQuadMirrorLocked(self)) {
-            auto it = m->objToIdx.find(cullerObj);
-            if (it != m->objToIdx.end()) {
-                const uint32_t idx = it->second;
+            uint32_t idx = 0;
+            if (m->objToIdx.erase(cullerObj, &idx)) {
                 const uint32_t lastIdx = static_cast<uint32_t>(m->entries.size() - 1u);
                 if (idx != lastIdx) {
                     const QuadMirrorEntry moved = m->entries[lastIdx];
                     m->entries[idx] = moved;
-                    m->objToIdx[moved.cullerObj] = idx;
+                    m->objToIdx.insertOrAssign(moved.cullerObj, idx);
                 }
                 m->entries.pop_back();
-                m->objToIdx.erase(it);
             }
         }
         ReleaseSRWLockExclusive(&g_quadMirrorLock);
@@ -265,15 +262,14 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookBinTreeCreateObject(void* self
                 } else {
                     const uint32_t eIdx = static_cast<uint32_t>(cache->extraLeaves.size());
                     cache->extraLeaves.push_back(makeFlatBinLeaf(obj));
-                    auto existing = cache->cullerObjToLeaf.find(ret);
-                    if (existing != cache->cullerObjToLeaf.end()) {
-                        markLeafTombstone(*cache, existing->second);
-                        existing->second = kExtraLeafBit | eIdx;
+                    if (uint32_t* existing = cache->cullerObjToLeaf.find(ret)) {
+                        markLeafTombstone(*cache, *existing);
+                        *existing = kExtraLeafBit | eIdx;
                         if (cache->tombstones >= kMaxFlatTombstones) {
                             cache->dirty = true;
                         }
                     } else {
-                        cache->cullerObjToLeaf[ret] = kExtraLeafBit | eIdx;
+                        cache->cullerObjToLeaf.insertOrAssign(ret, kExtraLeafBit | eIdx);
                     }
                 }
             }
@@ -291,10 +287,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBinTreeDestroyObject(void* self
     if (cullerObj) {
         if (FlatBinCache* cache = findFlatCache(self)) {
             if (!cache->dirty) {
-                auto it = cache->cullerObjToLeaf.find(cullerObj);
-                if (it != cache->cullerObjToLeaf.end()) {
-                    const uint32_t encoded = it->second;
-                    cache->cullerObjToLeaf.erase(it);
+                uint32_t encoded = 0;
+                if (cache->cullerObjToLeaf.erase(cullerObj, &encoded)) {
                     markLeafTombstone(*cache, encoded);
                     if (cache->tombstones >= kMaxFlatTombstones) {
                         cache->dirty = true;
@@ -323,10 +317,8 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookBinTreeUpdateObject(void* self
     if (cullerObj) {
         if (FlatBinCache* cache = findFlatCache(self)) {
             if (!cache->dirty) {
-                auto it = cache->cullerObjToLeaf.find(cullerObj);
-                if (it != cache->cullerObjToLeaf.end()) {
-                    const uint32_t encoded = it->second;
-                    cache->cullerObjToLeaf.erase(it);
+                uint32_t encoded = 0;
+                if (cache->cullerObjToLeaf.erase(cullerObj, &encoded)) {
                     oldObj = markLeafTombstone(*cache, encoded);
                 } else {
                     cache->dirty = true;
@@ -351,7 +343,7 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookBinTreeUpdateObject(void* self
                     if (!obj) obj = oldObj;
                     const uint32_t eIdx = static_cast<uint32_t>(cache->extraLeaves.size());
                     cache->extraLeaves.push_back(makeFlatBinLeaf(obj));
-                    cache->cullerObjToLeaf[ret] = kExtraLeafBit | eIdx;
+                    cache->cullerObjToLeaf.insertOrAssign(ret, kExtraLeafBit | eIdx);
                 }
             }
         }
@@ -410,11 +402,17 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* 
                     }
                 } else if (predIsFlag) {
                     for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
+                        if (li + 4u < n.leafEnd && leaves[li + 4u].obj) {
+                            _mm_prefetch(static_cast<const char*>(leaves[li + 4u].obj), _MM_HINT_T0);
+                        }
                         void* obj = leaves[li].obj;
                         if (obj && (objectFlags(obj) & predMask) == predMask) g_btFrustVisScratch.push_back(obj);
                     }
                 } else {
                     for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
+                        if (li + 4u < n.leafEnd && leaves[li + 4u].obj) {
+                            _mm_prefetch(static_cast<const char*>(leaves[li + 4u].obj), _MM_HINT_T0);
+                        }
                         void* obj = leaves[li].obj;
                         if (obj && reinterpret_cast<FnPred>(vtblOf(predicator)[0])(predicator, obj)) {
                             g_btFrustVisScratch.push_back(obj);
@@ -430,7 +428,13 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* 
             });
     }
 
-    for (const FlatBinLeaf& leaf : cache->extraLeaves) {
+    const uint32_t extraCount = static_cast<uint32_t>(cache->extraLeaves.size());
+    const FlatBinLeaf* extraLeaves = cache->extraLeaves.data();
+    for (uint32_t ei = 0; ei < extraCount; ++ei) {
+        if (ei + 4u < extraCount && extraLeaves[ei + 4u].obj) {
+            _mm_prefetch(static_cast<const char*>(extraLeaves[ei + 4u].obj), _MM_HINT_T0);
+        }
+        const FlatBinLeaf& leaf = extraLeaves[ei];
         void* obj = leaf.obj;
         if (!obj) continue;
         const uint32_t flags = objectFlags(obj);
@@ -492,7 +496,7 @@ FlatBinCache* ensureFlatBinTree(void* culler) {
     cache->tombstones = 0;
     if (cache->nodes.capacity() < 4096) cache->nodes.reserve(16384);
     if (cache->leaves.capacity() < 2048) cache->leaves.reserve(8192);
-    if (cache->cullerObjToLeaf.bucket_count() < 2048) cache->cullerObjToLeaf.reserve(8192);
+    if (cache->cullerObjToLeaf.capacity() < 4096) cache->cullerObjToLeaf.reserve(8192);
     uint32_t rootIdx = 0u;
     if (!buildFlatBinRec(root, *cache, 0u, rootIdx)) {
         invalidateFlatCache(culler, false);
@@ -532,6 +536,9 @@ void traverseFlatBinRootOnly(const FlatBinCache& cache, const FrustumSSE& frustu
             0u, cache.nodes.data(), frustumSse,
             [&](const FlatBinNode& n) {
                 for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
+                    if (li + 4u < n.leafEnd && leaves[li + 4u].obj) {
+                        _mm_prefetch(static_cast<const char*>(leaves[li + 4u].obj), _MM_HINT_T0);
+                    }
                     emitLeaf(leaves[li], true);
                 }
             },
@@ -540,8 +547,13 @@ void traverseFlatBinRootOnly(const FlatBinCache& cache, const FrustumSSE& frustu
             });
     }
 
-    for (const FlatBinLeaf& leaf : cache.extraLeaves) {
-        emitLeaf(leaf, false);
+    const uint32_t extraCount = static_cast<uint32_t>(cache.extraLeaves.size());
+    const FlatBinLeaf* extraLeaves = cache.extraLeaves.data();
+    for (uint32_t ei = 0; ei < extraCount; ++ei) {
+        if (ei + 4u < extraCount && extraLeaves[ei + 4u].obj) {
+            _mm_prefetch(static_cast<const char*>(extraLeaves[ei + 4u].obj), _MM_HINT_T0);
+        }
+        emitLeaf(extraLeaves[ei], false);
     }
 }
 

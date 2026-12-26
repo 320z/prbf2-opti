@@ -148,7 +148,7 @@ inline bool isStaticMeshEligibleForFastPath(uint8_t* sm,
     }
 
     if (canFast && (snap.forceAllDynamicLights || snap.dynLightCount > 0u)) {
-        if (geometryIntersectsDynamicLight(snap, sm)) {
+        if (geometryIntersectsDynamicLight(snap, sm, smTransform)) {
             ++g_statDynLightHitFb;
             canFast = false;
         } else {
@@ -269,7 +269,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
                             if (!isLocal1P) {
                                 bool hitDynLight = false;
                                 if (snap.forceAllDynamicLights || snap.dynLightCount > 0u) {
-                                    if (geometryIntersectsDynamicLight(snap, skm)) {
+                                    if (geometryIntersectsDynamicLight(snap, skm, xform)) {
                                         ++g_statDynLightHitFb;
                                         hitDynLight = true;
                                     } else {
@@ -545,11 +545,8 @@ bool enqueueStaticMeshBatchImpl(void* const* geometries, uint32_t count, void* r
         if (visibleLights.empty()) {
             snap.dynLightCount = 0u;
             snap.forceAllDynamicLights = false;
-        } else if (snap.dynLightCount == 0u && !snap.forceAllDynamicLights) {
-            if (!captureFrameSnapshot(snap, rendererBase, renderer, rqTable, smr, lightMgr, noDynamicLights)) {
-                snap.valid = false;
-                return false;
-            }
+        } else {
+            snapshotDynamicLights(snap, lightMgr, noDynamicLights);
         }
     } else {
         if (!captureFrameSnapshot(snap, rendererBase, renderer, rqTable, smr, lightMgr, noDynamicLights)) {
@@ -563,6 +560,12 @@ bool enqueueStaticMeshBatchImpl(void* const* geometries, uint32_t count, void* r
     uint32_t maxStaticEntries = 0;
 
     for (uint32_t i = 0; i < count; ++i) {
+        if (i + 4u < count && geometries[i + 4u]) {
+            const char* pgeom = static_cast<const char*>(geometries[i + 4u]);
+            _mm_prefetch(pgeom, _MM_HINT_T0);
+            _mm_prefetch(pgeom + 0x280, _MM_HINT_T0);
+            _mm_prefetch(pgeom + 0x308, _MM_HINT_T0);
+        }
         void* geom = geometries[i];
         if (!geom) continue;
         void* vptr = *reinterpret_cast<void**>(geom);
@@ -689,7 +692,7 @@ bool shouldRunHeightProbe(void* mesh, uint32_t frame, double nowSec, float x, fl
         }
         if (setBase[w].ptr == nullptr) {
             lru = &setBase[w];
-        } else if (lru->ptr != nullptr && setBase[w].lastSeenFrame < lru->lastSeenFrame) {
+        } else if (lru->ptr != nullptr && (frame - setBase[w].lastSeenFrame) > (frame - lru->lastSeenFrame)) {
             lru = &setBase[w];
         }
     }

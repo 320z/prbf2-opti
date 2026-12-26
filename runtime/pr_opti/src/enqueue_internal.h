@@ -259,13 +259,14 @@ struct alignas(64) WorkerScratch {
     uint32_t culledMaterials = 0;
     uint32_t poolCur = 0;
     uint32_t poolEnd = 0;
+    uint32_t poolChunkSize = kPoolChunkSize;
     ShaderLookupEntry staticShaderCache[kShaderCacheMask + 1u];
     ShaderLookupEntry skinnedShaderCache[kShaderCacheMask + 1u];
 
     inline uint32_t claimPoolSlot(std::atomic<uint32_t>& nextPoolSlot) {
         if (poolCur == poolEnd) {
-            poolCur = nextPoolSlot.fetch_add(kPoolChunkSize, std::memory_order_relaxed);
-            poolEnd = poolCur + kPoolChunkSize;
+            poolCur = nextPoolSlot.fetch_add(poolChunkSize, std::memory_order_relaxed);
+            poolEnd = poolCur + poolChunkSize;
         }
         return poolCur++;
     }
@@ -462,14 +463,16 @@ inline bool sphereIntersectsAnyDynamicLight(const FrameSnapshot& snap,
     return false;
 }
 
-inline bool geometryIntersectsDynamicLight(const FrameSnapshot& snap, void* geom) {
+inline bool geometryIntersectsDynamicLight(const FrameSnapshot& snap, void* geom,
+                                           const Mat4* knownTransform = nullptr) {
     if (snap.forceAllDynamicLights) return true;
     if (snap.dynLightCount == 0u) return false;
     if (!geom) return true;
     using FnGetMat4Ptr = const Mat4* (__attribute__((thiscall)) *)(void*);
     using FnGetFloat   = float (__attribute__((thiscall)) *)(void*);
     void** gVt = vtblOf(geom);
-    const Mat4* m = reinterpret_cast<FnGetMat4Ptr>(gVt[0x48 / 4])(geom);
+    const Mat4* m = knownTransform ? knownTransform
+                                   : reinterpret_cast<FnGetMat4Ptr>(gVt[0x48 / 4])(geom);
     if (!m) return true;
     const float rad = reinterpret_cast<FnGetFloat>(gVt[0x44 / 4])(geom);
     const Vec3 pos{m->m[12], m->m[13], m->m[14]};
@@ -481,6 +484,7 @@ inline bool geometryIntersectsDynamicLight(const FrameSnapshot& snap, void* geom
 // ---------------------------------------------------------------------------
 
 // enqueue_snapshot.cpp
+void snapshotDynamicLights(FrameSnapshot& snap, uint8_t* lightMgr, bool& outNoDynamicLights);
 bool captureFrameSnapshot(FrameSnapshot& snap,
                           void* rendererBase,
                           uint8_t* renderer,

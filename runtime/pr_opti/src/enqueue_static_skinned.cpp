@@ -12,6 +12,9 @@ struct EnqueueWorkCtx {
     uint32_t staticCount;
     const SkinnedWorkItem* skinnedMeshes;
     uint32_t skinnedCount;
+    uint32_t skGrain;
+    uint32_t skChunks;
+    uint32_t stGrain;
     std::atomic<uint32_t> nextPoolSlot{0};
 };
 
@@ -170,12 +173,44 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
     const uint32_t geomFlags = cfieldAt<uint32_t>(sm, 0x32C);
     const bool clearBit8 = (geomFlags & 1u) != 0;
 
+    Plane3 localPlanes[6];
+    uint8_t localPlaneSign[6];
+    if (snap.smrCullMaterials && matCount > 1u) {
+        const float* wm = transform->m;
+        for (int p = 0; p < 6; ++p) {
+            const Plane3& pl = snap.frustum.planes[p];
+            const float lx = wm[0] * pl.nx + wm[1] * pl.ny + wm[2]  * pl.nz;
+            const float ly = wm[4] * pl.nx + wm[5] * pl.ny + wm[6]  * pl.nz;
+            const float lz = wm[8] * pl.nx + wm[9] * pl.ny + wm[10] * pl.nz;
+            const float ld = wm[12] * pl.nx + wm[13] * pl.ny + wm[14] * pl.nz + pl.d;
+            localPlanes[p] = {lx, ly, lz, ld};
+            localPlaneSign[p] = static_cast<uint8_t>(
+                (lx >= 0.0f ? 1u : 0u) | (ly >= 0.0f ? 2u : 0u) | (lz >= 0.0f ? 4u : 0u));
+        }
+    }
+
     for (uint32_t i = 0; i < matCount; ++i) {
         uint8_t* mat = matVec->first + i * kStaticMeshMaterialSize;
 
         if (snap.smrCullMaterials) {
             const auto& bounds = cfieldAt<LocalBoundingBoxRaw>(mat, 0x198);
-            if (obbOutsideFrustum(bounds, *transform, snap.frustum.planes)) {
+            bool outside = false;
+            if (matCount > 1u) {
+                for (int p = 0; p < 6; ++p) {
+                    const Plane3& lp = localPlanes[p];
+                    const uint8_t s = localPlaneSign[p];
+                    const float px = (s & 1u) ? bounds.minPt.x : bounds.maxPt.x;
+                    const float py = (s & 2u) ? bounds.minPt.y : bounds.maxPt.y;
+                    const float pz = (s & 4u) ? bounds.minPt.z : bounds.maxPt.z;
+                    if ((px * lp.nx + py * lp.ny + pz * lp.nz + lp.d) > 0.0f) {
+                        outside = true;
+                        break;
+                    }
+                }
+            } else {
+                outside = obbOutsideFrustum(bounds, *transform, snap.frustum.planes);
+            }
+            if (outside) {
                 ++scratch.culledMaterials;
                 continue;
             }
@@ -438,13 +473,23 @@ void enqueueWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* 
     const uint32_t wIdx = (workerIdx < kMaxWorkers) ? workerIdx : 0u;
     WorkerScratch& scratch = g_workerScratch[wIdx];
 
-    // Process SkinnedMeshes first so heavier skeletal jobs are spread evenly across all workers.
-    const uint32_t skCount = ctx->skinnedCount;
-    for (uint32_t i = begin; i < end; ++i) {
-        if (i < skCount) {
-            processSkinnedMeshFullOnWorker(ctx->skinnedMeshes[i], snap, scratch, ctx->nextPoolSlot);
+    // Process SkinnedMesh chunks first (smaller grain 2-4) so heavier skeletal jobs
+    // are spread evenly across all workers before workers steal StaticMesh chunks.
+    const uint32_t skChunks = ctx->skChunks;
+    for (uint32_t c = begin; c < end; ++c) {
+        if (c < skChunks) {
+            const uint32_t sBegin = c * ctx->skGrain;
+            const uint32_t sEnd = std::min<uint32_t>(sBegin + ctx->skGrain, ctx->skinnedCount);
+            for (uint32_t i = sBegin; i < sEnd; ++i) {
+                processSkinnedMeshFullOnWorker(ctx->skinnedMeshes[i], snap, scratch, ctx->nextPoolSlot);
+            }
         } else {
-            processStaticMeshOnWorker(ctx->staticMeshes[i - skCount], snap, scratch, ctx->nextPoolSlot);
+            const uint32_t sc = c - skChunks;
+            const uint32_t tBegin = sc * ctx->stGrain;
+            const uint32_t tEnd = std::min<uint32_t>(tBegin + ctx->stGrain, ctx->staticCount);
+            for (uint32_t i = tBegin; i < tEnd; ++i) {
+                processStaticMeshOnWorker(ctx->staticMeshes[i], snap, scratch, ctx->nextPoolSlot);
+            }
         }
     }
 }
@@ -466,8 +511,17 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
                                    uint64_t* outMergedEntries,
                                    int64_t* outAfterParallelQpc,
                                    int64_t* outAfterMergeQpc) {
+    uint32_t poolChunkSize = kPoolChunkSize;
+    if (maxPooledEntries <= 64u) {
+        poolChunkSize = 4u;
+    } else if (maxPooledEntries <= 256u) {
+        poolChunkSize = 8u;
+    } else if (maxPooledEntries <= 512u) {
+        poolChunkSize = 16u;
+    }
+
     const uint32_t savedPoolNext = pool->next;
-    const uint32_t neededEntries = savedPoolNext + maxPooledEntries + numSlots * kPoolChunkSize;
+    const uint32_t neededEntries = savedPoolNext + maxPooledEntries + numSlots * poolChunkSize;
     outPoolReady = true;
     if (pool->entries.size() < neededEntries) {
         while (pool->entries.size() < neededEntries) {
@@ -494,7 +548,18 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
         g_workerScratch[w].culledMaterials = 0;
         g_workerScratch[w].poolCur = 0;
         g_workerScratch[w].poolEnd = 0;
+        g_workerScratch[w].poolChunkSize = poolChunkSize;
     }
+
+    const uint32_t skGrain = capSkinnedGrain
+        ? ((skinnedCount >= numSlots * 4u) ? 4u : 2u)
+        : 4u;
+    const uint32_t stGrain = (staticCount > 0u)
+        ? std::max<uint32_t>(staticGrain, staticCount / (numSlots * staticGrainDiv))
+        : staticGrain;
+    const uint32_t skChunks = (skinnedCount > 0u) ? ((skinnedCount + skGrain - 1u) / skGrain) : 0u;
+    const uint32_t stChunks = (staticCount > 0u) ? ((staticCount + stGrain - 1u) / stGrain) : 0u;
+    const uint32_t totalChunks = skChunks + stChunks;
 
     EnqueueWorkCtx workCtx{};
     workCtx.snap = &snap;
@@ -502,16 +567,17 @@ bool dispatchStaticAndSkinnedBatch(FrameSnapshot& snap,
     workCtx.staticCount = staticCount;
     workCtx.skinnedMeshes = (skinnedCount > 0u) ? g_skinnedBatch.data() : nullptr;
     workCtx.skinnedCount = skinnedCount;
+    workCtx.skGrain = skGrain;
+    workCtx.skChunks = skChunks;
+    workCtx.stGrain = stGrain;
     workCtx.nextPoolSlot.store(savedPoolNext, std::memory_order_relaxed);
 
-    if (totalJobs > 0u) {
-        if (g_mtEnqueue && g_pool && g_pool->active() &&
-            (totalJobs >= minParallelJobs || skinnedCount >= 12u)) {
-            uint32_t grain = std::max<uint32_t>(staticGrain, totalJobs / (numSlots * staticGrainDiv));
-            if (capSkinnedGrain && skinnedCount >= 12u && grain > 16u) grain = 16u;
-            g_pool->parallelFor(totalJobs, grain, &enqueueWorkerSlice, &workCtx);
+    if (totalChunks > 0u) {
+        if (g_mtEnqueue && g_pool && g_pool->active() && totalChunks >= 2u &&
+            (totalJobs >= minParallelJobs || skinnedCount >= 8u)) {
+            g_pool->parallelFor(totalChunks, 1u, &enqueueWorkerSlice, &workCtx);
         } else {
-            enqueueWorkerSlice(0u, totalJobs, 0u, &workCtx);
+            enqueueWorkerSlice(0u, totalChunks, 0u, &workCtx);
         }
     }
 

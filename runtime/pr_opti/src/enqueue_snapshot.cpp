@@ -85,6 +85,8 @@ void snapshotWindManager(FrameSnapshot& snap, void* windMgr) {
     }
 }
 
+} // namespace
+
 void snapshotDynamicLights(FrameSnapshot& snap, uint8_t* lightMgr, bool& outNoDynamicLights) {
     const auto& visibleLights = cfieldAt<VC71Vector<void*>>(lightMgr, 0x1D0);
     snap.dynLightCount = 0u;
@@ -118,8 +120,6 @@ void snapshotDynamicLights(FrameSnapshot& snap, uint8_t* lightMgr, bool& outNoDy
     }
     outNoDynamicLights = !snap.forceAllDynamicLights && (snap.dynLightCount == 0u);
 }
-
-} // namespace
 
 bool captureFrameSnapshot(FrameSnapshot& snap,
                           void* rendererBase,

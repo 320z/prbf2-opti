@@ -986,7 +986,7 @@ const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry) 
 
     if (g_compiledPlanSummary.size() < 64) {
         std::string extra;
-        if (g_compiledPlanSummary.size() < 12 && !plan.directConstOps.empty()) {
+        if (!plan.directConstOps.empty()) {
             extra += ",Ivs=";
             bool firstR = true;
             for (const auto& op : plan.directConstOps) {

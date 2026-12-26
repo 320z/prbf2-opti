@@ -25,6 +25,8 @@ struct FlatGridTask {
 };
 std::vector<FlatGridTask> g_flatTasks;
 
+constexpr uint32_t kQuadChunkSize = 128u;
+
 struct alignas(16) FusedGridCullCtx {
     FrustumSSE frustumSse;
     ObjectManagerRaw* self;
@@ -44,6 +46,7 @@ struct alignas(16) FusedGridCullCtx {
     void* cullerB;
     const QuadMirrorEntry* quadEntries;
     uint32_t quadEntryCount;
+    uint32_t quadTaskCount;
     bool useQuadMirror;
 };
 
@@ -301,6 +304,9 @@ void traverseFlatBinSubtree(uint32_t startIdx, const FusedGridCullCtx* ctx, std:
         startIdx, ctx->flatNodes, ctx->frustumSse,
         [&](const FlatBinNode& n) {
             for (uint32_t li = n.leafBegin; li < n.leafEnd; ++li) {
+                if (li + 4u < n.leafEnd && leaves[li + 4u].obj) {
+                    _mm_prefetch(static_cast<const char*>(leaves[li + 4u].obj), _MM_HINT_T0);
+                }
                 fastCullFlatLeaf(leaves[li], true, ctx, out);
             }
         },
@@ -315,12 +321,13 @@ void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void
     std::vector<void*>& wOut = g_gridVecOut[wIdx].v;
 
     for (uint32_t t = begin; t < end; ++t) {
-        if (t == 0 && ctx->cullerB) {
+        if (t < ctx->quadTaskCount) {
             if (ctx->useQuadMirror) {
+                const uint32_t qBegin = t * kQuadChunkSize;
+                const uint32_t qEnd = std::min<uint32_t>(qBegin + kQuadChunkSize, ctx->quadEntryCount);
                 const QuadMirrorEntry* entries = ctx->quadEntries;
-                const uint32_t count = ctx->quadEntryCount;
-                for (uint32_t i = 0; i < count; ++i) {
-                    if (i + 4u < count && entries[i + 4u].obj) {
+                for (uint32_t i = qBegin; i < qEnd; ++i) {
+                    if (i + 4u < qEnd && entries[i + 4u].obj) {
                         _mm_prefetch(static_cast<const char*>(entries[i + 4u].obj), _MM_HINT_T0);
                     }
                     void* obj = entries[i].obj;
@@ -347,11 +354,14 @@ void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void
                 }
             }
         } else {
-            const uint32_t btIdx = ctx->cullerB ? (t - 1u) : t;
+            const uint32_t btIdx = t - ctx->quadTaskCount;
             const FlatGridTask& ft = ctx->flatTasks[btIdx];
             if (ft.isLeafSlice) {
                 const FlatBinLeaf* leaves = ctx->flatLeaves;
                 for (uint32_t li = ft.leafBegin; li < ft.leafEnd; ++li) {
+                    if (li + 4u < ft.leafEnd && leaves[li + 4u].obj) {
+                        _mm_prefetch(static_cast<const char*>(leaves[li + 4u].obj), _MM_HINT_T0);
+                    }
                     fastCullFlatLeaf(leaves[li], true, ctx, wOut);
                 }
             } else {
@@ -562,7 +572,10 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     const uint32_t btCount = static_cast<uint32_t>(g_flatTasks.size());
     const uint32_t extraCount = (flatCache != nullptr) ? static_cast<uint32_t>(flatCache->extraLeaves.size()) : 0u;
     const bool hasQuadTask = (cullerB != nullptr) && !(quadMirrorUsed && quadEntryCount == 0u);
-    const uint32_t totalTasks = btCount + (hasQuadTask ? 1u : 0u);
+    const uint32_t quadTaskCount = hasQuadTask
+        ? (quadMirrorUsed ? ((quadEntryCount + kQuadChunkSize - 1u) / kQuadChunkSize) : 1u)
+        : 0u;
+    const uint32_t totalTasks = btCount + quadTaskCount;
     if (totalTasks == 0u && extraCount == 0u) {
         out->last = out->first;
         return;
@@ -616,6 +629,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     ctx.cullerB = hasQuadTask ? cullerB : nullptr;
     ctx.quadEntries = quadEntries;
     ctx.quadEntryCount = quadEntryCount;
+    ctx.quadTaskCount = quadTaskCount;
     ctx.useQuadMirror = quadMirrorUsed;
 
     if (totalTasks >= 4u) {
@@ -629,6 +643,9 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         const FlatBinLeaf* extraLeaves = flatCache->extraLeaves.data();
         std::vector<void*>& out0 = g_gridVecOut[0].v;
         for (uint32_t i = 0; i < extraCount; ++i) {
+            if (i + 4u < extraCount && extraLeaves[i + 4u].obj) {
+                _mm_prefetch(static_cast<const char*>(extraLeaves[i + 4u].obj), _MM_HINT_T0);
+            }
             fastCullFlatLeaf(extraLeaves[i], false, &ctx, out0);
         }
     }

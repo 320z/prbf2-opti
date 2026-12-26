@@ -194,6 +194,8 @@ struct OgCachedSubmesh {
     uint8_t batchIdx = 0;
 };
 
+constexpr size_t kStaticMeshMaterialSize = 0x204u;
+
 struct OgCachedLodGeom {
     void* lodGeom = nullptr;
     bool resolved = false;
@@ -295,6 +297,32 @@ inline int16_t truncToI16(float v) noexcept {
 
 inline uint8_t truncToU8(float v) noexcept {
     return static_cast<uint8_t>(_mm_cvttss_si32(_mm_set_ss(v)));
+}
+
+// Computes squared distance from camPos to inst and squared close-draw radius.
+// Returns true iff inst is inside the close-draw threshold (matches retail: distSq / drawRadSq <= 1.0f;
+// drawRad == 0 or underflow to 0 -> Inf/NaN -> false; negative drawRad squares positive).
+inline bool evalInstanceCloseDist(const OverGrowthInstanceRaw* inst,
+                                  const TypeCullMeta& tm,
+                                  const Vec3& camPos,
+                                  float& outDistSq,
+                                  float& outDrawRadSq) noexcept {
+    const float drawRad = tm.cullRadiusScale * inst->cullRadius + tm.extraDist;
+    const float drawRadSq = drawRad * drawRad;
+    const float dx = camPos.x - inst->transform.m[12];
+    const float dy = camPos.y - inst->transform.m[13];
+    const float dz = camPos.z - inst->transform.m[14];
+    const float distSq = dx * dx + dy * dy + dz * dz;
+    outDistSq = distSq;
+    outDrawRadSq = drawRadSq;
+    return (drawRadSq > 0.0f) && (distSq <= drawRadSq);
+}
+
+inline bool isInstanceInClose(const OverGrowthInstanceRaw* inst,
+                              const TypeCullMeta& tm,
+                              const Vec3& camPos) noexcept {
+    float distSq = 0.0f, drawRadSq = 0.0f;
+    return evalInstanceCloseDist(inst, tm, camPos, distSq, drawRadSq);
 }
 
 // ---------------------------------------------------------------------------

@@ -51,14 +51,14 @@ const OgCachedLodGeom* ensureCachedLodGeom(const OverGrowthRaw* self, int32_t gI
     if (!matFirst || matLast < matFirst) { g_geomFailStage = 6; return nullptr; }
 
     const ptrdiff_t matBytes = matLast - matFirst;
-    const size_t subCount = static_cast<size_t>(matBytes) / 0x204u;
+    const size_t subCount = static_cast<size_t>(matBytes) / kStaticMeshMaterialSize;
     if (subCount == 0u || subCount > 64u) { g_geomFailStage = 7; return nullptr; }
 
     void* atlas = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(self) + 0xFC);
     cache.submeshes.reserve(subCount);
 
     for (size_t s = 0; s < subCount; ++s) {
-        const uint8_t* mat = matFirst + s * 0x204u;
+        const uint8_t* mat = matFirst + s * kStaticMeshMaterialSize;
         if (!isReadable(mat, 0x1ECu)) { g_geomFailStage = 8; return nullptr; }
 
         OgCachedSubmesh sm{};
@@ -183,6 +183,15 @@ void packFastRebuildJob(OgFastRebuildJob& rj, const OgCachedLodGeom* lodGeoms, u
     constexpr float kPosScale = 109.22333526611328f;
     constexpr float kUvScale = 32767.0f;
     constexpr float kNormScale = 127.5f;
+    const __m128 vPosScale = _mm_set1_ps(kPosScale);
+    const __m128 vUvScale = _mm_set1_ps(kUvScale);
+    const __m128 vNormScale = _mm_set1_ps(kNormScale);
+    const __m128 vOne = _mm_set1_ps(1.0f);
+    const __m128 vNegOne = _mm_set1_ps(-1.0f);
+    const __m128 vHalf = _mm_set1_ps(0.5f);
+    const __m128 vOneHalf = _mm_set1_ps(1.5f);
+    const __m128 vEps = _mm_set1_ps(1.0e-12f);
+    const __m128i vMaskFF = _mm_set1_epi32(0xFF);
 
     size_t curV[2] = {0u, 0u};
     size_t curI[2] = {0u, 0u};
@@ -198,8 +207,16 @@ void packFastRebuildJob(OgFastRebuildJob& rj, const OgCachedLodGeom* lodGeoms, u
         const float m00 = srcM[0] * sc, m01 = srcM[1] * sc, m02 = srcM[2] * sc;
         const float m10 = srcM[4] * sc, m11 = srcM[5] * sc, m12 = srcM[6] * sc;
         const float m20 = srcM[8] * sc, m21 = srcM[9] * sc, m22 = srcM[10] * sc;
-        const float tx = srcM[12], ty = srcM[13], tz = srcM[14];
+        const float rtx = srcM[12] - ox;
+        const float rty = srcM[13] - oy;
+        const float rtz = srcM[14] - oz;
         const int16_t shadowI16 = truncToI16(inst->shadow * kUvScale);
+
+        const __m128 vM00 = _mm_set1_ps(m00), vM01 = _mm_set1_ps(m01), vM02 = _mm_set1_ps(m02);
+        const __m128 vM10 = _mm_set1_ps(m10), vM11 = _mm_set1_ps(m11), vM12 = _mm_set1_ps(m12);
+        const __m128 vM20 = _mm_set1_ps(m20), vM21 = _mm_set1_ps(m21), vM22 = _mm_set1_ps(m22);
+        const __m128 vTx = _mm_set1_ps(rtx), vTy = _mm_set1_ps(rty), vTz = _mm_set1_ps(rtz);
+        const __m128i vShadowI32 = _mm_set1_epi32(shadowI16);
 
         for (const OgCachedSubmesh& sm : lg.submeshes) {
             const uint8_t b = sm.batchIdx;
@@ -210,11 +227,102 @@ void packFastRebuildJob(OgFastRebuildJob& rj, const OgCachedLodGeom* lodGeoms, u
                 OgPackedVert* dst = vBase[b] + baseV;
                 const float* src = sm.verts;
                 const float a0 = sm.atlas[0], a1 = sm.atlas[1], a2 = sm.atlas[2], a3 = sm.atlas[3];
-                for (int32_t v = 0; v < sm.vertCount; ++v, src += 8) {
+                const __m128 vA0 = _mm_set1_ps(a0), vA1 = _mm_set1_ps(a1);
+                const __m128 vA2 = _mm_set1_ps(a2), vA3 = _mm_set1_ps(a3);
+
+                int32_t v = 0;
+                for (; v + 4 <= sm.vertCount; v += 4, src += 32) {
+                    __m128 px = _mm_loadu_ps(src + 0);
+                    __m128 py = _mm_loadu_ps(src + 8);
+                    __m128 pz = _mm_loadu_ps(src + 16);
+                    __m128 nx = _mm_loadu_ps(src + 24);
+                    _MM_TRANSPOSE4_PS(px, py, pz, nx);
+
+                    __m128 ny = _mm_loadu_ps(src + 4);
+                    __m128 nz = _mm_loadu_ps(src + 12);
+                    __m128 su = _mm_loadu_ps(src + 20);
+                    __m128 sv = _mm_loadu_ps(src + 28);
+                    _MM_TRANSPOSE4_PS(ny, nz, su, sv);
+
+                    const __m128 wx = _mm_mul_ps(
+                        _mm_add_ps(_mm_add_ps(_mm_mul_ps(px, vM00), _mm_mul_ps(py, vM10)),
+                                   _mm_add_ps(_mm_mul_ps(pz, vM20), vTx)),
+                        vPosScale);
+                    const __m128 wy = _mm_mul_ps(
+                        _mm_add_ps(_mm_add_ps(_mm_mul_ps(px, vM01), _mm_mul_ps(py, vM11)),
+                                   _mm_add_ps(_mm_mul_ps(pz, vM21), vTy)),
+                        vPosScale);
+                    const __m128 wz = _mm_mul_ps(
+                        _mm_add_ps(_mm_add_ps(_mm_mul_ps(px, vM02), _mm_mul_ps(py, vM12)),
+                                   _mm_add_ps(_mm_mul_ps(pz, vM22), vTz)),
+                        vPosScale);
+
+                    // Order max(-1) before min(+1) so NaN clamps to -1, matching clampFloat().
+                    su = _mm_min_ps(_mm_max_ps(su, vNegOne), vOne);
+                    sv = _mm_min_ps(_mm_max_ps(sv, vNegOne), vOne);
+                    const __m128 u = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(su, vA0), vA2), vUvScale);
+                    const __m128 vCoord = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(sv, vA1), vA3), vUvScale);
+
+                    __m128 wnx = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, vM00), _mm_mul_ps(ny, vM10)),
+                                            _mm_mul_ps(nz, vM20));
+                    __m128 wny = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, vM01), _mm_mul_ps(ny, vM11)),
+                                            _mm_mul_ps(nz, vM21));
+                    __m128 wnz = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nx, vM02), _mm_mul_ps(ny, vM12)),
+                                            _mm_mul_ps(nz, vM22));
+                    const __m128 nLenSq = _mm_add_ps(
+                        _mm_add_ps(_mm_mul_ps(wnx, wnx), _mm_mul_ps(wny, wny)),
+                        _mm_mul_ps(wnz, wnz));
+                    const __m128 validMask = _mm_cmpgt_ps(nLenSq, vEps);
+                    const __m128 safeLenSq = _mm_or_ps(_mm_and_ps(validMask, nLenSq),
+                                                       _mm_andnot_ps(validMask, vOne));
+                    const __m128 r0 = _mm_rsqrt_ps(safeLenSq);
+                    const __m128 nr = _mm_mul_ps(
+                        r0, _mm_sub_ps(vOneHalf, _mm_mul_ps(_mm_mul_ps(vHalf, safeLenSq),
+                                                            _mm_mul_ps(r0, r0))));
+                    const __m128 invLen = _mm_or_ps(_mm_and_ps(validMask, nr),
+                                                    _mm_andnot_ps(validMask, vOne));
+                    wnx = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(wnx, invLen), vOne), vNormScale);
+                    wny = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(wny, invLen), vOne), vNormScale);
+                    wnz = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(wnz, invLen), vOne), vNormScale);
+
+                    const __m128i ipx = _mm_cvttps_epi32(wx);
+                    const __m128i ipy = _mm_cvttps_epi32(wy);
+                    const __m128i ipz = _mm_cvttps_epi32(wz);
+                    const __m128i inx = _mm_cvttps_epi32(wnx);
+                    const __m128i iny = _mm_cvttps_epi32(wny);
+                    const __m128i inz = _mm_cvttps_epi32(wnz);
+                    const __m128i iu  = _mm_cvttps_epi32(u);
+                    const __m128i iv  = _mm_cvttps_epi32(vCoord);
+
+                    const __m128i pxy16 = _mm_packs_epi32(ipx, ipy);
+                    const __m128i d0 = _mm_unpacklo_epi16(pxy16, _mm_srli_si128(pxy16, 8));
+
+                    const __m128i pzs16 = _mm_packs_epi32(ipz, vShadowI32);
+                    const __m128i d1 = _mm_unpacklo_epi16(pzs16, _mm_srli_si128(pzs16, 8));
+
+                    const __m128i d2 = _mm_or_si128(
+                        _mm_or_si128(_mm_and_si128(inz, vMaskFF),
+                                     _mm_slli_epi32(_mm_and_si128(iny, vMaskFF), 8)),
+                        _mm_slli_epi32(_mm_and_si128(inx, vMaskFF), 16));
+
+                    const __m128i uv16 = _mm_packs_epi32(iu, iv);
+                    const __m128i d3 = _mm_unpacklo_epi16(uv16, _mm_srli_si128(uv16, 8));
+
+                    const __m128i t0 = _mm_unpacklo_epi32(d0, d1);
+                    const __m128i t1 = _mm_unpackhi_epi32(d0, d1);
+                    const __m128i t2 = _mm_unpacklo_epi32(d2, d3);
+                    const __m128i t3 = _mm_unpackhi_epi32(d2, d3);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + v + 0), _mm_unpacklo_epi64(t0, t2));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + v + 1), _mm_unpackhi_epi64(t0, t2));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + v + 2), _mm_unpacklo_epi64(t1, t3));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + v + 3), _mm_unpackhi_epi64(t1, t3));
+                }
+
+                for (; v < sm.vertCount; ++v, src += 8) {
                     const float px = src[0], py = src[1], pz = src[2];
-                    const float wx = px * m00 + py * m10 + pz * m20 + tx - ox;
-                    const float wy = px * m01 + py * m11 + pz * m21 + ty - oy;
-                    const float wz = px * m02 + py * m12 + pz * m22 + tz - oz;
+                    const float wx = px * m00 + py * m10 + pz * m20 + rtx;
+                    const float wy = px * m01 + py * m11 + pz * m21 + rty;
+                    const float wz = px * m02 + py * m12 + pz * m22 + rtz;
 
                     const float su = clampFloat(src[6], -1.0f, 1.0f);
                     const float sv = clampFloat(src[7], -1.0f, 1.0f);
@@ -254,7 +362,13 @@ void packFastRebuildJob(OgFastRebuildJob& rj, const OgCachedLodGeom* lodGeoms, u
                 uint16_t* dstI = iBase[b] + baseI;
                 const uint16_t* srcI = sm.indices;
                 const uint16_t vOff = static_cast<uint16_t>(baseV);
-                for (int32_t k = 0; k < sm.idxCount; ++k) {
+                const __m128i vOffVec = _mm_set1_epi16(static_cast<int16_t>(vOff));
+                int32_t k = 0;
+                for (; k + 8 <= sm.idxCount; k += 8) {
+                    const __m128i idx8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcI + k));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dstI + k), _mm_add_epi16(idx8, vOffVec));
+                }
+                for (; k < sm.idxCount; ++k) {
                     dstI[k] = static_cast<uint16_t>(srcI[k] + vOff);
                 }
                 curI[b] = baseI + static_cast<size_t>(sm.idxCount);
@@ -339,6 +453,11 @@ bool cellLowLodMatchesExact(const OverGrowthCellRaw* cell,
     size_t idx = 0;
     bool matched = true;
     for (size_t i = 0; i < patchInstCount; ++i) {
+        if (i + 4 < patchInstCount) {
+            const char* pf = reinterpret_cast<const char*>(&instBeg[i + 4]);
+            _mm_prefetch(pf, _MM_HINT_T0);
+            _mm_prefetch(pf + 64, _MM_HINT_T0);
+        }
         OverGrowthInstanceRaw* inst = &instBeg[i];
         const uint32_t gIdx = static_cast<uint32_t>(inst->geometryIndex);
         if (gIdx >= typeCount) {
@@ -346,16 +465,7 @@ bool cellLowLodMatchesExact(const OverGrowthCellRaw* cell,
             if (outNewInsts) outNewInsts->clear();
             return false;
         }
-        const TypeCullMeta& tm = typeMeta[gIdx];
-        const float drawRad = tm.cullRadiusScale * inst->cullRadius + tm.extraDist;
-        const float drawRadSq = drawRad * drawRad;
-        const float dx = camPos.x - inst->transform.m[12];
-        const float dy = camPos.y - inst->transform.m[13];
-        const float dz = camPos.z - inst->transform.m[14];
-        const float distSq = dx * dx + dy * dy + dz * dz;
-        // Matches retail: distSq / (drawRad * drawRad) <= 1.0f
-        // (drawRad == 0 or underflow to 0 -> Inf/NaN -> false; negative drawRad squares positive).
-        const bool inClose = (drawRadSq > 0.0f) && (distSq <= drawRadSq);
+        const bool inClose = isInstanceInClose(inst, typeMeta[gIdx], camPos);
 
         if (matched) {
             if (idx < lowSize) {
@@ -437,6 +547,11 @@ static void buildLowLodInstsForChangedPatch(LowLodJob& job,
         job.newInsts.reserve(patchInstCount);
     }
     for (size_t i = 0; i < patchInstCount; ++i) {
+        if (i + 4 < patchInstCount) {
+            const char* pf = reinterpret_cast<const char*>(&instBeg[i + 4]);
+            _mm_prefetch(pf, _MM_HINT_T0);
+            _mm_prefetch(pf + 64, _MM_HINT_T0);
+        }
         OverGrowthInstanceRaw* inst = &instBeg[i];
         const uint32_t gIdx = static_cast<uint32_t>(inst->geometryIndex);
         if (gIdx >= typeCount) {
@@ -444,15 +559,7 @@ static void buildLowLodInstsForChangedPatch(LowLodJob& job,
             job.newInsts.clear();
             return;
         }
-        const TypeCullMeta& tm = typeMeta[gIdx];
-        const float drawRad = tm.cullRadiusScale * inst->cullRadius + tm.extraDist;
-        const float drawRadSq = drawRad * drawRad;
-        const float dx = camPos.x - inst->transform.m[12];
-        const float dy = camPos.y - inst->transform.m[13];
-        const float dz = camPos.z - inst->transform.m[14];
-        const float distSq = dx * dx + dy * dy + dz * dz;
-        const bool inClose = (drawRadSq > 0.0f) && (distSq <= drawRadSq);
-        if (!inClose) {
+        if (!isInstanceInClose(inst, typeMeta[gIdx], camPos)) {
             job.newInsts.push_back(inst);
         }
     }
