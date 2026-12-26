@@ -88,6 +88,9 @@ uint64_t g_statExtFbWind = 0;
 uint64_t g_statExtFbLm = 0;
 uint64_t g_statExtFbLod = 0;
 uint64_t g_statDynLightFrames = 0;
+uint32_t g_statDynLightMaxCount = 0;
+bool     g_statDynLightSampleSet = false;
+DynamicLightSphere g_statDynLightSample{};
 
 int64_t g_ticksTotal = 0;
 int64_t g_ticksClassify = 0;
@@ -204,6 +207,15 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawe
         g_rendBase + proffsets::renddx9::kGlobal_SkmLightDebugMode);
     if (!noDynamicLights) {
         ++g_statDynLightFrames;
+        if (g_logEnabled) {
+            if (snap.dynLightCount > g_statDynLightMaxCount) {
+                g_statDynLightMaxCount = snap.dynLightCount;
+            }
+            if (!g_statDynLightSampleSet && snap.dynLightCount > 0u) {
+                g_statDynLightSample = snap.dynLights[0];
+                g_statDynLightSampleSet = true;
+            }
+        }
     }
     const bool allowSkinnedFast =
         (snap.frameOrdinal > 5) && snap.skmEnabled && snap.skmLitPath &&
@@ -672,10 +684,21 @@ void logEnqueueStatsImpl(LogFn logFn) {
               static_cast<unsigned long long>(g_statExtFbLod));
     }
     if (g_statDynLightFrames > 0) {
-        logFn("enqueue dynLights: frames=%llu keptFast=%llu hitFb=%llu",
-              static_cast<unsigned long long>(g_statDynLightFrames),
-              static_cast<unsigned long long>(g_statDynLightKeptFast),
-              static_cast<unsigned long long>(g_statDynLightHitFb));
+        if (g_statDynLightSampleSet) {
+            logFn("enqueue dynLights: frames=%llu maxN=%u keptFast=%llu hitFb=%llu sample=(%.1f,%.1f,%.1f r=%.1f)",
+                  static_cast<unsigned long long>(g_statDynLightFrames),
+                  g_statDynLightMaxCount,
+                  static_cast<unsigned long long>(g_statDynLightKeptFast),
+                  static_cast<unsigned long long>(g_statDynLightHitFb),
+                  g_statDynLightSample.x, g_statDynLightSample.y, g_statDynLightSample.z,
+                  g_statDynLightSample.radius);
+        } else {
+            logFn("enqueue dynLights: frames=%llu maxN=%u keptFast=%llu hitFb=%llu",
+                  static_cast<unsigned long long>(g_statDynLightFrames),
+                  g_statDynLightMaxCount,
+                  static_cast<unsigned long long>(g_statDynLightKeptFast),
+                  static_cast<unsigned long long>(g_statDynLightHitFb));
+        }
     }
 }
 

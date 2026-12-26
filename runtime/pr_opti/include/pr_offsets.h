@@ -98,6 +98,19 @@ constexpr uintptr_t kHudMgr_PointerEnabledOff   = 0x15C;    // bool m_field15c
 constexpr uintptr_t kVtable_BF2Sound            = 0x53C028; // 0x0093C028
 constexpr uintptr_t kVtable_Soldier             = 0x4E80F8; // 0x008E80F8
 constexpr uintptr_t kVtable_ObjectManager       = 0x5202E0; // 0x009202E0
+// ObjectManager spatial-query vtable slots sharing non-thread-safe scratch std::vector at [this+0x60]
+constexpr int       kSlot_ObjMgr_Query3C        = 0x3C / 4; // 0x00726BB0 (ret 0x1C)
+constexpr int       kSlot_ObjMgr_Query64        = 0x64 / 4; // 0x00726AA0 (ret 0x10)
+constexpr int       kSlot_ObjMgr_TestRay        = 0x68 / 4; // 0x00726F40 (ret 0x30)
+constexpr int       kSlot_ObjMgr_Query6C        = 0x6C / 4; // 0x00727390 (ret 0x1C)
+constexpr int       kSlot_ObjMgr_Query70        = 0x70 / 4; // 0x00727560 (ret 0x24)
+constexpr int       kSlot_ObjMgr_Query74        = 0x74 / 4; // 0x00727850 (ret 0x14)
+constexpr uintptr_t kFn_ObjMgr_Query3C          = 0x326BB0; // 0x00726BB0
+constexpr uintptr_t kFn_ObjMgr_Query64          = 0x326AA0; // 0x00726AA0
+constexpr uintptr_t kFn_ObjMgr_TestRay          = 0x326F40; // 0x00726F40
+constexpr uintptr_t kFn_ObjMgr_Query6C          = 0x327390; // 0x00727390
+constexpr uintptr_t kFn_ObjMgr_Query70          = 0x327560; // 0x00727560
+constexpr uintptr_t kFn_ObjMgr_Query74          = 0x327850; // 0x00727850
 // BinTreeCuller vtable & verified method RVAs (0x00920578)
 constexpr uintptr_t kVtable_BinTreeCuller       = 0x520578; // 0x00920578
 constexpr int       kSlot_BinTree_CreateObject  = 0x14 / 4; // 0x0072C550

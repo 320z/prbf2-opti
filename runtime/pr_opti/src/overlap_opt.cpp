@@ -182,6 +182,20 @@ using FnTerrainWorldBegin = void (__attribute__((thiscall)) *)(void*);
 using FnSoundUpdateDemo   = void (__attribute__((thiscall)) *)(void*, int, const Mat4*, const Vec3*, bool);
 using FnSoundUpdateLive   = void (__attribute__((thiscall)) *)(void*, int);
 
+// ObjectManager spatial-query vtable slots sharing non-thread-safe scratch std::vector at [this+0x60].
+// Verified in retail PRBF2.exe (vtable 0x009202E0): all 6 return integer/bool in EAX/AL (never ST0).
+using FnObjMgrQuery4  = uint32_t (__attribute__((thiscall)) *)(
+    void*, uint32_t, uint32_t, uint32_t, uint32_t);
+using FnObjMgrQuery5  = uint32_t (__attribute__((thiscall)) *)(
+    void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+using FnObjMgrQuery7  = uint32_t (__attribute__((thiscall)) *)(
+    void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+using FnObjMgrQuery9  = uint32_t (__attribute__((thiscall)) *)(
+    void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+using FnObjMgrQuery12 = uint32_t (__attribute__((thiscall)) *)(
+    void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+
 bool g_enabled = false;
 bool g_logEnabled = false;
 uint8_t* g_rendBase = nullptr;
@@ -206,12 +220,19 @@ bool g_terrainHooked = false;
 FnSoundUpdateDemo   g_origSoundUpdateDemo = nullptr;
 FnSoundUpdateLive   g_origSoundUpdateLive = nullptr;
 
+FnObjMgrQuery7      g_origObjMgrQuery3C = nullptr;
+FnObjMgrQuery4      g_origObjMgrQuery64 = nullptr;
+FnObjMgrQuery12     g_origObjMgrTestRay = nullptr;
+FnObjMgrQuery7      g_origObjMgrQuery6C = nullptr;
+FnObjMgrQuery9      g_origObjMgrQuery70 = nullptr;
+FnObjMgrQuery5      g_origObjMgrQuery74 = nullptr;
+
 struct PsmJobCtx {
     void* self;
     float dt;
 };
 PsmJobCtx g_psmJob{};
-bool g_psmInFlight = false;
+std::atomic<bool> g_psmInFlight{false};
 
 struct SoundJobCtx {
     bool valid = false;
@@ -224,7 +245,7 @@ struct SoundJobCtx {
 };
 SoundJobCtx g_pendingSound{};
 SoundJobCtx g_activeSound{};
-bool g_soundInFlight = false;
+std::atomic<bool> g_soundInFlight{false};
 
 uint64_t g_renderFrameSeq = 0;
 uint64_t g_lastSoundFrameSeq = 0;
@@ -246,6 +267,8 @@ uint64_t g_statSoundSync = 0;
 uint64_t g_statSoundJoinWaits = 0;
 uint64_t g_statSoundDrawBypass = 0;
 uint64_t g_statSoundDrawJoin = 0;
+std::atomic<uint64_t> g_statOmSoundJoins{0};
+std::atomic<uint64_t> g_statOmPsmJoins{0};
 int64_t  g_ticksSoundJoinWait = 0;
 int64_t  g_maxTicksSoundJoinWait = 0;
 std::atomic<uint32_t> g_usSoundWorker{0};
@@ -289,12 +312,12 @@ void runSoundJob(void* raw) {
     }
 }
 
-inline int64_t joinLaneIfNeeded(AsyncLane& lane, bool& inFlight, uint64_t& joinWaits,
+inline int64_t joinLaneIfNeeded(AsyncLane& lane, std::atomic<bool>& inFlight, uint64_t& joinWaits,
                                 int64_t& ticksWait, int64_t& maxTicksWait) {
-    if (!inFlight) return 0;
+    if (!inFlight.load(std::memory_order_acquire)) return 0;
     if (!lane.active() || lane.isSameThread()) return 0;
     if (!lane.isBusy()) {
-        inFlight = false;
+        inFlight.store(false, std::memory_order_release);
         return 0;
     }
     const int64_t t0 = qpcNow();
@@ -309,7 +332,7 @@ inline int64_t joinLaneIfNeeded(AsyncLane& lane, bool& inFlight, uint64_t& joinW
             if (dt > maxTicksWait) maxTicksWait = dt;
         }
     }
-    inFlight = false;
+    inFlight.store(false, std::memory_order_release);
     return dt;
 }
 
@@ -323,13 +346,75 @@ inline int64_t joinSoundIfNeeded() {
                             g_ticksSoundJoinWait, g_maxTicksSoundJoinWait);
 }
 
+// Centralized barrier for ObjectManager's non-thread-safe embedded scratch std::vector at [this+0x60].
+// Prevents any main-thread spatial query (LightManager::gatherLightsForSphere, RendDX9 height/LOS
+// probes, ParticleMgr, etc.) from racing with g_soundLane's BF2Audio occlusion raycasts or
+// g_psmLane's particle queries. Lane worker threads pass through in ~1ns via isSameThread().
+inline void guardObjectManagerScratch() noexcept {
+    if (__builtin_expect(g_soundInFlight.load(std::memory_order_acquire), 0)) {
+        if (!g_soundLane.isSameThread()) {
+            if (joinSoundIfNeeded() > 0 && g_logEnabled) {
+                g_statOmSoundJoins.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (__builtin_expect(g_psmInFlight.load(std::memory_order_acquire), 0)) {
+        if (!g_psmLane.isSameThread()) {
+            if (joinPsmIfNeeded() > 0 && g_logEnabled) {
+                g_statOmPsmJoins.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+    }
+}
+
+PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery3C(
+    void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
+    uint32_t a5, uint32_t a6, uint32_t a7) {
+    guardObjectManagerScratch();
+    return g_origObjMgrQuery3C(self, a1, a2, a3, a4, a5, a6, a7);
+}
+
+PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery64(
+    void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4) {
+    guardObjectManagerScratch();
+    return g_origObjMgrQuery64(self, a1, a2, a3, a4);
+}
+
+PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrTestRay(
+    void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
+    uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8,
+    uint32_t a9, uint32_t a10, uint32_t a11, uint32_t a12) {
+    guardObjectManagerScratch();
+    return g_origObjMgrTestRay(self, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12);
+}
+
+PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery6C(
+    void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
+    uint32_t a5, uint32_t a6, uint32_t a7) {
+    guardObjectManagerScratch();
+    return g_origObjMgrQuery6C(self, a1, a2, a3, a4, a5, a6, a7);
+}
+
+PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery70(
+    void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
+    uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8, uint32_t a9) {
+    guardObjectManagerScratch();
+    return g_origObjMgrQuery70(self, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+}
+
+PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookObjMgrQuery74(
+    void* self, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5) {
+    guardObjectManagerScratch();
+    return g_origObjMgrQuery74(self, a1, a2, a3, a4, a5);
+}
+
 void launchPendingSoundAsync() {
     if (!g_pendingSound.valid || g_stage2LaunchedThisFrame) return;
     joinSoundIfNeeded();
     g_activeSound = g_pendingSound;
     g_pendingSound.valid = false;
     g_stage2LaunchedThisFrame = true;
-    g_soundInFlight = true;
+    g_soundInFlight.store(true, std::memory_order_release);
     g_soundLane.submit(&runSoundJob, &g_activeSound);
     ++g_statSoundAsync;
 }
@@ -412,7 +497,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt)
     if (g_psmLane.active() && g_enqueueBarrierActive) {
         g_psmJob.self = self;
         g_psmJob.dt = dt;
-        g_psmInFlight = true;
+        g_psmInFlight.store(true, std::memory_order_release);
         g_psmLane.submit(&runPsmJob, &g_psmJob);
         ++g_statPsmAsync;
     } else {
@@ -615,10 +700,46 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
         }
     }
 
+    int objMgrOk = 0;
+    if (exeBase && (g_psmLane.active() || g_soundLane.active())) {
+        using namespace proffsets::exe;
+        auto* omVtbl = reinterpret_cast<void**>(exeBase + kVtable_ObjectManager);
+        if (patchVtableSlotRva(omVtbl, static_cast<size_t>(kSlot_ObjMgr_Query3C), exeBase, kFn_ObjMgr_Query3C,
+                               reinterpret_cast<const void*>(&hookObjMgrQuery3C), &orig, logFn, "ObjMgr::q3C")) {
+            g_origObjMgrQuery3C = reinterpret_cast<FnObjMgrQuery7>(orig);
+            ++objMgrOk;
+        }
+        if (patchVtableSlotRva(omVtbl, static_cast<size_t>(kSlot_ObjMgr_Query64), exeBase, kFn_ObjMgr_Query64,
+                               reinterpret_cast<const void*>(&hookObjMgrQuery64), &orig, logFn, "ObjMgr::q64")) {
+            g_origObjMgrQuery64 = reinterpret_cast<FnObjMgrQuery4>(orig);
+            ++objMgrOk;
+        }
+        if (patchVtableSlotRva(omVtbl, static_cast<size_t>(kSlot_ObjMgr_TestRay), exeBase, kFn_ObjMgr_TestRay,
+                               reinterpret_cast<const void*>(&hookObjMgrTestRay), &orig, logFn, "ObjMgr::testRay")) {
+            g_origObjMgrTestRay = reinterpret_cast<FnObjMgrQuery12>(orig);
+            ++objMgrOk;
+        }
+        if (patchVtableSlotRva(omVtbl, static_cast<size_t>(kSlot_ObjMgr_Query6C), exeBase, kFn_ObjMgr_Query6C,
+                               reinterpret_cast<const void*>(&hookObjMgrQuery6C), &orig, logFn, "ObjMgr::q6C")) {
+            g_origObjMgrQuery6C = reinterpret_cast<FnObjMgrQuery7>(orig);
+            ++objMgrOk;
+        }
+        if (patchVtableSlotRva(omVtbl, static_cast<size_t>(kSlot_ObjMgr_Query70), exeBase, kFn_ObjMgr_Query70,
+                               reinterpret_cast<const void*>(&hookObjMgrQuery70), &orig, logFn, "ObjMgr::q70")) {
+            g_origObjMgrQuery70 = reinterpret_cast<FnObjMgrQuery9>(orig);
+            ++objMgrOk;
+        }
+        if (patchVtableSlotRva(omVtbl, static_cast<size_t>(kSlot_ObjMgr_Query74), exeBase, kFn_ObjMgr_Query74,
+                               reinterpret_cast<const void*>(&hookObjMgrQuery74), &orig, logFn, "ObjMgr::q74")) {
+            g_origObjMgrQuery74 = reinterpret_cast<FnObjMgrQuery5>(orig);
+            ++objMgrOk;
+        }
+    }
+
     const int psmTarget = patchPsmGuards ? 8 : 2;
     g_enabled = (psmOk == psmTarget) || (soundOk == 2);
-    logFn("overlap hooks installed: psm=%d/%d (lane=%d) sound=%d/2 (lane=%d)",
-          psmOk, psmTarget, g_psmLane.active() ? 1 : 0, soundOk, g_soundLane.active() ? 1 : 0);
+    logFn("overlap hooks installed: psm=%d/%d (lane=%d) sound=%d/2 (lane=%d) objMgr=%d/6",
+          psmOk, psmTarget, g_psmLane.active() ? 1 : 0, soundOk, g_soundLane.active() ? 1 : 0, objMgrOk);
     return g_enabled;
 }
 
@@ -668,8 +789,8 @@ void shutdownOverlapHooks() {
     g_enabled = false;
     g_psmLane.stop();
     g_soundLane.stop();
-    g_psmInFlight = false;
-    g_soundInFlight = false;
+    g_psmInFlight.store(false, std::memory_order_release);
+    g_soundInFlight.store(false, std::memory_order_release);
     g_pendingSound = SoundJobCtx{};
 }
 
@@ -687,7 +808,8 @@ void logOverlapStats(LogFn logFn) {
     const double sndAvgWait   = g_statSoundJoinWaits
         ? (g_ticksSoundJoinWait * toMs / g_statSoundJoinWaits) : 0.0;
     logFn("overlap stats: psmAsync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu) "
-          "soundAsync=%llu sync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu drawBypass=%llu drawJoin=%llu)",
+          "soundAsync=%llu sync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu "
+          "drawBypass=%llu drawJoin=%llu omJoin[snd=%llu psm=%llu])",
           static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, psmMaxWorker,
           psmAvgWait, g_maxTicksPsmJoinWait * toMs,
           static_cast<unsigned long long>(g_statPsmJoinWaits),
@@ -697,7 +819,9 @@ void logOverlapStats(LogFn logFn) {
           sndAvgWait, g_maxTicksSoundJoinWait * toMs,
           static_cast<unsigned long long>(g_statSoundJoinWaits),
           static_cast<unsigned long long>(g_statSoundDrawBypass),
-          static_cast<unsigned long long>(g_statSoundDrawJoin));
+          static_cast<unsigned long long>(g_statSoundDrawJoin),
+          static_cast<unsigned long long>(g_statOmSoundJoins.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_statOmPsmJoins.load(std::memory_order_relaxed)));
 }
 
 } // namespace propti
