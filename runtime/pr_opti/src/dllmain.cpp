@@ -307,6 +307,7 @@ void notifyLevelReset() {
     resetSimCaches();
     resetFrameCaches();
     resetOverlapCaches();
+    resetLightManagerCaches();
     resetLoadOptSessionCaches();
     invalidateConsoleCache();
     invalidatePrefetchCdCache();
@@ -322,6 +323,7 @@ void notifyDeviceReset() {
     resetTerrainCaches();
     resetEnqueueCaches();
     resetHudOptCaches();
+    resetLightManagerCaches();
 }
 
 } // namespace propti

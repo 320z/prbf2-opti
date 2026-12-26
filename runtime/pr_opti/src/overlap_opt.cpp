@@ -181,6 +181,7 @@ using FnTerrainWorldBegin = void (__attribute__((thiscall)) *)(void*);
 
 using FnSoundUpdateDemo   = void (__attribute__((thiscall)) *)(void*, int, const Mat4*, const Vec3*, bool);
 using FnSoundUpdateLive   = void (__attribute__((thiscall)) *)(void*, int);
+using FnCalcRoomRatio     = float (__attribute__((thiscall)) *)(void*, const Vec3*);
 
 // ObjectManager spatial-query vtable slots sharing non-thread-safe scratch std::vector at [this+0x60].
 // Verified in retail PRBF2.exe (vtable 0x009202E0): all 6 return integer/bool in EAX/AL (never ST0).
@@ -219,6 +220,50 @@ bool g_terrainHooked = false;
 
 FnSoundUpdateDemo   g_origSoundUpdateDemo = nullptr;
 FnSoundUpdateLive   g_origSoundUpdateLive = nullptr;
+FnCalcRoomRatio     g_origCalcRoomRatio = nullptr;
+bool                g_roomRatioHooked = false;
+
+struct RoomRatioCache {
+    void* lastSelf = nullptr;
+    float lx = 0.0f;
+    float ly = 0.0f;
+    float lz = 0.0f;
+    float lastRatio = 0.0f;
+    uint32_t age = 0;
+    bool valid = false;
+};
+RoomRatioCache g_roomRatioCache{};
+uint64_t g_statRoomHit = 0;
+uint64_t g_statRoomMiss = 0;
+
+inline float calcRoomRatioCached(void* self, const Vec3* pos) {
+    if (!g_origCalcRoomRatio) return 0.0f;
+    if (!pos) return g_origCalcRoomRatio(self, pos);
+    if (g_roomRatioCache.valid && g_roomRatioCache.lastSelf == self && g_roomRatioCache.age < 8u) {
+        const float dx = pos->x - g_roomRatioCache.lx;
+        const float dy = pos->y - g_roomRatioCache.ly;
+        const float dz = pos->z - g_roomRatioCache.lz;
+        if (dx * dx + dy * dy + dz * dz < 0.25f) {
+            ++g_roomRatioCache.age;
+            if (g_logEnabled) ++g_statRoomHit;
+            return g_roomRatioCache.lastRatio;
+        }
+    }
+    const float r = g_origCalcRoomRatio(self, pos);
+    g_roomRatioCache.lastSelf = self;
+    g_roomRatioCache.lx = pos->x;
+    g_roomRatioCache.ly = pos->y;
+    g_roomRatioCache.lz = pos->z;
+    g_roomRatioCache.lastRatio = r;
+    g_roomRatioCache.age = 0;
+    g_roomRatioCache.valid = true;
+    if (g_logEnabled) ++g_statRoomMiss;
+    return r;
+}
+
+PR_HOOK_ALIGN float __attribute__((thiscall)) hookBfSoundCalcRoomRatio(void* self, const Vec3* listenerPos) {
+    return calcRoomRatioCached(self, listenerPos);
+}
 
 FnObjMgrQuery7      g_origObjMgrQuery3C = nullptr;
 FnObjMgrQuery4      g_origObjMgrQuery64 = nullptr;
@@ -348,8 +393,8 @@ inline int64_t joinSoundIfNeeded() {
 
 // Centralized barrier for ObjectManager's non-thread-safe embedded scratch std::vector at [this+0x60].
 // Prevents any main-thread spatial query (LightManager::gatherLightsForSphere, RendDX9 height/LOS
-// probes, ParticleMgr, etc.) from racing with g_soundLane's BF2Audio occlusion raycasts or
-// g_psmLane's particle queries. Lane worker threads pass through in ~1ns via isSameThread().
+// probes, ParticleMgr, etc.) from racing with g_soundLane's BF2Audio occlusion raycasts (PRBF2.exe
+// 0x007DF5F7) or g_psmLane's particle queries. Lane worker threads pass through via isSameThread().
 inline void guardObjectManagerScratch() noexcept {
     if (__builtin_expect(g_soundInFlight.load(std::memory_order_acquire), 0)) {
         if (!g_soundLane.isSameThread()) {
@@ -510,9 +555,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmOnPathDraw(void* self, bool 
     joinPsmIfNeeded();
     // Stage 2 (BfSound::update) only needs to complete before ParticleMgr::draw when
     // LightManager::visibleLights (+0x1D0) is non-empty. Retail gatherLightsForSphere
-    // (RendDX9+0x0F3FF0) verified to exit immediately when [mgr+0x1D4] == [mgr+0x1D8]
-    // with zero CollisionManager/ObjectManager+0x60 raycasts, and the rest of the
-    // PSM::onPathDraw call tree never touches ObjectManager+0x60.
+    // (RendDX9+0x0F3FF0) exits immediately when [mgr+0x1D4] == [mgr+0x1D8] with zero
+    // CollisionManager/ObjectManager+0x60 raycasts.
     bool needSoundJoin = true;
     if (g_rendBase) {
         const auto* mgr = *reinterpret_cast<const uint8_t* const*>(
@@ -627,6 +671,9 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_logFn = logFn;
     uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
+    g_roomRatioHooked = false;
+    g_origCalcRoomRatio = nullptr;
+    g_roomRatioCache = RoomRatioCache{};
 
     int psmOk = 0;
     using namespace proffsets::renddx9;
@@ -696,6 +743,14 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
             ++soundOk;
         }
         if (soundOk == 2) {
+            void* origRoom = nullptr;
+            if (patchRel32Call(exeBase + kCallSite_BF2Sound_CalcRoomRatio,
+                               reinterpret_cast<uintptr_t>(exeBase + kFn_BF2Sound_CalcRoomRatio),
+                               reinterpret_cast<const void*>(&hookBfSoundCalcRoomRatio),
+                               &origRoom, logFn, "BfSound::calcRoomRatio")) {
+                g_origCalcRoomRatio = reinterpret_cast<FnCalcRoomRatio>(origRoom);
+                g_roomRatioHooked = true;
+            }
             g_soundLane.start(THREAD_PRIORITY_NORMAL, 150u);
         }
     }
@@ -780,6 +835,7 @@ void resetOverlapCaches() {
     joinPsmIfNeeded();
     g_pendingSound.valid = false;
     joinSoundIfNeeded();
+    g_roomRatioCache = RoomRatioCache{};
     g_terrainHooked = false;
     g_hookedTerrainVtbl = nullptr;
     g_lastRejectedTerrainVtbl = nullptr;
@@ -809,7 +865,7 @@ void logOverlapStats(LogFn logFn) {
         ? (g_ticksSoundJoinWait * toMs / g_statSoundJoinWaits) : 0.0;
     logFn("overlap stats: psmAsync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu) "
           "soundAsync=%llu sync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms/w maxWait=%.2fms waits=%llu "
-          "drawBypass=%llu drawJoin=%llu omJoin[snd=%llu psm=%llu])",
+          "drawBypass=%llu drawJoin=%llu omJoin[snd=%llu psm=%llu] roomHook=%d(hit=%llu miss=%llu))",
           static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, psmMaxWorker,
           psmAvgWait, g_maxTicksPsmJoinWait * toMs,
           static_cast<unsigned long long>(g_statPsmJoinWaits),
@@ -821,7 +877,10 @@ void logOverlapStats(LogFn logFn) {
           static_cast<unsigned long long>(g_statSoundDrawBypass),
           static_cast<unsigned long long>(g_statSoundDrawJoin),
           static_cast<unsigned long long>(g_statOmSoundJoins.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_statOmPsmJoins.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_statOmPsmJoins.load(std::memory_order_relaxed)),
+          g_roomRatioHooked ? 1 : 0,
+          static_cast<unsigned long long>(g_statRoomHit),
+          static_cast<unsigned long long>(g_statRoomMiss));
 }
 
 } // namespace propti

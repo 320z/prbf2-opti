@@ -456,3 +456,35 @@ Measured on the regenerated `d0a907a` scene-aware hotzone cams (`--fps 60 --warm
 3. **`#2` Steady Cadence Jitter — 30Hz Simulation Tick (`+1.15–1.70 ms` every 33.3 ms):** Cut ~65% vs Retail (`+2.98–3.91 ms`); breaks down to `~1.0–1.16 ms/tick` (`updateObjects` `0.35–0.42 ms`, `predictRemote` `0.16–0.27 ms`, `PhysicsNodeMgr` `0.10–0.17 ms`, `stepWorld` `0.09–0.16 ms`, `receive` `0.10–0.13 ms`, `worldCollision` `0.03–0.15 ms`).
 4. **`#3` Secondary Micro-Spikes:** `RenderQueues::flushWithArg` (`+0.5–1.8 ms`, max `2.0–3.2 ms`), `RagDoll::update` (`11–27%` of `NoSim` variance on Grozny/Muttrah/Donbas, max `0.87–1.55 ms`), `ParticleMgr::draw` (`max 0.50–1.26 ms`), `ObjectMgr::updateObjects` (`max 1.5–2.0 ms`).
 
+---
+
+## 16. Avg FPS & Jitter Pass (`jp3_opt`) + OpenAL Soft A/B (`jp3_oal`) (`1920×1080` High, Locked Clocks)
+
+Targeted pass implementing only empirically justified, low-risk fixes from Section 15 (skipping zero-gain `leafog`/`trunkog` allowlisting, risky `drawWalkDefault` PS bytecode rewriting, and unsafe post-`Present` sound overlap):
+
+1. **Fixed 20-year-old DICE `UndergrowthSystem::render` light-sphere radius bug (`RendDX9+0x14A65B`, `light_mgr_opt.cpp`):** `BoundingBox::recalculate` (`0x101C6570`) stores the **origin-based** radius (`250–1,500 m`) at `[aabb+0x18]` (`[ebp-0xD8]`) and the **center-based** radius (`~10 m`) at `[aabb+0x1C]` (`[ebp-0xD4]`). Retail passed `[ebp-0xD8]` into `LightManager::gatherLightsForSphere(cellCenter, radius, ...)`, forcing 100% of visible grass cells to overlap every point light and run `ObjectManager::testRay` (blocking on `g_soundLane`). Patching `0x28 → 0x2C` restored true cell-radius testing.
+2. **100% lossless per-frame cached `LightManager::visibleLights` bounding-sphere pre-filter (`light_mgr_opt.cpp`):** Eliminated `80,218 / 90,766` (`88.4%`) `gatherLightsForSphere` calls and `2,306 / 8,652` (`26.7%`) `gatherLightsForGeometry` calls on `assault_on_grozny` (preserving exact `out`-clearing semantics and lifecycle resets).
+3. **Fixed `RagDoll::update` phase-lock herd spikes (`anim_lod_opt.cpp`):** Fixed `g_ragFrameCounter` underflow (`0 → 1024u`) that clamped 90% of sleeping corpses to `lastFrame = 0`, staggered both awake (`stride > 1`) and sleeping corpses on first sight, capped `maxClientMs` to `[0.15, 0.35] ms`, and added a hard per-frame cap of `2` sleeping `RagDoll::update` calls (`prevAge < stride * 4`).
+4. **Main-thread `BfSound::calcRoomRatio` spatial cache (`overlap_opt.cpp`):** Hooked `0x007DEB5E → 0x007DEE40` (`89%` hit rate: `946 hit / 120 miss`), while retaining safe `g_soundLane` barriers because disassembly + self-healing verification proved `BF2Audio.dll` legitimately calls `PRBF2.exe+0x3DF5F7` (`SoundRayCallback` → `ObjectManager::testRay`).
+5. **Vehicle-seated passenger `visDist` throttling (`object_drawer_opt.cpp`):** Throttled `rej == 3` non-local seated soldiers at `>= 60 / 110 / 150 m` (`stride 2 / 3 / 4`).
+
+### Results (`jp_opt_* → jp3_opt_* → jp3_oal_*`, clean of one-shot `t=27.5s` Wine `.reg` flush)
+
+| Map | Build | Avg FPS | 1% Low | 0.1% Low *(Raw)* | p99 (ms) | Max Clean | `>6.94` / `>8.33 ms` | CPU / GPU (ms) | `UG` avg (ms) | `RagDoll` max (ms) | `OM` max (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`omaha_beach`** | `jp_opt` | 221.9 | 140.5 | 97.3 *(95.0)* | 7.12 | 11.18 | 19 / 7 | 2.56 / 1.93 | 0.10 | 0.92 | 2.02 |
+| | `jp3_opt` | 220.8 | **151.0** (+7.5%) | **104.6** *(97.6)* | **6.62** | 10.88 | 14 / 5 | 2.61 / 1.96 | 0.10 | **0.49** (-47%) | 1.47 |
+| | **`jp3_oal` *(+OpenAL Soft)*** | **230.1** (+3.7%) | **166.9** (+18.8%) | **115.1** *(107.8)* | **5.99** (-15.9%) | **9.37** | **12 / 4** | 2.58 / 1.93 | 0.10 | **0.56** | **1.00** |
+| **`fallujah_west`** | `jp_opt` | 227.5 | 162.4 | 114.6 *(105.4)* | 6.16 | 10.54 | 4 / 4 | 2.73 / 2.19 | 0.05 | 1.23 | 1.50 |
+| | **`jp3_opt`** | **229.5** (+0.9%) | **164.3** (+1.2%) | **144.0** *(110.6)* | **6.09** | 11.21 | **3 / 2** | **2.71 / 2.18** | 0.05 | **0.61** (-50%) | **1.22** |
+| **`assault_on_grozny`** | `jp_opt` | 184.1 | 117.5 | 99.5 *(95.8)* | 8.51 | 10.71 | 153 / 22 | 3.71 / 2.81 | 0.67 | 1.55 | 1.73 |
+| | `jp3_opt` | **200.9** (+9.1%) | **124.0** (+5.5%) | **104.2** *(99.8)* | **8.07** | **10.10** | **95 / 12** | **3.28 / 2.40** | **0.29** (-57%) | **0.70** (-55%) | **1.18** |
+| | **`jp3_oal` *(+OpenAL Soft)*** | **204.5** (+11.1%) | **137.2** (+16.8%) | **118.8** *(108.6)* | **7.29** (-14.3%) | **10.38** | **26 / 4** (-83%) | **3.22 / 2.32** | **0.18** (-74%) | **0.85** | **1.03** |
+| **`muttrah_city_2`** | `jp_opt` | 251.6 | 168.2 | 131.9 *(123.9)* | 5.95 | 8.72 | 4 / 1 | 2.30 / 1.96 | 0.04 | 1.53 | 1.70 |
+| | **`jp3_opt`** | 249.0 | 167.6 | **138.3** *(126.7)* | 5.97 | **8.12** | **3 / 0** | 2.32 / 1.94 | 0.04 | **0.74** (-52%) | 1.73 |
+| **`donbas`** | `jp_opt` | 237.9 | 168.5 | 136.0 *(102.6)* | 5.94 | 10.16 | 4 / 2 | 2.62 / 2.18 | 0.06 | 0.87 | 0.78 |
+| | **`jp3_opt`** | 233.7 | 161.3 | 134.5 *(121.2)* | 6.20 | **9.97** | 7 / **1** | 2.66 / 2.20 | 0.06 | **0.59** (-32%) | 0.95 |
+
+*Key takeaway:* Combining `jp3_opt` with OpenAL Soft (`BF2OpenAL.dll` 1.25.2) eliminated the last remaining perceptible 144 Hz micro-jitter map (`assault_on_grozny` `>6.94 ms` frames **`153 → 26`, -83%**, `>8.33 ms` **`22 → 4`, -82%**, `soundAsync` waits **`415 → 278`**, `wait/w` **`0.88 → 0.53 ms`**; `omaha_beach` `soundAsync` waits **`274 → 88`, -68%**, `1% Low` **`+18.8%`**, `p99` **`7.12 → 5.99 ms`**). Visual parity verified clean on `jp3_opt_grozny/shot_jp3_opt_grozny_f84614_00.bmp`.
+
+

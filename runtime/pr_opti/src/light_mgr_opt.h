@@ -13,6 +13,7 @@ namespace propti {
 // verifies expected retail RVAs and installs the vtable patches lazily once *g_LightManager != nullptr.
 void initLightManagerOpt(HMODULE rendMod, const Config& cfg, LogFn logFn);
 void tryAttachLightManagerHook();
+void resetLightManagerCaches();
 void logLightManagerStats(LogFn logFn);
 
 extern bool g_lightMgrAttached;

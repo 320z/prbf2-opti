@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "object_drawer_opt.h"
 #include "pr_math_sse.h"
 #include "pr_offsets.h"
 #include "pr_patch.h"
@@ -47,6 +48,7 @@ bool g_sphereAttached = false;
 bool g_gatherAttached = false;
 bool g_shadowAttached = false;
 bool g_shadowIOAttached = false;
+bool g_ugRadFixed = false;
 LogFn g_logFn = nullptr;
 FnGatherLightsForSphere g_origGatherSphere = nullptr;
 FnGatherLightsForGeometry g_origGather = nullptr;
@@ -55,11 +57,93 @@ FnSampleShadowMap g_origSampleShadowIO = nullptr;
 
 bool g_logEnabled = false;
 uint64_t g_statSphereFastSkips = 0;
+uint64_t g_statSpherePrefilterSkips = 0;
 uint64_t g_statSphereFullCalls = 0;
 uint64_t g_statFastSkips = 0;
+uint64_t g_statGeomPrefilterSkips = 0;
 uint64_t g_statFullCalls = 0;
 alignas(64) std::atomic<uint32_t> g_statSampleShadowCalls{0};
 alignas(64) std::atomic<uint32_t> g_statSampleShadowIOCalls{0};
+
+// 100% lossless per-frame cached bounding-sphere pre-filter over LightManager::visibleLights.
+// Avoids allocating temp vectors, sorting, and running ObjectManager::testRay when zero visible
+// lights even overlap the queried sphere/geometry bounding sphere.
+constexpr size_t kMaxCachedVisLights = 64u;
+struct CachedVisLight {
+    float x;
+    float y;
+    float z;
+    float radius;
+};
+CachedVisLight g_visLightCache[kMaxCachedVisLights]{};
+size_t g_cacheCount = 0u;
+uint32_t g_cacheVisFrame = 0xFFFFFFFFu;
+void* const* g_cacheFirst = nullptr;
+void* const* g_cacheLast = nullptr;
+void* g_cacheFirstLight = nullptr;
+void* g_cacheLastLight = nullptr;
+
+inline bool refreshVisLightCache(const VC71Vector<void*>* visLights) {
+    if (!visLights || !visLights->first || visLights->last <= visLights->first) return false;
+    const size_t count = static_cast<size_t>(visLights->last - visLights->first);
+    if (count == 0u || count > kMaxCachedVisLights) return false;
+
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+    uint32_t visFrame = 0u;
+    objectDrawerGetLastCamera(cx, cy, cz, visFrame);
+    void* const firstLight = visLights->first[0];
+    void* const lastLight = visLights->first[count - 1u];
+
+    if (g_cacheCount == count &&
+        g_cacheVisFrame == visFrame &&
+        g_cacheFirst == visLights->first &&
+        g_cacheLast == visLights->last &&
+        g_cacheFirstLight == firstLight &&
+        g_cacheLastLight == lastLight) {
+        return true;
+    }
+
+    using FnGetFloat = float (__attribute__((thiscall)) *)(void*);
+    using FnGetVec3Ptr = const Vec3* (__attribute__((thiscall)) *)(void*);
+    for (size_t i = 0u; i < count; ++i) {
+        void* light = visLights->first[i];
+        if (!light) return false;
+        void** vtbl = *reinterpret_cast<void***>(light);
+        if (!vtbl) return false;
+        const float r = reinterpret_cast<FnGetFloat>(vtbl[0x90 / 4])(light);
+        const Vec3* p = reinterpret_cast<FnGetVec3Ptr>(vtbl[0x68 / 4])(light);
+        if (!p || !std::isfinite(r) || r < 0.0f ||
+            !std::isfinite(p->x) || !std::isfinite(p->y) || !std::isfinite(p->z)) {
+            return false;
+        }
+        g_visLightCache[i] = CachedVisLight{p->x, p->y, p->z, r};
+    }
+
+    g_cacheCount = count;
+    g_cacheVisFrame = visFrame;
+    g_cacheFirst = visLights->first;
+    g_cacheLast = visLights->last;
+    g_cacheFirstLight = firstLight;
+    g_cacheLastLight = lastLight;
+    return true;
+}
+
+inline bool anyCachedLightOverlapsSphere(float px, float py, float pz, float radius) noexcept {
+    if (!(radius >= 0.0f) || !std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) {
+        return true; // fall back conservatively on NaN/negative radius
+    }
+    for (size_t i = 0u; i < g_cacheCount; ++i) {
+        const CachedVisLight& L = g_visLightCache[i];
+        const float dx = px - L.x;
+        const float dy = py - L.y;
+        const float dz = pz - L.z;
+        const float sumR = L.radius + radius;
+        if (dx * dx + dy * dy + dz * dz <= sumR * sumR) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static_assert(
     proffsets::renddx9::kSlot_LightMgr_SampleShadowIO ==
@@ -199,6 +283,20 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGatherLightsForGeometry(
         if (g_logEnabled) ++g_statFastSkips;
         return;
     }
+    if (geometry && refreshVisLightCache(visLights)) {
+        void** gvtbl = *reinterpret_cast<void***>(geometry);
+        if (gvtbl) {
+            using FnGetMat = const float* (__attribute__((thiscall)) *)(void*);
+            using FnGetRad = float (__attribute__((thiscall)) *)(void*);
+            const float* mat = reinterpret_cast<FnGetMat>(gvtbl[0x48 / 4])(geometry);
+            const float r = reinterpret_cast<FnGetRad>(gvtbl[0x44 / 4])(geometry);
+            if (mat && std::isfinite(r) && !anyCachedLightOverlapsSphere(mat[12], mat[13], mat[14], r)) {
+                if (out) out->last = out->first;
+                if (g_logEnabled) ++g_statGeomPrefilterSkips;
+                return;
+            }
+        }
+    }
     if (g_logEnabled) ++g_statFullCalls;
     g_origGather(self, geometry, out, maxLights, required, forbidden, occlusionTest);
 }
@@ -223,6 +321,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGatherLightsForSphere(
                 static_cast<const uint8_t*>(self) + proffsets::renddx9::kLightMgr_VisibleLightsOff);
             if (visLights->first == visLights->last) {
                 if (g_logEnabled) ++g_statSphereFastSkips;
+                return;
+            }
+            if (pos && std::isfinite(radius) && refreshVisLightCache(visLights) &&
+                !anyCachedLightOverlapsSphere(pos[0], pos[1], pos[2], radius)) {
+                if (g_logEnabled) ++g_statSpherePrefilterSkips;
                 return;
             }
         }
@@ -269,7 +372,23 @@ void initLightManagerOpt(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_gatherAttached = false;
     g_shadowAttached = false;
     g_shadowIOAttached = false;
+    g_ugRadFixed = false;
     g_logFn = logFn;
+    if (g_enabled) {
+        // Fix retail DICE bug in UndergrowthSystem::render (RendDX9+0x14A65B):
+        // BoundingBox::recalculate stores origin-based radius (250-1500m) at [aabb+0x18] ([ebp-0xD8])
+        // and center-based radius (~10m) at [aabb+0x1C] ([ebp-0xD4]). Passing origin radius forces
+        // every visible grass cell to overlap every point light and run ObjectManager::testRay.
+        static const uint8_t kUgRadExpected[6]    = {0x8B, 0x8D, 0x28, 0xFF, 0xFF, 0xFF};
+        static const uint8_t kUgRadReplacement[6] = {0x8B, 0x8D, 0x2C, 0xFF, 0xFF, 0xFF};
+        g_ugRadFixed = patchBytes(g_rendBase + proffsets::renddx9::kPatch_Undergrowth_LightRadius,
+                                  kUgRadExpected, kUgRadReplacement, sizeof(kUgRadExpected),
+                                  logFn, "Undergrowth::lightSphereRadius");
+        if (g_ugRadFixed && logFn) {
+            logFn("LightManager: patched Undergrowth light sphere radius [ebp-0xd8]->[ebp-0xd4] at %p",
+                  g_rendBase + proffsets::renddx9::kPatch_Undergrowth_LightRadius);
+        }
+    }
 }
 
 void tryAttachLightManagerHook() {
@@ -347,19 +466,30 @@ void tryAttachLightManagerHook() {
     }
 }
 
+void resetLightManagerCaches() {
+    g_cacheCount = 0u;
+    g_cacheVisFrame = 0xFFFFFFFFu;
+    g_cacheFirst = nullptr;
+    g_cacheLast = nullptr;
+    g_cacheFirstLight = nullptr;
+    g_cacheLastLight = nullptr;
+}
+
 void logLightManagerStats(LogFn logFn) {
     if (!logFn) return;
     const uint32_t sampleShadow = g_statSampleShadowCalls.load(std::memory_order_relaxed);
     const uint32_t sampleShadowIO = g_statSampleShadowIOCalls.load(std::memory_order_relaxed);
-    if (g_statSphereFastSkips == 0 && g_statSphereFullCalls == 0 &&
-        g_statFastSkips == 0 && g_statFullCalls == 0 &&
+    if (g_statSphereFastSkips == 0 && g_statSpherePrefilterSkips == 0 && g_statSphereFullCalls == 0 &&
+        g_statFastSkips == 0 && g_statGeomPrefilterSkips == 0 && g_statFullCalls == 0 &&
         sampleShadow == 0u && sampleShadowIO == 0u) {
         return;
     }
-    logFn("LightManager stats: fastSkips=%llu fullCalls=%llu sphereSkips=%llu sphereFull=%llu sampleShadow=%u sampleShadowIO=%u",
+    logFn("LightManager stats: fastSkips=%llu geomPrefSkips=%llu fullCalls=%llu sphereSkips=%llu spherePrefSkips=%llu sphereFull=%llu sampleShadow=%u sampleShadowIO=%u",
           static_cast<unsigned long long>(g_statFastSkips),
+          static_cast<unsigned long long>(g_statGeomPrefilterSkips),
           static_cast<unsigned long long>(g_statFullCalls),
           static_cast<unsigned long long>(g_statSphereFastSkips),
+          static_cast<unsigned long long>(g_statSpherePrefilterSkips),
           static_cast<unsigned long long>(g_statSphereFullCalls),
           sampleShadow,
           sampleShadowIO);

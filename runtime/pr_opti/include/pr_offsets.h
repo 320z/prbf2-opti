@@ -169,6 +169,8 @@ constexpr uintptr_t kFn_Player_HasGasImmunity   = 0x0FEF90; // 0x004FEF90
 constexpr uintptr_t kFn_BF2Sound_Open           = 0x3DE290; // 0x007DE290 (slot 19, +0x4C, BfSound::open)
 constexpr uintptr_t kFn_BF2Sound_UpdateDemo     = 0x3DEAE0; // 0x007DEAE0 (slot 5, +0x14, 4-arg)
 constexpr uintptr_t kFn_BF2Sound_UpdateLive     = 0x3DE9A0; // 0x007DE9A0 (slot 6, +0x18, 1-arg)
+constexpr uintptr_t kCallSite_BF2Sound_CalcRoomRatio = 0x3DEB5E; // 0x007DEB5E call 0x007DEE40 inside updateDemo
+constexpr uintptr_t kFn_BF2Sound_CalcRoomRatio  = 0x3DEE40; // 0x007DEE40 float __thiscall(const Vec3*)
 constexpr uintptr_t kFn_ObjMgr_GetFromGrid      = 0x3267E0; // 0x007267E0 (slot 16, +0x40)
 constexpr uintptr_t kFn_ObjMgr_GetNoCollFromGrid = 0x326810; // 0x00726810 (slot 19, +0x4C)
 constexpr uintptr_t kFn_PtrVec_Resize           = 0x05B820; // 0x0045B820
@@ -641,6 +643,7 @@ constexpr int kSlot_LightMgr_GatherForGeometry     = 0x20 / 4;
 
 constexpr int kSlot_Undergrowth_Render          = 0x20 / 4;
 constexpr int kSlot_Undergrowth_Update          = 0x24 / 4;
+constexpr uintptr_t kPatch_Undergrowth_LightRadius = 0x14A65B; // mov ecx,[ebp-0xd8] -> [ebp-0xd4] (aabb+0x18 origin rad -> +0x1c center rad)
 
 constexpr int kSlot_LightMgr_Update             = 0x10 / 4;
 constexpr int kSlot_LightMgr_ShadowMaps         = 0x19C / 4;

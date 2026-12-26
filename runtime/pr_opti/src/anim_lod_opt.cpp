@@ -136,7 +136,7 @@ FnRagDollApplySkel g_fnRagDollApplySkel = nullptr;
 float**            g_ragClientMaxMsPtr = nullptr;
 float**            g_ragDtPtr = nullptr;
 std::vector<RagSortEntry> g_ragSortBuf;
-uint32_t g_ragFrameCounter = 0;
+uint32_t g_ragFrameCounter = 1024u;
 bool g_ragUseTsc = false;
 double g_ragTscPerMs = 0.0;
 
@@ -340,14 +340,16 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
                   [](const RagSortEntry& a, const RagSortEntry& b) { return a.key < b.key; });
     }
 
-    const float rawMaxMs = (g_ragClientMaxMsPtr && *g_ragClientMaxMsPtr) ? **g_ragClientMaxMsPtr : 1.0f;
-    const float maxClientMs = (rawMaxMs > 0.15f) ? rawMaxMs : 0.15f;
+    const float rawMaxMs = (g_ragClientMaxMsPtr && *g_ragClientMaxMsPtr) ? **g_ragClientMaxMsPtr : 0.35f;
+    const float maxClientMs = std::clamp(rawMaxMs, 0.15f, 0.35f);
+    const uint64_t nowStartTs = sortFromViewer ? (g_ragUseTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow())) : 0u;
     const uint64_t deadline = sortFromViewer
         ? (g_ragUseTsc
-            ? (rdtscNow() + static_cast<uint64_t>(static_cast<double>(maxClientMs) * g_ragTscPerMs))
-            : static_cast<uint64_t>(qpcNow() + static_cast<int64_t>(static_cast<double>(maxClientMs) * g_qpcFreqMs)))
+            ? (nowStartTs + static_cast<uint64_t>(static_cast<double>(maxClientMs) * g_ragTscPerMs))
+            : (nowStartTs + static_cast<uint64_t>(static_cast<double>(maxClientMs) * g_qpcFreqMs)))
         : 0u;
     int awakeSeen = 0;
+    int sleepRunThisFrame = 0;
 
     for (const RagSortEntry& e : g_ragSortBuf) {
         uint8_t* rag = e.rag;
@@ -388,14 +390,24 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
             slot.rag = rag;
             slot.lastFrame = frame;
         } else {
+            const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(rag) >> 6) % stride);
             if (slot.rag != rag || frame < slot.lastFrame) {
                 slot.rag = rag;
-                slot.lastFrame = frame;
                 slot.accumDt = 0.0f;
+                const uint32_t rem = (frame + stride - phase) % stride;
+                if (rem != 0u) {
+                    // Seed corpses staggered across [0..stride-1] on first sight
+                    // so existing herds never phase-lock. Safe: frame >= 1025 > stride (<= 30).
+                    slot.lastFrame = frame - rem;
+                    slot.accumDt = dt;
+                    if (awake) ++g_statRagSkipAwake;
+                    else ++g_statRagSkipSleep;
+                    continue;
+                }
+                slot.lastFrame = frame;
             } else {
                 const uint32_t age = frame - slot.lastFrame;
-                const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(rag) >> 6) % stride);
-                if (age >= stride || (age >= stride - 1u && (frame % stride) == phase)) {
+                if (age >= stride) {
                     effDt = slot.accumDt + dt;
                     slot.lastFrame = frame;
                     slot.accumDt = 0.0f;
@@ -410,9 +422,15 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
 
         int32_t mode = useFastMode2 ? 2 : ((awakeSeen > 2) ? 1 : 0);
         const uint64_t nowTs = g_ragUseTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
+        if (!awake && sleepRunThisFrame >= 2 && wasSameRag && prevAge < stride * 4u) {
+            slot.accumDt = effDt;
+            slot.lastFrame = prevLastFrame;
+            ++g_statRagSkipSleep;
+            continue;
+        }
         if (static_cast<int64_t>(nowTs - deadline) > 0) {
             if (wasSameRag) {
-                if (!awake && prevAge < stride * 2u) {
+                if (!awake && prevAge < stride * 4u) {
                     slot.accumDt = effDt;
                     slot.lastFrame = prevLastFrame;
                     ++g_statRagSkipSleep;
@@ -446,6 +464,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
         } else {
             if (effDt > 0.5f) effDt = 0.5f;
             ++g_statRagRunSleep;
+            ++sleepRunThisFrame;
         }
 
         *reinterpret_cast<int32_t*>(rag + 0x58) = mode;
@@ -456,6 +475,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
 void resetAnimLodCaches() {
     g_soldierFrameAnimCache.reset();
     g_ragThrottleCache.reset();
+    g_ragFrameCounter = 1024u;
     g_soldFrameAnimCachedVisFrame = 0xFFFFFFFFu;
     g_soldFrameAnimLocalSoldier = nullptr;
 }
