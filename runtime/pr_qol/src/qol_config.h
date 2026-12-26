@@ -18,17 +18,17 @@ struct QolConfig {
     bool fixDroppedTaps = true;      // preserve sub-33ms mouse clicks and key taps at 30Hz sim ticks
     bool fixJoystickFreeze = true;   // prevent infinite DIERR_INPUTLOST Acquire loop in GameControllerDevice::update
 
-    // Phase 2: Network compensation & socket/interpolation polish
-    bool netInterpFix = true;
-    bool forceLanRate = true;
+    // Phase 2: Network compensation & socket/interpolation polish (opt-in; off by default pending live MP testing)
+    bool netInterpFix = false;
+    bool forceLanRate = false;
     int interpMs = 100;              // 0 = preserve Usersettings.con GSInterpolationTime; else clamped [50, 200]
     int extrapMs = 200;              // 0 = preserve retail m_extrapolationTime; else clamped [50, 1200]
-    bool netSocketTuning = true;     // SO_RCVBUF=512KB, SO_SNDBUF=256KB, SIO_UDP_CONNRESET=FALSE
+    bool netSocketTuning = false;    // SO_RCVBUF=512KB, SO_SNDBUF=256KB, SIO_UDP_CONNRESET=FALSE
     bool netQosPriority = false;     // opt-in Windows qWave QoS / WMM AudioVideo flow prioritization on UDP socket
-    bool fixRemoteSoldierInterp = true;    // shortest-arc yaw, look smoothing, floor-sink fix & ring-underflow tail clamp
-    bool fixRemoteTurretInterp = true;     // fix RotationalBundleNetworkable::predict off-by-one extrap + 360-deg wrap
-    bool fixRemoteVehicleInterp = true;    // SimpleObjectNetworkable::predict ring-underflow clamp, rot extrap, vel guard & settle
-    bool fixRemoteProjectileInterp = true; // GenericProjectileNetworkable::predict ring-underflow clamp, bracket & vel guard
+    bool fixRemoteSoldierInterp = false;    // shortest-arc yaw, look smoothing, floor-sink fix & ring-underflow tail clamp
+    bool fixRemoteTurretInterp = false;     // fix RotationalBundleNetworkable::predict off-by-one extrap + 360-deg wrap
+    bool fixRemoteVehicleInterp = false;    // SimpleObjectNetworkable::predict ring-underflow clamp, rot extrap, vel guard & settle
+    bool fixRemoteProjectileInterp = false; // GenericProjectileNetworkable::predict ring-underflow clamp, bracket & vel guard
 
     // Phase 3: Frame pacer & display latency
     bool framePacer = true;

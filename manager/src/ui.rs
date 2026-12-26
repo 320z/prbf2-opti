@@ -2600,7 +2600,7 @@ impl ManagerApp {
                     ui,
                     ACCENT_AMBER,
                     "Network Compensation, Socket & Remote Interpolation",
-                    Some("Stabilizes interpolation timing, UDP socket buffers, and remote player/turret movement."),
+                    Some("Opt-in (off by default pending live multiplayer testing). Stabilizes interpolation timing, UDP socket buffers, and remote player/turret/vehicle/projectile movement."),
                     |ui| {
                         changed |= setting_toggle(
                             ui,

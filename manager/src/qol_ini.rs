@@ -104,16 +104,16 @@ impl PrQolConfig {
             fix_axis_quantization: true,
             fix_dropped_taps: true,
             fix_joystick_freeze: true,
-            net_interp_fix: true,
-            force_lan_rate: true,
+            net_interp_fix: false,
+            force_lan_rate: false,
             interp_ms: 100,
             extrap_ms: 200,
-            net_socket_tuning: true,
+            net_socket_tuning: false,
             net_qos_priority: false,
-            fix_remote_soldier_interp: true,
-            fix_remote_turret_interp: true,
-            fix_remote_vehicle_interp: true,
-            fix_remote_projectile_interp: true,
+            fix_remote_soldier_interp: false,
+            fix_remote_turret_interp: false,
+            fix_remote_vehicle_interp: false,
+            fix_remote_projectile_interp: false,
             frame_pacer: true,
             pacer_mode: 0,
             fps_cap_game: 0,
@@ -161,7 +161,13 @@ impl PrQolConfig {
         let mut c = Self::recommended();
         c.raw_input = false;
         c.net_interp_fix = false;
+        c.force_lan_rate = false;
+        c.net_socket_tuning = false;
         c.net_qos_priority = false;
+        c.fix_remote_soldier_interp = false;
+        c.fix_remote_turret_interp = false;
+        c.fix_remote_vehicle_interp = false;
+        c.fix_remote_projectile_interp = false;
         c.frame_pacer = false;
         c.pacer_mode = 0;
         c.render_ahead_limit = 0;
@@ -635,12 +641,14 @@ mod tests {
         cfg.render_ahead_limit = 1;
         cfg.fix_dropped_taps = false;
         cfg.fix_axis_quantization = false;
-        cfg.net_socket_tuning = false;
+        cfg.net_interp_fix = true;
+        cfg.force_lan_rate = true;
+        cfg.net_socket_tuning = true;
         cfg.net_qos_priority = true;
-        cfg.fix_remote_soldier_interp = false;
-        cfg.fix_remote_turret_interp = false;
-        cfg.fix_remote_vehicle_interp = false;
-        cfg.fix_remote_projectile_interp = false;
+        cfg.fix_remote_soldier_interp = true;
+        cfg.fix_remote_turret_interp = true;
+        cfg.fix_remote_vehicle_interp = true;
+        cfg.fix_remote_projectile_interp = true;
         cfg.fix_interp_time_precision = false;
         cfg.fix_frame_interp_guards = false;
         cfg.fix_joystick_freeze = false;
@@ -679,5 +687,19 @@ mod tests {
         assert_eq!(preserve.interp_ms, 0);
         assert_eq!(preserve.extrap_ms, 0);
         assert_eq!(preserve.pacer_mode, 2);
+    }
+
+    #[test]
+    fn qol_network_options_default_off() {
+        for cfg in [PrQolConfig::recommended(), PrQolConfig::bugfixes_only()] {
+            assert!(!cfg.net_interp_fix);
+            assert!(!cfg.force_lan_rate);
+            assert!(!cfg.net_socket_tuning);
+            assert!(!cfg.net_qos_priority);
+            assert!(!cfg.fix_remote_soldier_interp);
+            assert!(!cfg.fix_remote_turret_interp);
+            assert!(!cfg.fix_remote_vehicle_interp);
+            assert!(!cfg.fix_remote_projectile_interp);
+        }
     }
 }
