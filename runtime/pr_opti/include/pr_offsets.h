@@ -576,6 +576,40 @@ constexpr uintptr_t kGlobal_RaShaderConstants   = 0x23DDBC;
 constexpr uintptr_t kGlobal_StateManager        = 0x23B984;
 constexpr uintptr_t kFn_StateManagerPreDraw     = 0x026CB0;
 
+// RendDX9 internal struct offsets used by ra_shader_opt / ra_instancing
+constexpr uintptr_t kEffMgr_ActiveEffectOff        = 0xA0;
+constexpr uintptr_t kStateMgr_TexSlotsBaseOff      = 0x1204;
+constexpr uintptr_t kStateMgr_TexSlotStride        = 16;
+constexpr uintptr_t kStateMgr_TexSlotPtrOff        = 0x04;
+constexpr uintptr_t kStateMgr_CurVDeclOff          = 0x1E78;
+constexpr uintptr_t kStateMgr_DirtyVDeclOff        = 0x1E7C;
+constexpr uintptr_t kStateMgr_CurVsOff             = 0x1E80;
+constexpr uintptr_t kStateMgr_DirtyVsOff           = 0x1E84;
+constexpr uintptr_t kStateMgr_CurPsOff             = 0x1E88;
+constexpr int       kSlot_StateMgr_SetRenderState  = 0x1C / 4; // ID3DXEffectStateManager (__stdcall)
+
+constexpr uintptr_t kRenderQueue_ProfilerOff        = 0x10;
+constexpr uintptr_t kRenderQueue_EntriesOff         = 0x278;
+constexpr uintptr_t kRenderQueue_EnabledOff         = 0x288;
+constexpr uintptr_t kRenderQueue_TransparentPassOff = 0x2A8;
+constexpr uintptr_t kRenderQueue_SharedKeyOff       = 0x2AC;
+
+constexpr uintptr_t kRqEntry_ShaderOff              = 0x138;
+constexpr uintptr_t kRqEntry_KeyOff                 = 0x13C;
+constexpr uintptr_t kRaShader_QueueProfilerOff      = 0x154;
+constexpr uintptr_t kObjParams_DistanceOff          = 0x220;
+constexpr uintptr_t kEngineTex_BaseTexOff           = 0x08;
+constexpr uintptr_t kParamBytes_FirstOff            = 0x08;
+constexpr uintptr_t kParamBytes_LastOff             = 0x0C;
+
+constexpr int       kSlot_Mat_ApplyStreams          = 0x04 / 4;
+constexpr int       kSlot_Mat_NumVertices           = 0x08 / 4;
+constexpr int       kSlot_Mat_PrimitiveCount        = 0x10 / 4;
+constexpr int       kSlot_Mat_PrimType              = 0x14 / 4;
+constexpr int       kSlot_Mat_BaseVertex            = 0x18 / 4;
+constexpr int       kSlot_Mat_MinIndex              = 0x1C / 4;
+constexpr int       kSlot_Mat_StartIndexBase        = 0x20 / 4;
+
 constexpr uintptr_t kFn_RaShader_BeginPass      = 0x04B6D0;
 constexpr uintptr_t kFn_RaShader_EndPass        = 0x04B700;
 constexpr uintptr_t kFn_RaShader_Begin          = 0x04BC00; // slot 2 (+0x08)

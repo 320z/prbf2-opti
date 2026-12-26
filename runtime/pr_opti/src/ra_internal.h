@@ -1,0 +1,585 @@
+#pragma once
+
+#include <d3d9.h>
+#include <d3dx9effect.h>
+#include <emmintrin.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "pr_offsets.h"
+#include "pr_vc71.h"
+#include "ra_instancing.h"
+#include "ra_shader_opt.h"
+#include "timing.h"
+
+namespace propti::ra {
+
+static_assert(sizeof(void*) == 4, "pr_opti targets 32-bit x86 (i686) retail PRBF2.exe");
+
+// ---------------------------------------------------------------------------
+// Retail RendDX9.dll RaShader & RenderQueueEntry ABI structs
+// ---------------------------------------------------------------------------
+
+struct RaBoundParameterRaw {
+    D3DXHANDLE handle;         // +0x00
+    D3DXPARAMETER_DESC desc;   // +0x04 (44 bytes; desc.Name is at +0x04)
+    int32_t offset;            // +0x30 registry index
+    uint8_t nameStr[28];       // +0x34 VC7.1 std::string
+};
+static_assert(sizeof(RaBoundParameterRaw) == 0x50, "RaBoundParameter must be 80 bytes");
+static_assert(offsetof(RaBoundParameterRaw, offset) == 0x30, "RaBoundParameter::offset at +0x30");
+
+struct RaShaderRaw {
+    void* vptr;                                        // +0x000
+    void* queue;                                       // +0x004
+    VC71Vector<RaBoundParameterRaw> instanceParams[5]; // +0x008..+0x057
+    VC71Vector<RaBoundParameterRaw> globalParams[5];   // +0x058..+0x0A7
+    VC71Vector<RaBoundParameterRaw> templateParams[5]; // +0x0A8..+0x0F7
+    uint8_t pad0F8[0x20];                              // +0x0F8..+0x117
+    VC71String name;                                   // +0x118..+0x133
+    uint8_t pad134[0x18];                              // +0x134..+0x14B
+    IDirect3DDevice9* device;                          // +0x14C
+    uint8_t pad150[0x14];                              // +0x150..+0x163
+    D3DXHANDLE activeTechnique;                        // +0x164
+    D3DXHANDLE defaultTechnique;                       // +0x168
+    ID3DXEffect* effect;                               // +0x16C
+};
+static_assert(offsetof(RaShaderRaw, instanceParams) == 0x008, "instanceParams offset");
+static_assert(offsetof(RaShaderRaw, templateParams) == 0x0A8, "templateParams offset");
+static_assert(offsetof(RaShaderRaw, name) == 0x118, "name offset");
+static_assert(offsetof(RaShaderRaw, device) == 0x14C, "device offset");
+static_assert(offsetof(RaShaderRaw, activeTechnique) == 0x164, "activeTechnique offset");
+static_assert(offsetof(RaShaderRaw, effect) == 0x16C, "effect offset");
+
+struct ParamBlockHeader {
+    void* vptr;
+    const VC71Vector<int32_t>* registry;
+};
+
+struct RenderQueueEntryRaw {
+    void* material;                // +0x000
+    void* materialParameters;      // +0x004
+    uint8_t lighting[0xFC];        // +0x008..+0x103 (RaLightingParameters)
+    VC71Vector<uint8_t> clipPlanes;// +0x104..+0x113 (lighting.tail0FC)
+    uint32_t tail10C;              // +0x114
+    void* objectParameters;        // +0x118
+    uint8_t lightArray[0x1C];      // +0x11C (RaLightArrayParameters)
+};
+static_assert(offsetof(RenderQueueEntryRaw, materialParameters) == 0x004, "materialParameters offset");
+static_assert(offsetof(RenderQueueEntryRaw, clipPlanes) == 0x104, "clipPlanes offset");
+static_assert(offsetof(RenderQueueEntryRaw, objectParameters) == 0x118, "objectParameters offset");
+static_assert(offsetof(RenderQueueEntryRaw, lightArray) == 0x11C, "lightArray offset");
+
+// ---------------------------------------------------------------------------
+// Direct-binding ops (hot 32B DirectOp + cold parallel DirectOpMeta)
+// ---------------------------------------------------------------------------
+
+enum class HolderKind : uint8_t {
+    Unknown = 0,
+    Vec4,
+    Vec3,
+    Vec2,
+    Float,
+    FloatSplat,
+    Int,
+    Bool,
+    Mat4,
+    FusedMat4Pair,
+    MatrixPointerArray,
+    Bytes,
+    Texture,
+    EngineTexture,
+    LightRecordPtr,
+    RenderStateBool,
+    RenderStateInt,
+    EffectFallback
+};
+
+struct DirectOp {
+    uint8_t    blockIdx;     // +0x00: 0=material, 1=object, 2=constants, 3=lighting, 4=lightArray
+    HolderKind kind;         // +0x01
+    uint8_t    vsTranspose;  // +0x02: 1 if D3DXPC_MATRIX_COLUMNS in VS
+    uint8_t    psTranspose;  // +0x03: 1 if D3DXPC_MATRIX_COLUMNS in PS
+    uint32_t   byteOffset;   // +0x04: offset of holder inside block (+4 is payload)
+    int16_t    vsReg;        // +0x08: -1 if not bound in VS
+    uint16_t   vsCount;      // +0x0A
+    int16_t    psReg;        // +0x0C: -1 if not bound in PS
+    uint16_t   psCount;      // +0x0E
+    union {                  // +0x10..+0x1B (12 bytes; disjoint by HolderKind)
+        struct {
+            uint32_t byteOffset2;
+            int16_t  psReg2;
+            uint16_t psCount2;
+            uint8_t  blockIdx2;
+            uint8_t  vsTranspose2;
+            uint8_t  vsCount2;
+            uint8_t  psTranspose2;
+        } fused;
+        struct {
+            uint8_t vsRegsPerMat;
+            uint8_t psRegsPerMat;
+        } bone;
+        struct {
+            uint8_t rsSlot;      // 0..3
+            uint8_t rsD3dState;  // D3DRS_* enum value (14, 15, 24, 27)
+        } rs;
+        int16_t  samplerStage;   // -1 if not a texture
+        uint8_t  dedupTag;       // 1..11
+        uint32_t raw[3];
+    } u;
+    uint32_t   metaIdx;      // +0x1C: index into parallel DirectOpMeta vector
+};
+static_assert(sizeof(DirectOp) == 32, "DirectOp must be 32 bytes");
+static_assert(alignof(DirectOp) == 4, "DirectOp alignment must be 4 bytes");
+
+struct DirectOpMeta {
+    D3DXHANDLE fallbackHandle = nullptr; // used only when kind == EffectFallback
+    char debugName[48]{};                // bounded copy of bp.desc.Name for telemetry / InstProbe
+};
+
+// ---------------------------------------------------------------------------
+// Instancing plan & batching types
+// ---------------------------------------------------------------------------
+
+enum class InstPackKind : uint8_t {
+    Mat4T4,       // SSE transpose4x4 -> 4 float4s
+    Mat4T3,       // SSE transpose4x3 -> 3 float4s
+    Mat4Raw4,     // 4 float4s copy
+    Mat4Raw3,     // 3 float4s copy
+    Mat4RowT,     // single transposed column rowIdx -> 1 float4
+    Mat4RowRaw,   // single raw row rowIdx -> 1 float4
+    Vec4,         // 16B copy -> 1 float4
+    FloatSplat,   // {f, f, f, f} -> 1 float4
+    LightPos,     // {f[0], f[1], f[2], 0} -> 1 float4
+    LightDir,     // {f[3], f[4], f[5], 0} -> 1 float4
+    LightColor    // {f[6], f[7], f[8], f[9]} -> 1 float4
+};
+
+struct InstPackStep {
+    InstPackKind kind;
+    uint8_t blockIdx;
+    uint8_t rowIdx;       // for Mat4Row*
+    uint16_t dstFloats;   // float offset into per-instance record
+    uint32_t byteOffset;  // holder offset inside block (+4 is payload)
+};
+
+struct InstVsRegSource {
+    uint16_t vsReg = 0;
+    InstPackKind kind = InstPackKind::Vec4;
+    uint8_t blockIdx = 0;
+    uint8_t rowIdx = 0;
+    uint8_t transpose = 0;
+    uint8_t matCount = 0; // total rows (3 or 4) for Mat4 coalescing
+    uint32_t byteOffset = 0;
+};
+
+struct InstStmWorldPsFixup {
+    bool active = false;
+    uint8_t worldBlockIdx = 0;
+    uint8_t worldPsTranspose = 1;
+    int16_t worldPsReg = -1;
+    uint16_t worldPsCount = 0;
+    uint32_t worldByteOffset = 0;
+    uint8_t lightsBlockIdx = 0;
+    int16_t lightsPsReg = -1;
+    uint16_t lightsPsCount = 0;
+    uint32_t lightsByteOffset = 0;
+};
+
+struct InstSortEntry {
+    uint64_t key;
+    uint32_t origIdx;
+    RenderQueueEntryRaw* e;
+};
+
+struct InstBucketRange {
+    uint32_t start = 0;
+    uint32_t count = 0;
+    bool eligible = false;
+};
+
+struct PassPlan {
+    RaShaderRaw* shader = nullptr;
+    ID3DXEffect* effect = nullptr;
+    bool canBypass = false;
+    std::vector<DirectOp> templateFallbackOps;
+    std::vector<DirectOpMeta> templateFallbackMetas;
+    std::vector<DirectOp> instanceFallbackOps;
+    std::vector<DirectOpMeta> instanceFallbackMetas;
+    std::vector<DirectOp> directTemplateOps;
+    std::vector<DirectOpMeta> directTemplateMetas;
+    std::vector<DirectOp> directConstOps;
+    std::vector<DirectOpMeta> directConstMetas;
+    bool hasTemplateBytesOp = false;
+    bool hasConstBytesOp = false;
+    bool instanceFallbackOnlyRs = false;
+    // Hardware instancing plan (Phase 1F)
+    bool instEligible = false;
+    bool instIsLeaf = false;
+    std::vector<InstVsRegSource> instVsSources;
+    std::vector<DirectOp> instBatchSharedOps;
+    InstStmWorldPsFixup instStmPsFixup;
+    mutable InstancedVsProgram instProg;
+    mutable std::vector<InstPackStep> instPackSteps;
+#ifdef PR_OPTI_WITH_INST_PROBE
+    std::string shaderName;
+    uint32_t vsVersion = 0;
+    uint32_t psVersion = 0;
+    std::string instOpSummary;
+#endif
+};
+
+struct CachedMaterialDip {
+    void* material = nullptr;
+    int primitiveCount = 0;
+    int startIndexBase = 0;
+    int numVertices = 0;
+    int minIndex = 0;
+    int baseVertex = 0;
+    int primType = 0;
+};
+
+struct MaterialDipParams {
+    int primitiveCount;
+    int startIndexBase;
+    int numVertices;
+    int minIndex;
+    int baseVertex;
+    D3DPRIMITIVETYPE primType;
+};
+
+struct MatBucket {
+    void* material;
+    uint32_t head;
+    uint32_t tail;
+};
+
+// ---------------------------------------------------------------------------
+// Function pointer typedefs
+// ---------------------------------------------------------------------------
+
+using FnBegin           = uint32_t (__attribute__((thiscall)) *)(RaShaderRaw*, RenderQueueEntryRaw*);
+using FnEnd             = void (__attribute__((thiscall)) *)(RaShaderRaw*);
+using FnApplyInstance   = void (__attribute__((thiscall)) *)(RaShaderRaw*, RenderQueueEntryRaw*);
+using FnApplyTemplate   = void (__attribute__((thiscall)) *)(RaShaderRaw*, RenderQueueEntryRaw*);
+using FnDraw            = void (__attribute__((thiscall)) *)(RaShaderRaw*, RenderQueueEntryRaw*);
+using FnBeginPass       = void (__attribute__((thiscall)) *)(RaShaderRaw*, uint32_t);
+using FnEndPass         = void (__attribute__((thiscall)) *)(RaShaderRaw*);
+using FnStateMgrPreDraw = void (__attribute__((thiscall)) *)(void*);
+using FnDrawWalkNear    = void (__attribute__((thiscall)) *)(void*);
+using FnDrawWalkDefault = void (__attribute__((thiscall)) *)(void*);
+using FnApplyStreams    = uint8_t (__attribute__((thiscall)) *)(void*, void*);
+
+// ---------------------------------------------------------------------------
+// Shared constants & helpers
+// ---------------------------------------------------------------------------
+
+inline constexpr uint8_t kLightFloats[6] = {0, 3, 6, 10, 14, 15};
+
+inline uint64_t makePlanKey(const RaShaderRaw* self, D3DXHANDLE tech) noexcept {
+    return (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self)) << 32) |
+           static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tech));
+}
+
+inline uint8_t* getGlobalConstBlock(void** constPtr) noexcept {
+    return constPtr ? static_cast<uint8_t*>(*constPtr) : nullptr;
+}
+
+inline void transpose4x4(const float src[16], float dst[16]) noexcept {
+    __m128 r0 = _mm_loadu_ps(src + 0);
+    __m128 r1 = _mm_loadu_ps(src + 4);
+    __m128 r2 = _mm_loadu_ps(src + 8);
+    __m128 r3 = _mm_loadu_ps(src + 12);
+    _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+    _mm_storeu_ps(dst + 0, r0);
+    _mm_storeu_ps(dst + 4, r1);
+    _mm_storeu_ps(dst + 8, r2);
+    _mm_storeu_ps(dst + 12, r3);
+}
+
+inline void transpose4x3(const float src[16], float dst[12]) noexcept {
+    __m128 r0 = _mm_loadu_ps(src + 0);
+    __m128 r1 = _mm_loadu_ps(src + 4);
+    __m128 r2 = _mm_loadu_ps(src + 8);
+    __m128 r3 = _mm_loadu_ps(src + 12);
+    _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+    _mm_storeu_ps(dst + 0, r0);
+    _mm_storeu_ps(dst + 4, r1);
+    _mm_storeu_ps(dst + 8, r2);
+}
+
+inline void transpose4x4Aligned(const float src[16], float dst[16]) noexcept {
+    __m128 r0 = _mm_loadu_ps(src + 0);
+    __m128 r1 = _mm_loadu_ps(src + 4);
+    __m128 r2 = _mm_loadu_ps(src + 8);
+    __m128 r3 = _mm_loadu_ps(src + 12);
+    _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+    _mm_store_ps(dst + 0, r0);
+    _mm_store_ps(dst + 4, r1);
+    _mm_store_ps(dst + 8, r2);
+    _mm_store_ps(dst + 12, r3);
+}
+
+inline void transpose4x3Aligned(const float src[16], float dst[12]) noexcept {
+    __m128 r0 = _mm_loadu_ps(src + 0);
+    __m128 r1 = _mm_loadu_ps(src + 4);
+    __m128 r2 = _mm_loadu_ps(src + 8);
+    __m128 r3 = _mm_loadu_ps(src + 12);
+    _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+    _mm_store_ps(dst + 0, r0);
+    _mm_store_ps(dst + 4, r1);
+    _mm_store_ps(dst + 8, r2);
+}
+
+inline void copyMat4Regs(float* dst, const float* src, uint32_t cnt) noexcept {
+    _mm_store_ps(dst + 0, _mm_loadu_ps(src + 0));
+    if (cnt >= 2u) _mm_store_ps(dst + 4, _mm_loadu_ps(src + 4));
+    if (cnt >= 3u) _mm_store_ps(dst + 8, _mm_loadu_ps(src + 8));
+    if (cnt >= 4u) _mm_store_ps(dst + 12, _mm_loadu_ps(src + 12));
+}
+
+inline bool fetchMaterialDip(void* material, void** matVtbl, MaterialDipParams& out) {
+    using IntSlotFn = int (__attribute__((thiscall)) *)(void*);
+    using namespace proffsets::renddx9;
+    out.primitiveCount = reinterpret_cast<IntSlotFn>(matVtbl[kSlot_Mat_PrimitiveCount])(material);
+    if (out.primitiveCount <= 0) {
+        out.primitiveCount = 0;
+        return false;
+    }
+    out.startIndexBase = reinterpret_cast<IntSlotFn>(matVtbl[kSlot_Mat_StartIndexBase])(material);
+    out.numVertices    = reinterpret_cast<IntSlotFn>(matVtbl[kSlot_Mat_NumVertices])(material);
+    out.minIndex       = reinterpret_cast<IntSlotFn>(matVtbl[kSlot_Mat_MinIndex])(material);
+    out.baseVertex     = reinterpret_cast<IntSlotFn>(matVtbl[kSlot_Mat_BaseVertex])(material);
+    out.primType       = static_cast<D3DPRIMITIVETYPE>(
+        reinterpret_cast<IntSlotFn>(matVtbl[kSlot_Mat_PrimType])(material));
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Shared mutable state (defined in ra_shader_opt.cpp)
+// ---------------------------------------------------------------------------
+
+extern void** g_raShaderConstantsPtr;
+extern void** g_stateManagerPtr;
+extern void** g_effectManagerPtr;
+extern FnStateMgrPreDraw g_stateMgrPreDraw;
+extern FnBeginPass g_raBeginPass;
+extern FnEndPass g_raEndPass;
+extern FnDrawWalkNear g_origDrawWalkNear;
+extern FnDrawWalkDefault g_origDrawWalkDefault;
+extern bool g_profileEnabled;
+
+extern FnBegin g_origBegin;
+extern FnEnd g_origEnd;
+extern FnApplyInstance g_origApplyInstance;
+extern FnApplyTemplate g_origApplyTemplate;
+extern FnDraw g_origDraw;
+
+// Holder vtable pointers (resolved against RendDX9 base)
+extern void* g_vtVec4;
+extern void* g_vtTexture;
+extern void* g_vtFloat;
+extern void* g_vtVec3;
+extern void* g_vtVec2;
+extern void* g_vtInt;
+extern void* g_vtEngineTexture;
+extern void* g_vtBool;
+extern void* g_vtFloatSplat;
+extern void* g_vtMatrixPointerArray;
+extern void* g_vtMat4;
+extern void* g_vtBytes;
+extern void* g_vtLightRecordPtr;
+
+extern std::unordered_map<uint64_t, PassPlan> g_planCache;
+extern const PassPlan* g_activePlan;
+extern RaShaderRaw* g_pendingShader;
+
+// Per-pass direct & dedup caches (reset on begin/end)
+extern IDirect3DBaseTexture9* g_lastTex[16];
+extern uint32_t g_lastTexValidMask;
+extern uint32_t g_directTexTouchedMask;
+
+extern bool g_effectDirty;
+extern bool g_materialStateDirty;
+extern bool g_templateDirectDirty;
+extern bool g_inWalkNearBucket;
+extern CachedMaterialDip g_cachedMat;
+
+extern uint32_t g_dedupVal[12][4];
+extern uint16_t g_dedupValidMask;
+extern float g_lastDirectLights[15];
+extern uint8_t g_lastDirectLightsRegs;
+
+extern DWORD g_lastRsVal[4];
+extern bool g_lastRsValid[4];
+
+// Telemetry
+extern uint64_t g_statPlansCompiled;
+extern uint64_t g_statPlansBypassed;
+extern uint64_t g_statPlansFallback;
+extern uint64_t g_statPlansStm;
+extern uint64_t g_statBypassTemplate;
+extern uint64_t g_statBypassInstance;
+extern uint64_t g_statConstWrites;
+extern uint64_t g_statConstSkipped;
+extern uint64_t g_statTexWrites;
+extern uint64_t g_statTexSkipped;
+extern uint64_t g_statEffectFallbackOps;
+extern uint64_t g_statDeadParamsSkipped;
+extern uint64_t g_statCommitSkipped;
+extern uint64_t g_statPreDrawSkipped;
+extern uint64_t g_statCommitRun;
+extern uint64_t g_statWalkNearCalls;
+extern uint64_t g_statWalkNearEntries;
+extern uint64_t g_statWalkNearGroups;
+extern int64_t  g_ticksWalkNear;
+extern uint64_t g_statWalkDefCalls;
+extern uint64_t g_statWalkDefEntries;
+extern uint64_t g_statWalkDefShaderSwitches;
+extern uint64_t g_statWalkDefTmplSkipped;
+extern int64_t  g_ticksWalkDef;
+extern std::unordered_map<std::string, uint64_t> g_fallbackNameCounts;
+extern std::vector<std::string> g_compiledPlanSummary;
+
+// Instancing state (defined in ra_instancing.cpp)
+extern bool g_optInstancing;
+extern bool g_instCapsChecked;
+extern bool g_instCapsOk;
+extern InstDeclCache g_instDeclCache;
+extern InstanceBufferRing g_instVbRing;
+extern uint64_t g_statInstShadersBuilt;
+extern uint64_t g_statInstShadersFailed;
+extern uint64_t g_statInstBatches;
+extern uint64_t g_statInstInstances;
+extern uint64_t g_statInstDrawsSaved;
+extern uint64_t g_statInstFallbacks;
+
+// Walk-near bucket vector (defined in ra_shader_opt.cpp)
+extern std::vector<MatBucket> g_walkNearBuckets;
+
+inline int64_t qpcNowRa() noexcept {
+    return g_profileEnabled ? qpcNow() : 0;
+}
+
+inline void resetDirectCachesAfterPreDraw() noexcept {
+    g_lastTexValidMask = 0;
+    g_dedupValidMask = 0;
+    g_lastDirectLightsRegs = 0;
+    g_templateDirectDirty = true;
+}
+
+inline void resetAllPassCaches() noexcept {
+    resetDirectCachesAfterPreDraw();
+    g_lastRsValid[0] = g_lastRsValid[1] = g_lastRsValid[2] = g_lastRsValid[3] = false;
+    g_directTexTouchedMask = 0;
+    g_effectDirty = false;
+    g_materialStateDirty = true;
+    g_templateDirectDirty = true;
+}
+
+// ---------------------------------------------------------------------------
+// Cross-TU internal functions
+// ---------------------------------------------------------------------------
+
+// ra_direct_ops.cpp
+[[gnu::noinline]] void applyClipPlanesSlow(IDirect3DDevice9* dev, const RenderQueueEntryRaw* e);
+
+inline void applyClipPlanes(IDirect3DDevice9* dev, const RenderQueueEntryRaw* e) {
+    if (__builtin_expect(e->clipPlanes.first != e->clipPlanes.last, 0)) {
+        applyClipPlanesSlow(dev, e);
+    }
+}
+
+void executeDirectOps(IDirect3DDevice9* dev,
+                      ID3DXEffect* effect,
+                      RenderQueueEntryRaw* entry,
+                      const DirectOp* ops,
+                      uint32_t opCount,
+                      const DirectOpMeta* metas,
+                      uint8_t* globalConstBlk,
+                      bool hasBytesOp = false);
+
+bool flushPreDrawApply(void* sm, ID3DXEffect* eff);
+
+// ra_ctab_plan.cpp
+const PassPlan* getOrCompilePlan(RaShaderRaw* self, RenderQueueEntryRaw* entry);
+[[gnu::noinline]] bool ensureInstancedProgram(const PassPlan* plan,
+                                              IDirect3DDevice9* dev,
+                                              IDirect3DVertexShader9* origVs);
+
+// ra_shader_opt.cpp helpers (used by ra_instancing.cpp on rare ineligible buckets)
+void emitNonInstancedDirectLoop(IDirect3DDevice9* dev,
+                                ID3DXEffect* eff,
+                                const PassPlan* plan,
+                                const MaterialDipParams& dip,
+                                RenderQueueEntryRaw** items,
+                                const uint32_t* nextArr,
+                                uint32_t headIdx,
+                                uint8_t* globalConstBlk);
+
+void emitVirtualFallbackLoop(RaShaderRaw* shader,
+                             void** shVtbl,
+                             RenderQueueEntryRaw** items,
+                             const uint32_t* nextArr,
+                             uint32_t headIdx);
+
+// ra_instancing.cpp
+bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
+                                 RenderQueueEntryRaw** items,
+                                 const uint32_t* nextArr,
+                                 uint32_t count,
+                                 uint32_t numBuckets,
+                                 uint8_t* globalConstBlk,
+                                 bool& outBucket0PreApplied,
+                                 const PassPlan*& outCallPlan,
+                                 IDirect3DVertexShader9*& outCallOrigVs,
+                                 uint32_t& outCallVbBaseOffset);
+
+uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
+                                  RenderQueueEntryRaw** items,
+                                  const uint32_t* nextArr,
+                                  uint32_t numBuckets,
+                                  const PassPlan* callPlan,
+                                  IDirect3DVertexShader9* callOrigVs,
+                                  uint32_t callVbBaseOffset,
+                                  uint8_t* globalConstBlk);
+
+// ---------------------------------------------------------------------------
+// Opt-in InstProbe (compiled out completely unless PR_OPTI_WITH_INST_PROBE)
+// ---------------------------------------------------------------------------
+
+#ifdef PR_OPTI_WITH_INST_PROBE
+void initInstProbe();
+bool isInstProbeEnabled() noexcept;
+void populatePlanProbeSummary(PassPlan& plan,
+                              const std::string& shaderName,
+                              uint32_t vsVer,
+                              uint32_t psVer);
+void probeAnalyzeWalkNearBucket(const PassPlan* plan,
+                                IDirect3DDevice9* dev,
+                                RenderQueueEntryRaw** items,
+                                const uint32_t* nextArr,
+                                uint32_t headIdx,
+                                int primCount);
+void probeAnalyzeWalkDefaultRun(const PassPlan* plan,
+                                IDirect3DDevice9* dev,
+                                RenderQueueEntryRaw* const* runPtr,
+                                uint32_t runLen);
+void logInstProbeStats(LogFn logFn);
+#else
+inline void initInstProbe() {}
+inline bool isInstProbeEnabled() noexcept { return false; }
+inline void populatePlanProbeSummary(PassPlan&, const std::string&, uint32_t, uint32_t) {}
+inline void probeAnalyzeWalkNearBucket(const PassPlan*, IDirect3DDevice9*,
+                                       RenderQueueEntryRaw**, const uint32_t*,
+                                       uint32_t, int) {}
+inline void probeAnalyzeWalkDefaultRun(const PassPlan*, IDirect3DDevice9*,
+                                       RenderQueueEntryRaw* const*, uint32_t) {}
+inline void logInstProbeStats(LogFn) {}
+#endif
+
+} // namespace propti::ra

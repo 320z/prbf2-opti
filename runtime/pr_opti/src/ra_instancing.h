@@ -55,6 +55,12 @@ struct InstDeclCache {
     };
     std::vector<Entry> entries;
 
+    // 1-slot MRU cache (cleared in releaseAll())
+    IDirect3DVertexDeclaration9* lastOrigDecl = nullptr;
+    IDirect3DVertexShader9* lastInstVs = nullptr;
+    IDirect3DVertexDeclaration9* lastInstDecl = nullptr;
+    uint8_t lastInstStream = 0;
+
     IDirect3DVertexDeclaration9* getOrCreate(IDirect3DDevice9* dev,
                                              IDirect3DVertexDeclaration9* origDecl,
                                              const InstancedVsProgram& prog,
