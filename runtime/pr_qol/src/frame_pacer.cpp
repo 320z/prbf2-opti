@@ -918,6 +918,19 @@ void installFramePacer(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& c
         }
     }
 
+    // Sync opt-in frame-interpolator guard toggle into pr_opti.dll if loaded, so pr_opti stays
+    // 100% vanilla retail when pr_qol is absent or fix_frame_interp_guards = 0.
+    bool optiBridgeSynced = false;
+    if (HMODULE optMod = GetModuleHandleA("pr_opti.dll")) {
+        using FnPrOptiSetGuards = void(WINAPI*)(int);
+        auto fnSet = reinterpret_cast<FnPrOptiSetGuards>(
+            reinterpret_cast<void*>(GetProcAddress(optMod, "PrOpti_SetFrameInterpGuards")));
+        if (fnSet) {
+            fnSet(cfg.fixFrameInterpGuards ? 1 : 0);
+            optiBridgeSynced = true;
+        }
+    }
+
     if (exeBase && cfg.fixFrameInterpGuards) {
         // Assign helper pointers BEFORE activating detours
         g_fnExeOpNew      = reinterpret_cast<FnExeOpNew>(exeBase + proffsets::exe::kFn_Exe_OpNew);
@@ -945,8 +958,8 @@ void installFramePacer(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& c
                                        reinterpret_cast<void**>(&g_origInterpObj));
 
         if (logFn) {
-            logFn("fix_frame_interp_guards: snapshotObject=%d(%p) interpolateObject=%d(%p)",
-                  snapTramp ? 1 : 0, snapTarget, objTramp ? 1 : 0, objTarget);
+            logFn("fix_frame_interp_guards: snapshotObject=%d(%p) interpolateObject=%d(%p) pr_opti_bridge=%d",
+                  snapTramp ? 1 : 0, snapTarget, objTramp ? 1 : 0, objTarget, optiBridgeSynced ? 1 : 0);
         }
     }
 }

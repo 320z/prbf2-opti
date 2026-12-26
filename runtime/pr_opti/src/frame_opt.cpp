@@ -284,6 +284,9 @@ uint64_t g_statInterpTransOnly = 0;
 uint64_t g_statInterpFullSlerp = 0;
 uint64_t g_statInterp3dTeleports = 0;
 uint64_t g_statInterpFastVertSaved = 0;
+// Default false: pr_opti stays 100% vanilla retail unless pr_qol explicitly opts in
+// via PrOpti_SetFrameInterpGuards(1) when fix_frame_interp_guards = 1.
+std::atomic<bool> g_frameOptInterpGuards{false};
 
 struct TmplRotCacheEntry {
     void* tmpl = nullptr;
@@ -360,18 +363,27 @@ void __attribute__((thiscall)) hookFrameInterpObject(FrameInterpRaw* self, void*
         if (eligible) {
             const Mat4* previous = *reinterpret_cast<const Mat4* const*>(cb + 0x08);
             if (previous) {
-                const float dx = currentTransform->m[12] - previous->m[12];
-                const float dy = currentTransform->m[13] - previous->m[13];
-                const float dz = currentTransform->m[14] - previous->m[14];
-                const int32_t clampedTicks = (self && self->ticks > 1) ? (self->ticks < 4 ? self->ticks : 4) : 1;
-                const float maxDist = 25.0f * static_cast<float>(clampedTicks);
-                const float distSq = dx * dx + dy * dy + dz * dz;
-                const bool pass3d = std::isfinite(distSq) && distSq < maxDist * maxDist;
-                const bool passOldY = std::fabs(dy) < 4.0f;
-                if (!pass3d) {
-                    if (passOldY) ++g_statInterp3dTeleports;
+                bool passGuard = false;
+                if (g_frameOptInterpGuards.load(std::memory_order_relaxed)) {
+                    const float dx = currentTransform->m[12] - previous->m[12];
+                    const float dy = currentTransform->m[13] - previous->m[13];
+                    const float dz = currentTransform->m[14] - previous->m[14];
+                    const int32_t clampedTicks = (self && self->ticks > 1) ? (self->ticks < 4 ? self->ticks : 4) : 1;
+                    const float maxDist = 25.0f * static_cast<float>(clampedTicks);
+                    const float distSq = dx * dx + dy * dy + dz * dz;
+                    const bool pass3d = std::isfinite(distSq) && distSq < maxDist * maxDist;
+                    const bool passOldY = std::fabs(dy) < 4.0f;
+                    if (!pass3d) {
+                        if (passOldY) ++g_statInterp3dTeleports;
+                    } else {
+                        if (!passOldY) ++g_statInterpFastVertSaved;
+                        passGuard = true;
+                    }
                 } else {
-                    if (!passOldY) ++g_statInterpFastVertSaved;
+                    passGuard = (std::fabs(currentTransform->m[13] - previous->m[13]) < 4.0f);
+                }
+
+                if (passGuard) {
                     ++g_statInterpVisited;
                     if (std::memcmp(previous, currentTransform, sizeof(Mat4)) == 0) {
                         // Stationary between sim ticks: A -> A interpolation is an exact identity no-op,
@@ -2148,6 +2160,10 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
     logFn("frame_opt hooks installed: %d/2 (gasClouds + geomStreamTick), interpObj=%d/4, skelExec=%d/1, spritePrep=%d/2, soldAnim=%d/1, ragUpd=%d/1",
           ok, okInterp, okSkel, okSprite, okSoldAnim, okRag);
     return (ok + okInterp + okSkel + okSprite + okSoldAnim + okRag) > 0;
+}
+
+void setFrameOptInterpGuards(bool enabled) {
+    g_frameOptInterpGuards.store(enabled, std::memory_order_release);
 }
 
 void resetFrameCaches() {

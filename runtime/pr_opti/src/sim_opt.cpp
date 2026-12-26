@@ -1,6 +1,7 @@
 #include "sim_opt.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <emmintrin.h>
@@ -921,6 +922,9 @@ uint64_t g_statFiNodes = 0;
 uint64_t g_statFiSnapshots = 0;
 uint64_t g_statFiParentSoldiers = 0;
 int64_t  g_ticksFiTotal = 0;
+// Default false: pr_opti stays 100% vanilla retail unless pr_qol explicitly opts in
+// via PrOpti_SetFrameInterpGuards(1) when fix_frame_interp_guards = 1.
+std::atomic<bool> g_simFrameInterpGuards{false};
 
 inline const TmplRotCacheEntry& lookupTmplRot(void* tmpl) {
     const uint32_t idx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tmpl)) >> 4) & 255u;
@@ -956,7 +960,9 @@ void snapshotObjectFast(void* object) {
 
     const uint32_t cidCam = g_cidCamPtr ? *g_cidCamPtr : 0;
     const uint32_t cidFreeCam = g_cidFreeCamPtr ? *g_cidFreeCamPtr : 0;
-    const uint32_t cidSoldier = g_cidSoldierPtr ? *g_cidSoldierPtr : 0;
+    const uint32_t cidSoldier = g_simFrameInterpGuards.load(std::memory_order_relaxed)
+        ? (g_cidSoldierPtr ? *g_cidSoldierPtr : 0)
+        : 0;
 
     for (void* cur = object; cur != nullptr; ) {
         ++g_statFiNodes;
@@ -1180,6 +1186,10 @@ bool installSimOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, SimO
               omOk, pnOk, fiOk);
     }
     return (omOk > 0 || pnOk > 0 || fiOk > 0);
+}
+
+void setSimFrameInterpGuards(bool enabled) {
+    g_simFrameInterpGuards.store(enabled, std::memory_order_release);
 }
 
 void resetSimCaches() {

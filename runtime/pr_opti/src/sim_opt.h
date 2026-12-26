@@ -9,6 +9,7 @@ namespace propti {
 using SimOptLogFn = void (*)(const char* fmt, ...);
 
 bool installSimOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, SimOptLogFn logFn);
+void setSimFrameInterpGuards(bool enabled);
 void resetSimCaches();
 void logSimOptStats(SimOptLogFn logFn);
 

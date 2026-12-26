@@ -213,6 +213,10 @@ __declspec(dllexport) int WINAPI PrQol_Version() {
     return 1;
 }
 
+__declspec(dllexport) int WINAPI PrQol_WantsFrameInterpGuards() {
+    return (g_cfg.enabled && g_cfg.fixFrameInterpGuards) ? 1 : 0;
+}
+
 } // extern "C"
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {

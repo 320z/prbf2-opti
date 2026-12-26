@@ -227,6 +227,19 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
             propti::installOverlapHooks(exeMod, rendMod, g_cfg, &logLine);
         }
     }
+
+    // Load-order safety: if pr_qol.dll initialized before pr_opti.dll, query whether
+    // pr_qol wants frame-interpolator guards active in our fast paths (default: off / retail).
+    if (HMODULE qolMod = GetModuleHandleA("pr_qol.dll")) {
+        using FnPrQolWantsGuards = int (WINAPI *)();
+        auto fnWants = reinterpret_cast<FnPrQolWantsGuards>(
+            reinterpret_cast<void*>(GetProcAddress(qolMod, "PrQol_WantsFrameInterpGuards")));
+        if (fnWants && fnWants() != 0) {
+            propti::setFrameOptInterpGuards(true);
+            propti::setSimFrameInterpGuards(true);
+            logLine("frame_interp_guards: enabled via pr_qol bridge (pre-loaded)");
+        }
+    }
     return TRUE;
 }
 
@@ -314,6 +327,13 @@ __declspec(dllexport) void WINAPI PrOpti_Shutdown() {
 
 __declspec(dllexport) int WINAPI PrOpti_Version() {
     return 1;
+}
+
+__declspec(dllexport) void WINAPI PrOpti_SetFrameInterpGuards(int enabled) {
+    const bool on = (enabled != 0);
+    propti::setFrameOptInterpGuards(on);
+    propti::setSimFrameInterpGuards(on);
+    logLine("frame_interp_guards: %s via PrOpti_SetFrameInterpGuards", on ? "enabled" : "disabled");
 }
 
 } // extern "C"
