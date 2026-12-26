@@ -391,3 +391,37 @@ All runs below share the **same-session `performance` clock baseline** (`base5_*
   - **Empirical Codegen Guardrail:** Adding extra LTO link-line flags (`-fno-exceptions ... -Wl,-O1`) and `[[gnu::cold]]` attributes in `ph4` shifted `RenderQueue::drawWalkNear` code layout and regressed `beirut` (`1,978 → 2,108 ms`, `-2.1%` Avg) and `ascheberg` (`1,311 → 1,403 ms`, `-2.5%` Avg). Reverting only those flags/attributes (`ph4b`) immediately recovered `omaha` (`151.9` FPS, CPU `3.96 ms`), `vadso` (`212.6` FPS, `+3.5%` vs `base5`), `ascheberg` (`218.7` FPS, `+2.2%` vs `base5`, 1% Low `114.0`, p99 `8.77 ms`), `fallujah` (1% Low `134.3`, p99 `7.44 ms`), and `beirut` (`219.9` FPS on `r2`).
 - **Tests:** `python3 -m unittest discover -s offline/tests -v` (**49 OK, 18 skipped**), `cargo test --manifest-path manager/Cargo.toml` (**15/15 passed**).
 - **DLL Footprint (`runtime/build/`):** `pr_opti.dll` `834 KB`, `pr_qol.dll` `491 KB`, `d3d9.dll` `52 KB`, `Memory.dll` `22 KB`.
+
+---
+
+## 14. 8 New Battle Hotzone Demos (`1920×1080` High, Locked Clocks, Retail vs `pr_opti + pr_qol + Memory.dll`)
+
+All runs executed via `bench/prbench.py timedemo` with `--width 1920 --height 1080 --quality high --fps 60 --warmup-frames 300 --max-frames 1800 --min-3d-dc 100 --no-overlay --cpu-profile --load-profile --power-profile performance --lock-clocks` (Wine 11.23 Staging + DXVK 3.2.1, RTX 2060 locked at `1875 MHz`, CPU `performance` governor; `tainted=False`, `unfocused_frames=0`, `present_errors=0`, `vsFail=0`, `fallbacks=0`, `effectFallbackOps=0`, `commitRun=0`, `L10=42/42`, `L11=22/22`, `L7v2 fail=0` across all clean runs).
+
+| Map (Layer) | Avg FPS (Ret → Opt) | 1% Low (Ret → Opt) | 0.1% Low (Ret → Opt) | p99 (ms) | CPU (ms) | GPU (ms) | Draw Calls (Ret → Opt) | Tris | Warm Load |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`assault_on_grozny`** *(CQ 128, `mt_overlap=0`)* | 75.4 → **184.3** (+144.4%) | 52.5 → **102.7** (+95.6%) | 48.4 → **89.4** (+84.8%) | 19.05 → 9.74 | 7.98 → 2.82 | 4.67 → 2.49 | 2,715 → **1,042** (-61.6%) | 746K | 82.2 → **20.7s** |
+| **`vung_ro`** *(CQ 64)* | 98.0 → **294.3** (+200.2%) | 66.8 → **189.8** (+184.1%) | 59.7 → **138.0** (+131.2%) | 14.97 → 5.27 | 6.22 → 1.94 | 3.44 → 1.60 | 2,911 → **1,021** (-64.9%) | 1,711K | 79.4 → **19.6s** |
+| **`albasrah_2`** *(INS 64)* | 108.8 → **311.8** (+186.6%) | 78.8 → **199.5** (+153.3%) | 71.3 → **176.3** (+147.4%) | 12.70 → 5.01 | 4.50 → 1.74 | 2.38 → 1.59 | 1,361 → **732** (-46.2%) | 757K | 78.6 → **19.5s** |
+| **`bamyan`** *(INS 64)* | 109.8 → **292.5** (+166.3%) | 73.7 → **177.7** (+141.0%) | 68.3 → **114.8** (+68.0%) | 13.56 → 5.63 | 4.50 → 1.79 | 2.34 → 1.47 | 1,295 → **639** (-50.7%) | 340K | 81.1 → **20.6s** |
+| **`saaremaa`** *(CQ 64)* | 125.2 → **355.6** (+184.1%) | 85.0 → **216.2** (+154.3%) | 68.5 → **194.8** (+184.6%) | 11.76 → 4.63 | 4.40 → 1.51 | 2.45 → 2.21 | 1,757 → **769** (-56.2%) | 906K | 78.0 → **18.9s** |
+| **`yamalia`** *(CQ 64)* | 239.2 → **502.9** (+110.3%) | 125.9 → **243.4** (+93.4%) | 104.6 → **141.2** (+35.0%) | 7.94 → 4.11 | 1.50 → 0.86 | 0.99 → 0.77 | 569 → **261** (-54.1%) | 416K | 77.5 → **19.0s** |
+| **`kashan_desert`** *(CQ 64)* | 245.4 → **539.1** (+119.7%) | 140.2 → **272.7** (+94.5%) | 114.4 → **214.3** (+87.3%) | 7.13 → 3.67 | 1.73 → 0.92 | 1.19 → 0.98 | 403 → **320** (-20.7%) | 419K | 78.5 → **19.4s** |
+| **`muttrah_city_2`** *(CQ 64)* | 304.2 → **572.7** (+88.3%) | 133.3 → **227.4** (+70.6%) | 113.6 → **166.4** (+46.4%) | 7.50 → 4.40 | 0.66 → 0.58 | 0.79 → 0.81 | 198 → **161** (-18.4%) | 261K | 77.8 → **19.7s** |
+
+### Ablations (`assault_on_grozny` & `vung_ro`)
+- **`assault_on_grozny` (CQ 128):** `mt_overlap=0, instancing=0` = `176.0 FPS` (`1% 98.5`, `2,701 DC`, CPU `3.07 ms`, GPU `2.67 ms`) → `mt_overlap=0, instancing=1` = **`184.3 FPS`** (`+4.7%`, `1% 102.7`, `1,042 DC`, CPU `2.82 ms`, GPU `2.49 ms`). `BF2Sound::update = 0.70 ms` (2nd largest scope with `mt_overlap=0`), `Undergrowth::render = 0.39 ms`.
+- **`vung_ro` (CQ 64, 1.71M tris):** `mt_overlap=0, instancing=1` = `261.1 FPS` (`1% 143.6`, `0.1% 99.7`) → `mt_overlap=1, instancing=1` = **`294.3 FPS`** (**`+12.7%` Avg, `+32.2%` 1% Low, `+38.4%` 0.1% Low**); `mt_overlap=1, instancing=0` = `278.0 FPS` (`2,914 DC`, CPU `2.16 ms`, GPU `1.76 ms`) → `instancing=1` **`+5.9%` Avg, `-65.0%` DCs**.
+
+### Key Bugs & Findings Surfaced
+1. **Fatal `g_soundLane` vs `LightManager::gatherLightsForSphere` data race (`assault_on_grozny`, 2/2 crash with `mt_overlap=1`, 0/2 with `mt_overlap=0`):**
+   - Worker thread (`pr_opti::runSoundJob`, `overlap_opt.cpp:278`) → `BfSound::update` → `BF2Audio.dll` → `PRBF2.exe+0x3df5fa` calls `[0x00a08f58]+0x68` (collision raycast), mutating a shared non-thread-safe `std::vector<Pair>` inside `CollisionManager` (`PRBF2.exe+0x53d82` faulted writing to `BF2Audio.dll` PE base `0x01e60000`).
+   - Simultaneously, main thread inside `RendDX9.dll+0x14a698` (`ECX=0x01CB7D10` = `LightManager`, calling `gatherLightsForSphere` `slot +0x1C` — the exact same call site seen in `ph2_ascheberg/pr_opti_crash.log`) hit the same raycast state and jumped to unmapped memory (`0xD032D110` / `0x39FCECFD`).
+   - Why `assault_on_grozny` reproduces it reliably: **`dynLights: frames=1,515 / 2,122` (71%)** have active point lights (vs `0–12` frames on the other 7 maps). Fix target: join `g_soundLane` inside `hookGatherLightsForSphere` (`light_mgr_opt.cpp`) before calling `g_origGatherSphere` on non-empty `visibleLights` / uninitialized flag (preserving `mt_overlap=1`'s `+12.7%` Avg / `+32.2%` 1% Low gain).
+2. **`muttrah_city_2` hotzone cam & `--min-3d-dc 150` default:**
+   - Opening 3D view sits at **`dc=129–138` (`245.6K` tris, `40–44` unique tex)**, below the default `--min-3d-dc 150` threshold, preventing L4 fast-forward from activating. Running with `--min-3d-dc 100` works cleanly (2D loading screens are `dc=49–50`, `3K` tris).
+   - Screenshot review (`bench/results/n8_shots/muttrah_city_2.png`) confirmed the hotzone camera frames a desert mountain roundabout with palm trees facing away from the city (explaining `198` retail DCs / `77` unique textures); all other 7 cameras frame representative combat views (`assault_on_grozny` ruins, `vung_ro` firebase/jungle, `albasrah_2` village/fields, `bamyan` hillside town, `saaremaa` dense forest, `yamalia` snowy forest, `kashan_desert` bunkers) with clean rendering.
+3. **Additional optimization signals:**
+   - `soundAsync` tail spikes: `maxW`/`maxWait` reaches **19–22 ms** on `albasrah_2`, `yamalia`, `vung_ro`, and `10.9 ms` (`703` waits) on `muttrah_city_2`.
+   - `OverGrowth` shadow check fallbacks: `yamalia` `skip=30,625 / call=183,293` (**85.7%** retail fallback) and `saaremaa` `skip=581,593 / call=427,610` (**42.4%**); `saaremaa` also shows `enqueue extBatch` `lod=8,884` (`0.58%`) and `acq=0.107 ms`.
+   - Occluders: `assault_on_grozny` (`5,048` occluders, `4.87M` tests) and `vung_ro` (`2,740` occluders, `2.84M` tests) both reported **`hidden=0`**.
