@@ -1,0 +1,79 @@
+{
+  "base_name": "assault_on_grozny_battle_gpm_cq_128",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/assault_on_grozny_battle_gpm_cq_128.bf2cam",
+    "cam_start_tick": 48450,
+    "cam_end_tick": 52200,
+    "samples": 3751,
+    "duration_sec": 125.0,
+    "height_agl": 24.0,
+    "radius": 80.0,
+    "start_azimuth_deg": 10.0,
+    "arc_deg": 75.0,
+    "frustum_combat_score": 2034.2,
+    "smoothed_targets": [
+      [
+        -66.1,
+        30.0,
+        248.6
+      ],
+      [
+        -65.1,
+        28.9,
+        241.6
+      ],
+      [
+        -65.3,
+        28.9,
+        230.2
+      ],
+      [
+        -63.5,
+        27.9,
+        223.5
+      ],
+      [
+        -55.6,
+        29.2,
+        240.0
+      ],
+      [
+        -38.7,
+        29.2,
+        260.0
+      ],
+      [
+        -56.4,
+        30.3,
+        236.6
+      ],
+      [
+        -64.8,
+        30.3,
+        216.4
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/assault_on_grozny_battle_gpm_cq_128.bf2demo",
+    "kept_frames": 45171,
+    "cutoff_tick": 52350,
+    "compressed_mb": 35.2
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 41250,
+  "zone_rank": 1,
+  "zone_score": 5625.5,
+  "zone_counts": {
+    "destroy": 68,
+    "death": 15,
+    "spawn": 49,
+    "missile": 49,
+    "kit": 27
+  },
+  "zone_centroid": [
+    -63.4,
+    30.4,
+    233.0
+  ]
+}

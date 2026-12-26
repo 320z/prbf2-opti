@@ -1,0 +1,80 @@
+{
+  "base_name": "muttrah_city_2_battle_gpm_cq_64",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/muttrah_city_2_battle_gpm_cq_64.bf2cam",
+    "cam_start_tick": 52050,
+    "cam_end_tick": 55800,
+    "samples": 3751,
+    "duration_sec": 125.0,
+    "height_agl": 24.0,
+    "radius": 80.0,
+    "start_azimuth_deg": 290.0,
+    "arc_deg": 75.0,
+    "frustum_combat_score": 3565.6,
+    "smoothed_targets": [
+      [
+        -821.3,
+        31.5,
+        -199.0
+      ],
+      [
+        -821.2,
+        31.5,
+        -193.0
+      ],
+      [
+        -808.9,
+        31.5,
+        -187.2
+      ],
+      [
+        -804.1,
+        31.5,
+        -188.5
+      ],
+      [
+        -802.5,
+        31.5,
+        -204.8
+      ],
+      [
+        -801.6,
+        31.5,
+        -204.3
+      ],
+      [
+        -796.0,
+        32.0,
+        -204.7
+      ],
+      [
+        -785.9,
+        32.2,
+        -192.1
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/muttrah_city_2_battle_gpm_cq_64.bf2demo",
+    "kept_frames": 48771,
+    "cutoff_tick": 55950,
+    "compressed_mb": 36.3
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 44850,
+  "zone_rank": 3,
+  "zone_score": 9459.8,
+  "zone_counts": {
+    "spawn": 73,
+    "missile": 59,
+    "veh": 14,
+    "kit": 71,
+    "death": 20,
+    "destroy": 73
+  },
+  "zone_centroid": [
+    -805.0,
+    31.5,
+    -197.4
+  ]
+}

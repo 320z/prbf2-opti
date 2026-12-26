@@ -1,0 +1,80 @@
+{
+  "base_name": "kashan_desert_battle_gpm_cq_64",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/kashan_desert_battle_gpm_cq_64.bf2cam",
+    "cam_start_tick": 17850,
+    "cam_end_tick": 21600,
+    "samples": 3751,
+    "duration_sec": 125.0,
+    "height_agl": 24.0,
+    "radius": 80.0,
+    "start_azimuth_deg": 340.0,
+    "arc_deg": 75.0,
+    "frustum_combat_score": 1758.8,
+    "smoothed_targets": [
+      [
+        -552.0,
+        17.4,
+        40.1
+      ],
+      [
+        -555.9,
+        17.3,
+        33.7
+      ],
+      [
+        -548.5,
+        17.3,
+        46.1
+      ],
+      [
+        -534.8,
+        16.7,
+        73.5
+      ],
+      [
+        -520.3,
+        16.5,
+        100.4
+      ],
+      [
+        -522.0,
+        16.5,
+        100.5
+      ],
+      [
+        -526.7,
+        16.8,
+        95.5
+      ],
+      [
+        -530.0,
+        16.9,
+        92.3
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/kashan_desert_battle_gpm_cq_64.bf2demo",
+    "kept_frames": 14581,
+    "cutoff_tick": 21750,
+    "compressed_mb": 11.61
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 10650,
+  "zone_rank": 0,
+  "zone_score": 6004.9,
+  "zone_counts": {
+    "spawn": 71,
+    "missile": 57,
+    "destroy": 51,
+    "death": 12,
+    "veh": 15,
+    "kit": 53
+  },
+  "zone_centroid": [
+    -535.7,
+    17.0,
+    72.9
+  ]
+}

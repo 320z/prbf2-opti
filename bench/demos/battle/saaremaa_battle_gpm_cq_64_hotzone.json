@@ -1,0 +1,80 @@
+{
+  "base_name": "saaremaa_battle_gpm_cq_64",
+  "cam": {
+    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/saaremaa_battle_gpm_cq_64.bf2cam",
+    "cam_start_tick": 33750,
+    "cam_end_tick": 37500,
+    "samples": 3751,
+    "duration_sec": 125.0,
+    "height_agl": 24.0,
+    "radius": 80.0,
+    "start_azimuth_deg": 130.0,
+    "arc_deg": -75.0,
+    "frustum_combat_score": 1701.2,
+    "smoothed_targets": [
+      [
+        -33.3,
+        147.7,
+        405.9
+      ],
+      [
+        -39.0,
+        145.0,
+        418.3
+      ],
+      [
+        -30.1,
+        145.2,
+        423.7
+      ],
+      [
+        -34.1,
+        142.5,
+        443.5
+      ],
+      [
+        -14.0,
+        145.2,
+        440.4
+      ],
+      [
+        -11.1,
+        144.9,
+        443.0
+      ],
+      [
+        -2.9,
+        147.2,
+        438.5
+      ],
+      [
+        -9.2,
+        146.8,
+        440.8
+      ]
+    ]
+  },
+  "demo": {
+    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/saaremaa_battle_gpm_cq_64.bf2demo",
+    "kept_frames": 30470,
+    "cutoff_tick": 37650,
+    "compressed_mb": 25.44
+  },
+  "demo_start_tick": 7200,
+  "skip_ticks_to_cam": 26550,
+  "zone_rank": 6,
+  "zone_score": 4466.9,
+  "zone_counts": {
+    "kit": 31,
+    "spawn": 31,
+    "missile": 29,
+    "death": 16,
+    "destroy": 35,
+    "veh": 1
+  },
+  "zone_centroid": [
+    -23.5,
+    148.0,
+    433.3
+  ]
+}
