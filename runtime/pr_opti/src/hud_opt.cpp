@@ -359,6 +359,7 @@ FnRef2PostRender g_origRef2PostRender = nullptr;
 FnRef2Helper g_fnPreRenderHelper1 = nullptr;
 FnRef2Helper g_fnPreRenderHelper2 = nullptr;
 void* g_cachedQuadDrawer = nullptr;
+uint32_t g_ref2CloseGen = 0u;
 
 FnSplitRender g_origSplitRender = nullptr;
 FnSplitUpdate g_origSplitUpdate = nullptr;
@@ -591,9 +592,10 @@ PR_HOOK_ALIGN uint32_t __fastcall hookLoadTexture(void* self, void* /*edx*/, con
             }
         }
 
+        const uint32_t savedCloseGen = g_ref2CloseGen;
         const uint32_t h = g_origLoadTex(self, name, menuPath);
         ++g_texMisses;
-        if (h != 0u) {
+        if (h != 0u && g_ref2CloseGen == savedCloseGen) {
             auto& cache = g_texCache.perRef2[self];
             if (hasPrepared && cache.byName.rehashGen == savedGen &&
                 cache.byName.canInsertAtWithoutRehash(insertSlot)) {
@@ -613,6 +615,7 @@ PR_HOOK_ALIGN void __fastcall hookReleaseTexture(void* self, void* /*edx*/, uint
 }
 
 PR_HOOK_ALIGN bool __fastcall hookRef2Close(void* self, void* /*edx*/) {
+    ++g_ref2CloseGen;
     g_cachedQuadDrawer = nullptr;
     g_texCache.eraseByRef2(self);
     return g_origRef2Close(self);
@@ -962,6 +965,10 @@ bool installHudOptHooks(HMODULE exeMod, const Config& cfg, HudOptLogFn logFn) {
 
     g_installed = g_l8Installed || g_hInstalled;
     return g_installed;
+}
+
+void resetHudOptCaches() {
+    g_cachedQuadDrawer = nullptr;
 }
 
 void logHudOptStats(HudOptLogFn logFn) {

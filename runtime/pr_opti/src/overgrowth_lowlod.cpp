@@ -23,11 +23,13 @@ const OgCachedLodGeom* ensureCachedLodGeom(const OverGrowthRaw* self, int32_t gI
     }
     OgCachedLodGeom& cache = g_cachedLodGeoms[gIdx];
     void* lodGeom = self->geometries.first[gIdx].lod.geometry;
-    if (cache.resolved && cache.lodGeom == lodGeom) {
+    void* atlas = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(self) + 0xFC);
+    if (cache.resolved && cache.lodGeom == lodGeom && cache.atlas == atlas) {
         return cache.valid ? &cache : nullptr;
     }
 
     cache.lodGeom = lodGeom;
+    cache.atlas = atlas;
     cache.resolved = true;
     cache.valid = false;
     cache.submeshes.clear();
@@ -54,7 +56,6 @@ const OgCachedLodGeom* ensureCachedLodGeom(const OverGrowthRaw* self, int32_t gI
     const size_t subCount = static_cast<size_t>(matBytes) / kStaticMeshMaterialSize;
     if (subCount == 0u || subCount > 64u) { g_geomFailStage = 7; return nullptr; }
 
-    void* atlas = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(self) + 0xFC);
     cache.submeshes.reserve(subCount);
 
     for (size_t s = 0; s < subCount; ++s) {
@@ -163,7 +164,8 @@ void packFastRebuildJob(OgFastRebuildJob& rj, const OgCachedLodGeom* lodGeoms, u
         for (const OgCachedSubmesh& sm : lg.submeshes) {
             const uint8_t b = sm.batchIdx;
             if (static_cast<size_t>(sm.vertCount) > static_cast<size_t>(maxV[b]) - sumV[b] ||
-                static_cast<size_t>(sm.idxCount) > static_cast<size_t>(maxI[b]) - sumI[b]) {
+                static_cast<size_t>(sm.idxCount) > static_cast<size_t>(maxI[b]) - sumI[b] ||
+                (sm.idxCount > 0 && sumV[b] + static_cast<size_t>(sm.vertCount) > 65536u)) {
                 rj.overflowed = 1u;
                 return;
             }
@@ -355,7 +357,7 @@ void packFastRebuildJob(OgFastRebuildJob& rj, const OgCachedLodGeom* lodGeoms, u
             }
 
             if (sm.idxCount > 0) {
-                if (baseV > 65535u) {
+                if (baseV + static_cast<size_t>(sm.vertCount) > 65536u) {
                     rj.overflowed = 1u;
                     return;
                 }

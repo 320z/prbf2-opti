@@ -15,6 +15,7 @@ using HudOptLogFn = LogFn;
 // H1-H4 (Wave 8C): Per-frame Ref2System/BF2HudManager/SplitNode/CullNode HUD optimizations.
 bool installHudOptHooks(HMODULE exeMod, const Config& cfg, HudOptLogFn logFn);
 
+void resetHudOptCaches();
 void logHudOptStats(HudOptLogFn logFn);
 
 } // namespace propti

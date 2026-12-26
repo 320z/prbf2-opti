@@ -159,8 +159,10 @@ bool buildInstancedVs(IDirect3DDevice9* dev,
             const bool isRel = (pt & D3DVS_ADDRMODE_RELATIVE) != 0;
 
             if (rt == D3DSPR_TEMP) {
+                if (isRel) return false;
                 if (rn < 32u) usedRRegMask |= (1u << rn);
             } else if (rt == D3DSPR_INPUT) {
+                if (isRel) return false;
                 if (rn < 16u) usedVRegMask |= (1u << rn);
             } else if (rt == D3DSPR_CONST && !isDst) {
                 if (isRel) return false;
@@ -413,9 +415,10 @@ IDirect3DVertexDeclaration9* InstDeclCache::getOrCreate(IDirect3DDevice9* dev,
     }
 
     uint8_t instStream = 0xFF;
-    for (uint8_t s = 1; s < 16; ++s) {
+    const uint32_t maxStreams = std::min<uint32_t>(16u, ra::g_instMaxStreams);
+    for (uint32_t s = 1u; s < maxStreams; ++s) {
         if ((usedStreams & (1u << s)) == 0) {
-            instStream = s;
+            instStream = static_cast<uint8_t>(s);
             break;
         }
     }
@@ -524,6 +527,7 @@ namespace ra {
 bool g_optInstancing = false;
 bool g_instCapsChecked = false;
 bool g_instCapsOk = false;
+uint32_t g_instMaxStreams = 16u;
 InstDeclCache g_instDeclCache;
 InstanceBufferRing g_instVbRing;
 uint64_t g_statInstShadersBuilt = 0;
@@ -1070,6 +1074,8 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                 if (flushPreDrawApply(*g_stateManagerPtr, eff)) {
                     stmWorldPsUploaded = false;
                     stmLightsPsUploaded = false;
+                    instVsBound = false;
+                    lastBoundInstDecl = nullptr;
                 }
 
                 flushTemplateDirectOps(dev, eff, callPlan, rep0, globalConstBlk);

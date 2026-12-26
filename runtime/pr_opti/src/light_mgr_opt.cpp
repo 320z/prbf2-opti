@@ -1,6 +1,7 @@
 #include "light_mgr_opt.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 
 #include "pr_math_sse.h"
@@ -57,8 +58,8 @@ uint64_t g_statSphereFastSkips = 0;
 uint64_t g_statSphereFullCalls = 0;
 uint64_t g_statFastSkips = 0;
 uint64_t g_statFullCalls = 0;
-std::atomic<uint32_t> g_statSampleShadowCalls{0};
-std::atomic<uint32_t> g_statSampleShadowIOCalls{0};
+alignas(64) std::atomic<uint32_t> g_statSampleShadowCalls{0};
+alignas(64) std::atomic<uint32_t> g_statSampleShadowIOCalls{0};
 
 static_assert(
     proffsets::renddx9::kSlot_LightMgr_SampleShadowIO ==
@@ -111,6 +112,9 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* se
     if (!map) return g_origSampleShadow ? g_origSampleShadow(self, x, z) : 1.0f;
 
     const float limit = *reinterpret_cast<const float*>(lm + kLightMgr_ShadowLimitOff);
+    if (!(limit > 0.0f) || !std::isfinite(x) || !std::isfinite(z)) {
+        return g_origSampleShadow ? g_origSampleShadow(self, x, z) : 1.0f;
+    }
     const uint32_t stride = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowStrideOff);
     const uint32_t colOrg = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowColOrgOff);
     const uint32_t rowOrg = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowRowOrgOff);
@@ -148,6 +152,9 @@ PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMapIO(void* 
     if (!words) return g_origSampleShadowIO ? g_origSampleShadowIO(self, x, z) : 1.0f;
 
     const float limit = *reinterpret_cast<const float*>(lm + kLightMgr_ShadowLimitOff);
+    if (!(limit > 0.0f) || !std::isfinite(x) || !std::isfinite(z)) {
+        return g_origSampleShadowIO ? g_origSampleShadowIO(self, x, z) : 1.0f;
+    }
     const uint32_t stride = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowIoStrideOff);
     const uint32_t colOrg = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowIoColOrgOff);
     const uint32_t rowOrg = *reinterpret_cast<const uint32_t*>(lm + kLightMgr_ShadowIoRowOrgOff);
@@ -230,9 +237,16 @@ bool patchVtblSlotExpected(void** vtbl, int slot, void* expected, void* replacem
         outAttached = true;
         return true;
     }
+    if (vtbl[slot] != expected) {
+        return false;
+    }
+    // Publish g_orig* BEFORE swapping the vtable slot so concurrent callers never observe nullptr.
+    if (outOrig) *outOrig = vtbl[slot];
+    std::atomic_thread_fence(std::memory_order_release);
     if (!patchVtableSlot(vtbl, static_cast<size_t>(slot),
                          reinterpret_cast<uintptr_t>(expected),
-                         replacement, outOrig, g_logFn, label)) {
+                         replacement, nullptr, g_logFn, label)) {
+        if (outOrig) *outOrig = nullptr;
         return false;
     }
     outAttached = true;
@@ -289,48 +303,36 @@ void tryAttachLightManagerHook() {
     bool newlyTried = false;
     if (!g_sphereDone) {
         newlyTried = true;
-        void* orig = nullptr;
-        if (patchVtblSlotExpected(vtbl, kSlot_LightMgr_GatherForSphere,
-                                  g_rendBase + kFn_LightMgr_GatherForSphere,
-                                  reinterpret_cast<void*>(&hookGatherLightsForSphere),
-                                  &orig, "gatherLightsForSphere", g_sphereAttached)) {
-            if (orig) g_origGatherSphere = reinterpret_cast<FnGatherLightsForSphere>(orig);
-        }
+        patchVtblSlotExpected(vtbl, kSlot_LightMgr_GatherForSphere,
+                              g_rendBase + kFn_LightMgr_GatherForSphere,
+                              reinterpret_cast<void*>(&hookGatherLightsForSphere),
+                              reinterpret_cast<void**>(&g_origGatherSphere), "gatherLightsForSphere", g_sphereAttached);
         g_sphereDone = true;
     }
     if (!g_gatherDone) {
         newlyTried = true;
-        void* orig = nullptr;
-        if (patchVtblSlotExpected(vtbl, kSlot_LightMgr_GatherForGeometry,
-                                  g_rendBase + kFn_LightMgr_GatherForGeometry,
-                                  reinterpret_cast<void*>(&hookGatherLightsForGeometry),
-                                  &orig, "gatherLightsForGeometry", g_gatherAttached)) {
-            if (orig) g_origGather = reinterpret_cast<FnGatherLightsForGeometry>(orig);
-        }
+        patchVtblSlotExpected(vtbl, kSlot_LightMgr_GatherForGeometry,
+                              g_rendBase + kFn_LightMgr_GatherForGeometry,
+                              reinterpret_cast<void*>(&hookGatherLightsForGeometry),
+                              reinterpret_cast<void**>(&g_origGather), "gatherLightsForGeometry", g_gatherAttached);
         g_gatherDone = true;
     }
 
     if (!g_shadowDone) {
         newlyTried = true;
-        void* orig = nullptr;
-        if (patchVtblSlotExpected(vtbl, kSlot_LightMgr_SampleShadow,
-                                  g_rendBase + kFn_LightMgr_SampleShadow,
-                                  reinterpret_cast<void*>(&hookSampleSimpleShadowMap),
-                                  &orig, "sampleSimpleShadowMap", g_shadowAttached)) {
-            if (orig) g_origSampleShadow = reinterpret_cast<FnSampleShadowMap>(orig);
-        }
+        patchVtblSlotExpected(vtbl, kSlot_LightMgr_SampleShadow,
+                              g_rendBase + kFn_LightMgr_SampleShadow,
+                              reinterpret_cast<void*>(&hookSampleSimpleShadowMap),
+                              reinterpret_cast<void**>(&g_origSampleShadow), "sampleSimpleShadowMap", g_shadowAttached);
         g_shadowDone = true;
     }
 
     if (!g_shadowIODone) {
         newlyTried = true;
-        void* orig = nullptr;
-        if (patchVtblSlotExpected(vtbl, kSlot_LightMgr_SampleShadowIO,
-                                  g_rendBase + kFn_LightMgr_SampleShadowIO,
-                                  reinterpret_cast<void*>(&hookSampleSimpleShadowMapIO),
-                                  &orig, "sampleSimpleShadowMapIO", g_shadowIOAttached)) {
-            if (orig) g_origSampleShadowIO = reinterpret_cast<FnSampleShadowMap>(orig);
-        }
+        patchVtblSlotExpected(vtbl, kSlot_LightMgr_SampleShadowIO,
+                              g_rendBase + kFn_LightMgr_SampleShadowIO,
+                              reinterpret_cast<void*>(&hookSampleSimpleShadowMapIO),
+                              reinterpret_cast<void**>(&g_origSampleShadowIO), "sampleSimpleShadowMapIO", g_shadowIOAttached);
         g_shadowIODone = true;
     }
 

@@ -455,6 +455,18 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* 
 
 } // namespace
 
+void markFlatBinCachesDirty() {
+    for (uint32_t i = 0; i < kMaxFlatBinCaches; ++i) {
+        if (g_flatBinCaches[i].culler) {
+            g_flatBinCaches[i].dirty = true;
+            g_flatBinCaches[i].cachedRoot = nullptr;
+            g_flatBinCaches[i].extraLeaves.clear();
+            g_flatBinCaches[i].cullerObjToLeaf.clear();
+            g_flatBinCaches[i].tombstones = 0;
+        }
+    }
+}
+
 void reserveSpatialCacheArenas() {
     g_quadMirrorScratch.reserve(256);
     g_btFrustVisScratch.reserve(1024);

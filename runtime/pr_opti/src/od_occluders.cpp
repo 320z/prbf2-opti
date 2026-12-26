@@ -22,6 +22,7 @@ namespace {
 constexpr uint8_t kFlagHidden      = 1u;
 constexpr uint8_t kFlagHasGeom     = 2u;
 constexpr uint8_t kFlagVisDistCand = 4u;
+constexpr uint8_t kFlagNeedsMain   = 8u;
 
 struct AlignedFlagBuffer {
     uint8_t* ptr = nullptr;
@@ -57,18 +58,19 @@ AlignedFlagBuffer g_hiddenFlags;
 std::vector<Plane3> g_buildPlanesScratch;
 std::vector<void*> g_hiddenCandsScratch;
 
-inline void normalizeNormal(float& nx, float& ny, float& nz) {
+inline bool normalizeNormal(float& nx, float& ny, float& nz) {
     const float lenSq = nx * nx + ny * ny + nz * nz;
     constexpr float kEps = 1.1920928955078125e-7f;
-    if (std::fabs(lenSq - 1.0f) < kEps) return;
+    if (std::fabs(lenSq - 1.0f) < kEps) return true;
     if (lenSq < kEps) {
         nx = ny = nz = 0.0f;
-        return;
+        return false;
     }
     const float invLen = 1.0f / std::sqrt(lenSq);
     nx *= invLen;
     ny *= invLen;
     nz *= invLen;
+    return true;
 }
 
 inline void appendPlanesSoA4(const Plane3* planes, size_t count, std::vector<OccluderPlaneSoA4>& out) {
@@ -259,9 +261,17 @@ void cullSliceWorker(uint32_t begin, uint32_t end, uint32_t /*workerIdx*/, void*
     const bool precise = ctx->precise;
 
     for (uint32_t i = begin; i < end; ++i) {
+        void* obj = objs[i];
+        const uint32_t oFlags = objectFlags(obj);
+        // Defer objects with dirty pos/visRad/transform bits to the main thread so workers
+        // never trigger lazy virtual cache mutations concurrently.
+        if ((oFlags & 0x00080000u) != 0u || (oFlags & 0x00040001u) != 0u) {
+            flags[i] = kFlagNeedsMain;
+            continue;
+        }
         bool hasGeom = false;
         bool isCand = false;
-        const bool hidden = testObjectHidden(objs[i], precise, planesSoA, ranges, numOcc, hasGeom, isCand);
+        const bool hidden = testObjectHidden(obj, precise, planesSoA, ranges, numOcc, hasGeom, isCand);
         flags[i] = hidden
             ? static_cast<uint8_t>(kFlagHidden | (hasGeom ? kFlagHasGeom : 0u) | (isCand ? kFlagVisDistCand : 0u))
             : 0u;
@@ -381,6 +391,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
             const size_t pointCount = (rec->points.last > rec->points.first)
                 ? static_cast<size_t>(rec->points.last - rec->points.first)
                 : 0u;
+            bool occluderValid = true;
             for (size_t eIdx = 0; eIdx < edgeCount; ++eIdx) {
                 const StaticMeshOccluderEdgeRaw& edge = edges[eIdx];
                 if (static_cast<uint32_t>(edge.marks[0]) + edge.marks[1] != 1u) continue;
@@ -399,7 +410,12 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
                 sil.nx = static_cast<float>(ez * ay - ey * az);
                 sil.ny = static_cast<float>(az * ex - ez * ax);
                 sil.nz = static_cast<float>(ey * ax - ay * ex);
-                normalizeNormal(sil.nx, sil.ny, sil.nz);
+                if (!normalizeNormal(sil.nx, sil.ny, sil.nz)) {
+                    // Reject entire occluder if a silhouette edge degenerates; dropping a single
+                    // boundary plane would widen the hull and risk false culling.
+                    occluderValid = false;
+                    break;
+                }
                 if (edge.marks[0]) {
                     sil.nx = -sil.nx;
                     sil.ny = -sil.ny;
@@ -410,6 +426,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
                                              static_cast<double>(sil.nz) * b.z));
                 g_buildPlanesScratch.push_back(sil);
             }
+            if (!occluderValid) continue;
 
             const uint32_t soaStart = static_cast<uint32_t>(g_flatPlanesSoA.size());
             appendPlanesSoA4(g_buildPlanesScratch.data(), g_buildPlanesScratch.size(), g_flatPlanesSoA);
@@ -457,7 +474,15 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* se
 
         const uint8_t* flags = g_hiddenFlags.ptr;
         for (size_t i = 0; i < count; ++i) {
-            const uint8_t f = flags[i];
+            uint8_t f = flags[i];
+            if (f & kFlagNeedsMain) {
+                bool hasGeom = false;
+                bool isCand = false;
+                const bool hidden = testObjectHidden(first[i], precise, planesSoA, ranges, numOcc, hasGeom, isCand);
+                f = hidden
+                    ? static_cast<uint8_t>(kFlagHidden | (hasGeom ? kFlagHasGeom : 0u) | (isCand ? kFlagVisDistCand : 0u))
+                    : 0u;
+            }
             if (f & kFlagHidden) {
                 if (f & kFlagHasGeom) ++hiddenWithGeom;
                 if (trackCands && (f & kFlagVisDistCand)) g_hiddenCandsScratch.push_back(first[i]);

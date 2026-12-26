@@ -144,11 +144,11 @@ void fastCullChild(void* obj, const CullConstsRaw& parentC, const CullConstsRaw&
     CullConstsRaw localSC;
 
     void* const tmpl = objectTemplate(obj);
-    const uint32_t classId = tmplClassId(tmpl);
+    const uint32_t classId = tmpl ? tmplClassId(tmpl) : 0u;
     float cachedVisRad = -1.0f;
     float cachedCullScale = -1.0f;
 
-    if (classId == g_cidSoldierTemplate || classId == g_cidPcoTemplate) {
+    if (tmpl && (classId == g_cidSoldierTemplate || classId == g_cidPcoTemplate)) {
         localC = parentC;
         localSC = parentSC;
         localC.distanceCullConst = ctx->cullConstPcoVal;
@@ -166,7 +166,7 @@ void fastCullChild(void* obj, const CullConstsRaw& parentC, const CullConstsRaw&
     void* const geom = objectGeometry(obj);
     if (geom) {
         const float visRad = (cachedVisRad >= 0.0f) ? cachedVisRad : fastObjectVisualBoundingRadius(obj, flags);
-        const float cullScale = (cachedCullScale >= 0.0f) ? cachedCullScale : fastTmplCullRadiusScale(tmpl);
+        const float cullScale = (cachedCullScale >= 0.0f) ? cachedCullScale : (tmpl ? fastTmplCullRadiusScale(tmpl) : 1.0f);
         const float scaledRadius = cullScale * visRad;
         const CullConstsRaw* fc = (selC->radiusThreshold > scaledRadius) ? selSC : selC;
         const Vec3& pos = fastObjectAbsolutePosition(obj, flags);
@@ -185,8 +185,8 @@ void fastCullChild(void* obj, const CullConstsRaw& parentC, const CullConstsRaw&
 inline void fastCullRootWithBounds(void* obj, uint32_t flags, const Vec3& pos, float visRad,
                                    const FusedGridCullCtx* ctx, std::vector<void*>& out) {
     void* const tmpl = objectTemplate(obj);
-    const uint32_t classId = tmplClassId(tmpl);
-    const bool isPcoOrSoldier = (classId == g_cidPcoTemplate || classId == g_cidSoldierTemplate);
+    const uint32_t classId = tmpl ? tmplClassId(tmpl) : 0u;
+    const bool isPcoOrSoldier = (tmpl && (classId == g_cidPcoTemplate || classId == g_cidSoldierTemplate));
 
     void* const geom = objectGeometry(obj);
     const bool hasChildren = (flags & 0x00800000u) != 0;
@@ -195,7 +195,7 @@ inline void fastCullRootWithBounds(void* obj, uint32_t flags, const Vec3& pos, f
     c.distanceCullConst = isPcoOrSoldier ? ctx->cullConstPcoVal : ctx->cullConstVal;
 
     if (geom || hasChildren) {
-        const float cullScale = fastTmplCullRadiusScale(tmpl);
+        const float cullScale = tmpl ? fastTmplCullRadiusScale(tmpl) : 1.0f;
         const float scaledRadius = cullScale * visRad;
         const float thr = scaledRadius * 0.8f;
         c.radiusThreshold = thr;
@@ -339,18 +339,6 @@ void fusedGridWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void
                     const Vec3& pos = fastObjectAbsolutePosition(obj, flags);
                     if (!frustumTestSphereSSE<true>(ctx->frustumSse, pos.x, pos.y, pos.z, visRad)) continue;
                     fastCullRootWithBounds(obj, flags, pos, visRad, ctx, wOut);
-                }
-            } else {
-                ObjectManagerRaw* self = ctx->self;
-                self->rendAllVisibleObjects.last = self->rendAllVisibleObjects.first;
-                self->rendVisibleObjects.last = self->rendVisibleObjects.first;
-                reinterpret_cast<FnCullerGetObjects>(vtblOf(ctx->cullerB)[0x34 / 4])(
-                    ctx->cullerB, ctx->frustum, &self->rendVisibleObjects, &self->rendAllVisibleObjects, ctx->predicator);
-                for (void** p = self->rendVisibleObjects.first; p != self->rendVisibleObjects.last; ++p) {
-                    fastCullRoot(*p, true, ctx, wOut);
-                }
-                for (void** p = self->rendAllVisibleObjects.first; p != self->rendAllVisibleObjects.last; ++p) {
-                    fastCullRoot(*p, false, ctx, wOut);
                 }
             }
         } else {
@@ -571,12 +559,13 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
 
     const uint32_t btCount = static_cast<uint32_t>(g_flatTasks.size());
     const uint32_t extraCount = (flatCache != nullptr) ? static_cast<uint32_t>(flatCache->extraLeaves.size()) : 0u;
-    const bool hasQuadTask = (cullerB != nullptr) && !(quadMirrorUsed && quadEntryCount == 0u);
-    const uint32_t quadTaskCount = hasQuadTask
-        ? (quadMirrorUsed ? ((quadEntryCount + kQuadChunkSize - 1u) / kQuadChunkSize) : 1u)
+    const bool hasQuadFallback = (cullerB != nullptr && !quadMirrorUsed);
+    const bool hasQuadMirrorTask = (cullerB != nullptr && quadMirrorUsed && quadEntryCount > 0u);
+    const uint32_t quadTaskCount = hasQuadMirrorTask
+        ? ((quadEntryCount + kQuadChunkSize - 1u) / kQuadChunkSize)
         : 0u;
     const uint32_t totalTasks = btCount + quadTaskCount;
-    if (totalTasks == 0u && extraCount == 0u) {
+    if (totalTasks == 0u && extraCount == 0u && !hasQuadFallback) {
         out->last = out->first;
         return;
     }
@@ -626,7 +615,7 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     ctx.flatNodes = flatCache ? flatCache->nodes.data() : nullptr;
     ctx.flatLeaves = flatCache ? flatCache->leaves.data() : nullptr;
     ctx.flatTasks = g_flatTasks.data();
-    ctx.cullerB = hasQuadTask ? cullerB : nullptr;
+    ctx.cullerB = hasQuadMirrorTask ? cullerB : nullptr;
     ctx.quadEntries = quadEntries;
     ctx.quadEntryCount = quadEntryCount;
     ctx.quadTaskCount = quadTaskCount;
@@ -637,6 +626,22 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
         g_pool->parallelFor(totalTasks, 1u, &fusedGridWorkerSlice, &ctx);
     } else if (totalTasks > 0u) {
         fusedGridWorkerSlice(0, totalTasks, 0, &ctx);
+    }
+
+    // Run non-mirrored cullerB fallback strictly on the main thread so workers never mutate
+    // self->rendVisibleObjects / self->rendAllVisibleObjects concurrently.
+    if (hasQuadFallback) {
+        std::vector<void*>& out0 = g_gridVecOut[0].v;
+        self->rendAllVisibleObjects.last = self->rendAllVisibleObjects.first;
+        self->rendVisibleObjects.last = self->rendVisibleObjects.first;
+        reinterpret_cast<FnCullerGetObjects>(vtblOf(cullerB)[0x34 / 4])(
+            cullerB, frustum, &self->rendVisibleObjects, &self->rendAllVisibleObjects, predicator);
+        for (void** p = self->rendVisibleObjects.first; p != self->rendVisibleObjects.last; ++p) {
+            fastCullRoot(*p, true, &ctx, out0);
+        }
+        for (void** p = self->rendAllVisibleObjects.first; p != self->rendAllVisibleObjects.last; ++p) {
+            fastCullRoot(*p, false, &ctx, out0);
+        }
     }
 
     if (extraCount > 0u) {

@@ -448,15 +448,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUnregisterObject(void* objMgr, 
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookDeleteAllRegisteredObjects(void* objMgr) {
-    g_flatUpdate.clear();
-    g_ebMeta.clear();
-    g_nonEbIndices.clear();
-    g_pendingMidAdds.clear();
-    g_pendingMidAddSeq = 0;
-    g_flatLiveCount = 0;
-    g_flatTombstones = 0;
-    g_flatDirty = true;
-    g_nonEbDirty = false;
     propti::notifyLevelReset();
     g_origDeleteAllReg(objMgr);
 }
@@ -951,6 +942,15 @@ int installPhysNodeMgrHooks(uint8_t* exeBase, SimOptLogFn logFn) {
 }
 
 void resetSimPhysNodeCaches() {
+    g_flatUpdate.clear();
+    g_ebMeta.clear();
+    g_nonEbIndices.clear();
+    g_pendingMidAdds.clear();
+    g_pendingMidAddSeq = 0;
+    g_flatLiveCount = 0;
+    g_flatTombstones = 0;
+    g_flatDirty = true;
+    g_nonEbDirty = false;
     g_compactMetaBuf.clear();
     g_mergeUpdateBuf.clear();
     g_flatPhysNodes.clear();
@@ -958,8 +958,6 @@ void resetSimPhysNodeCaches() {
     g_physTombstones = 0;
     g_physDirty = true;
     g_trackedPhysMgr = nullptr;
-    g_flatDirty = true;
-    g_nonEbDirty = false;
 }
 
 bool hasSimPhysNodeStats() noexcept {

@@ -198,6 +198,7 @@ constexpr size_t kStaticMeshMaterialSize = 0x204u;
 
 struct OgCachedLodGeom {
     void* lodGeom = nullptr;
+    void* atlas = nullptr;
     bool resolved = false;
     bool valid = false;
     std::vector<OgCachedSubmesh> submeshes;

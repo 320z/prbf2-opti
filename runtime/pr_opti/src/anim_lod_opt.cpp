@@ -421,18 +421,20 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
         int32_t mode = useFastMode2 ? 2 : ((awakeSeen > 2) ? 1 : 0);
         const uint64_t nowTs = g_ragUseTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
         if (static_cast<int64_t>(nowTs - deadline) > 0) {
-            if (!awake && prevAge < stride * 2u) {
-                slot.accumDt = effDt;
-                if (wasSameRag) slot.lastFrame = prevLastFrame;
-                ++g_statRagSkipSleep;
-                continue;
-            }
-            if (awakeSeen >= 2 && e.distSq >= 25.0f * 25.0f &&
-                prevAge < std::max<uint32_t>(stride, 2u) * 2u) {
-                slot.accumDt = effDt;
-                if (wasSameRag) slot.lastFrame = prevLastFrame;
-                ++g_statRagSkipAwake;
-                continue;
+            if (wasSameRag) {
+                if (!awake && prevAge < stride * 2u) {
+                    slot.accumDt = effDt;
+                    slot.lastFrame = prevLastFrame;
+                    ++g_statRagSkipSleep;
+                    continue;
+                }
+                if (awakeSeen >= 2 && e.distSq >= 25.0f * 25.0f &&
+                    prevAge < std::max<uint32_t>(stride, 2u) * 2u) {
+                    slot.accumDt = effDt;
+                    slot.lastFrame = prevLastFrame;
+                    ++g_statRagSkipAwake;
+                    continue;
+                }
             }
             mode = 2; // Force fast collision LOD (skips capsule-vs-mesh) past deadline
         }

@@ -180,7 +180,8 @@ inline void computeAnimFrame(const BoneAnimationRaw* anim, float time, DecodedAn
         out.posScale = 1.0f;
         return;
     }
-    const float norm = time * anim->invLength;
+    float norm = time * anim->invLength;
+    if (!(norm == norm)) norm = 0.0f;
     int span = frameCount;
     int fa = -1;
     int fb = 0;
@@ -199,12 +200,12 @@ inline void computeAnimFrame(const BoneAnimationRaw* anim, float time, DecodedAn
         }
     }
     if (fa == -1) {
-        float f = norm - static_cast<float>(fastFloorInt(norm));
-        if (f >= 1.0f) f = 0.0f;
+        float f = norm - static_cast<float>(fastFloorIntGuarded(norm));
+        if (!(f >= 0.0f && f < 1.0f)) f = 0.0f;
         const float scaled = f * static_cast<float>(span);
-        fa = fastFloorInt(scaled);
+        fa = fastFloorIntGuarded(scaled);
         frac = scaled - static_cast<float>(fa);
-        if (fa >= frameCount) fa = 0;
+        if (fa < 0 || fa >= frameCount) fa = 0;
         fb = fa + 1;
         if (fb >= frameCount) fb = 0;
     }
@@ -471,9 +472,11 @@ void calculateTransformedFast(SkeletonRaw* skel, int boneIndex, const DecodedAni
     Mat4 hierarchy{};
     hierarchy.m[0] = hierarchy.m[5] = hierarchy.m[10] = hierarchy.m[15] = 1.0f;
 
-    if (boneIndex != -1) {
+    if (boneIndex != -1 && skel->boneTemplates && skel->bones) {
         int bone = boneIndex;
+        int steps = 0;
         do {
+            if (bone < 0 || bone >= skel->boneCount || ++steps > skel->boneCount) break;
             Quat sample{0.0f, 0.0f, 0.0f, 1.0f};
             Vec3 pos{0.0f, 0.0f, 0.0f};
             sampleBoneAnimFast(df, bone, sample, pos, 1.0f, ls);
@@ -537,6 +540,11 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(Skele
         return;
     }
 
+    if (pendingCount > kSkelMaxPreppedStages) {
+        if (g_origSkelExecAnims) g_origSkelExecAnims(skel);
+        return;
+    }
+
     SkelTlsScratch* const scratch = acquireSkelTlsScratch();
     if (!scratch) {
         if (g_origSkelExecAnims) g_origSkelExecAnims(skel);
@@ -548,7 +556,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(Skele
 
     // Precompute decoded frame indices once per ApplyStage (instead of 75x per bone).
     // All BoneStagingSlot::count entries are guaranteed 0 on entry (calloc + per-bone clear below).
-    const size_t stageLimit = (pendingCount < kSkelMaxPreppedStages) ? pendingCount : kSkelMaxPreppedStages;
+    const size_t stageLimit = pendingCount;
     const ApplyStageRaw* pending = skel->pending.first;
     for (size_t s = 0; s < stageLimit; ++s) {
         PreppedStage& ps = preppedStages[s];
@@ -562,6 +570,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(Skele
         if (!animA) continue;
         const int aBones = animA->boneCount;
         const uint16_t* ids = animA->boneIds;
+        if (aBones <= 0 || !ids) continue;
         const int baseBone = animA->baseBone;
         const bool isBlended = (ps.raw.animB != nullptr);
         const float w = ps.raw.weight;

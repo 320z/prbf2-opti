@@ -712,10 +712,12 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
     if (transparentPass && initialCount >= 16) {
         RenderQueueEntryRaw** items = vec.first;
         auto entryDist = [](const RenderQueueEntryRaw* e) -> float {
+            if (!e) return 0.0f;
             const auto* op = static_cast<const uint8_t*>(e->objectParameters);
             return op ? *reinterpret_cast<const float*>(op + kObjParams_DistanceOff) : 0.0f;
         };
         auto shaderRank = [](const RenderQueueEntryRaw* e) -> uint8_t {
+            if (!e) return 3;
             const auto* sh = *reinterpret_cast<const RaShaderRaw* const*>(
                 reinterpret_cast<const uint8_t*>(e) + kRqEntry_ShaderOff);
             if (!sh) return 3;
@@ -728,11 +730,13 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
 
         uint32_t idx = 0;
         while (idx < initialCount) {
+            if (!items[idx]) { ++idx; continue; }
             const float d0 = entryDist(items[idx]);
             if (d0 < 48.0f) break;
             const int slab = static_cast<int>(d0 * (1.0f / 24.0f));
             uint32_t end = idx + 1;
             while (end < initialCount) {
+                if (!items[end]) break;
                 const float de = entryDist(items[end]);
                 if (de < 48.0f || static_cast<int>(de * (1.0f / 24.0f)) != slab) break;
                 ++end;
@@ -742,12 +746,12 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
                 g_walkDefSortBuf.resize(span);
                 for (uint32_t k = 0; k < span; ++k) {
                     RenderQueueEntryRaw* e = items[idx + k];
-                    const auto shAddr = *reinterpret_cast<const uintptr_t*>(
-                        reinterpret_cast<const uint8_t*>(e) + kRqEntry_ShaderOff);
+                    const auto shAddr = e ? *reinterpret_cast<const uintptr_t*>(
+                        reinterpret_cast<const uint8_t*>(e) + kRqEntry_ShaderOff) : 0u;
                     g_walkDefSortBuf[k] = WalkDefSortKey{
                         shaderRank(e),
                         shAddr,
-                        reinterpret_cast<uintptr_t>(e->material),
+                        e ? reinterpret_cast<uintptr_t>(e->material) : 0u,
                         k,
                         e
                     };
@@ -779,6 +783,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
     for (uint32_t i = 0; ; ++i) {
         if (i >= static_cast<uint32_t>(vec.size())) break;
         RenderQueueEntryRaw* e = vec.first[i];
+        if (!e) continue;
         bool shaderChanged = false;
 
         auto* entryShader = *reinterpret_cast<RaShaderRaw**>(reinterpret_cast<uint8_t*>(e) + kRqEntry_ShaderOff);
@@ -892,8 +897,9 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
                                     }
                                     flushTemplateDirectOps(dev, eff, plan, fe, globalConstBlk);
                                 } else if (fbCount > 0 && g_materialStateDirty) {
-                                    if (transparentPass) {
+                                    if (transparentPass && (!transparentStatesReady || g_effectDirty)) {
                                         applyTransparentPassStates(sm);
+                                        transparentStatesReady = true;
                                     }
                                     if (flushPreDrawApply(sm, eff)) {
                                         flushTemplateDirectOps(dev, eff, plan, fe, globalConstBlk);
@@ -914,6 +920,7 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefau
                             while (i + 1u < static_cast<uint32_t>(vec.size())) {
                                 const uint32_t nextIdx = i + 1u;
                                 RenderQueueEntryRaw* ne = vec.first[nextIdx];
+                                if (!ne) break;
                                 auto* nShader = *reinterpret_cast<RaShaderRaw**>(
                                     reinterpret_cast<uint8_t*>(ne) + kRqEntry_ShaderOff);
                                 uint32_t& nKey = *reinterpret_cast<uint32_t*>(
@@ -1079,23 +1086,27 @@ bool installRaShaderHooks(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_origApplyTemplate = reinterpret_cast<FnApplyTemplate>(origTmpl);
     g_origDraw = reinterpret_cast<FnDraw>(origDraw);
 
-    void** rqVtbl = reinterpret_cast<void**>(base + kVtable_RenderQueue);
-    void* origWalkNear = nullptr;
-    bool okWalk = patchVtableSlot(rqVtbl, static_cast<size_t>(kSlot_RenderQueue_DrawWalkNear),
-                                  reinterpret_cast<uintptr_t>(base + kFn_RenderQueue_DrawWalkNear),
-                                  reinterpret_cast<const void*>(&hookRenderQueueDrawWalkNear),
-                                  &origWalkNear, logFn, "RenderQueue::drawWalkNear");
-    if (okWalk) {
-        g_origDrawWalkNear = reinterpret_cast<FnDrawWalkNear>(origWalkNear);
-    }
+    bool okWalk = false;
+    bool okDef = false;
+    if (ok == 5) {
+        void** rqVtbl = reinterpret_cast<void**>(base + kVtable_RenderQueue);
+        void* origWalkNear = nullptr;
+        okWalk = patchVtableSlot(rqVtbl, static_cast<size_t>(kSlot_RenderQueue_DrawWalkNear),
+                                 reinterpret_cast<uintptr_t>(base + kFn_RenderQueue_DrawWalkNear),
+                                 reinterpret_cast<const void*>(&hookRenderQueueDrawWalkNear),
+                                 &origWalkNear, logFn, "RenderQueue::drawWalkNear");
+        if (okWalk) {
+            g_origDrawWalkNear = reinterpret_cast<FnDrawWalkNear>(origWalkNear);
+        }
 
-    void* origWalkDef = nullptr;
-    bool okDef = patchVtableSlot(rqVtbl, static_cast<size_t>(kSlot_RenderQueue_DrawWalkDefault),
-                                 reinterpret_cast<uintptr_t>(base + kFn_RenderQueue_DrawWalkDefault),
-                                 reinterpret_cast<const void*>(&hookRenderQueueDrawWalkDefault),
-                                 &origWalkDef, logFn, "RenderQueue::drawWalkDefault");
-    if (okDef) {
-        g_origDrawWalkDefault = reinterpret_cast<FnDrawWalkDefault>(origWalkDef);
+        void* origWalkDef = nullptr;
+        okDef = patchVtableSlot(rqVtbl, static_cast<size_t>(kSlot_RenderQueue_DrawWalkDefault),
+                                reinterpret_cast<uintptr_t>(base + kFn_RenderQueue_DrawWalkDefault),
+                                reinterpret_cast<const void*>(&hookRenderQueueDrawWalkDefault),
+                                &origWalkDef, logFn, "RenderQueue::drawWalkDefault");
+        if (okDef) {
+            g_origDrawWalkDefault = reinterpret_cast<FnDrawWalkDefault>(origWalkDef);
+        }
     }
 
     g_optInstancing = cfg.optInstancing;

@@ -313,6 +313,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                                       : (distSq >= (90.0f * 90.0f))   ? 3u
                                                                       : 2u;
                 SoldierAnimCacheSlot& slot = lookupSoldierAnimSlot(obj, frame);
+                const uint32_t prevSeen = slot.seenFrame;
                 slot.seenFrame = frame;
                 if (slot.ptr != obj || frame < slot.lastFrame) {
                     slot.ptr = obj;
@@ -329,7 +330,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                         slot.accumDt = 0.0f;
                         ++g_statVisSoldiersRun;
                         objectHandleVisualUpdate(obj, effDt, getDist());
-                    } else {
+                    } else if (prevSeen != frame) {
                         slot.accumDt += time;
                         ++g_statVisSoldiersSkipped;
                     }
@@ -523,6 +524,7 @@ bool wasSoldierVisibleRecentlyImpl(void* soldier) {
 
 void resetObjectDrawerCachesImpl() {
     resetOdOccluders();
+    markFlatBinCachesDirty();
     std::fill(std::begin(g_soldierAnimCache), std::end(g_soldierAnimCache), SoldierAnimCacheSlot{});
     std::fill(std::begin(g_ragDollVisCache), std::end(g_ragDollVisCache), RagDollVisCacheSlot{});
     std::fill(std::begin(g_soldierVisSeen), std::end(g_soldierVisSeen), SoldierVisSeenSlot{});

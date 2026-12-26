@@ -461,7 +461,9 @@ void processSkinnedMeshFullOnWorker(const SkinnedWorkItem& job, const FrameSnaps
         }
 
         void* queue = translucent ? snap.transparencyQueue : cfieldAt<void*>(shader, 0x04);
-        scratch.items.push_back(PendingQueueItem{queue, entry, nullptr});
+        if (queue) {
+            scratch.items.push_back(PendingQueueItem{queue, entry, nullptr});
+        }
     }
 
     fieldAt<uint32_t>(skm, 0x20) = snap.frameOrdinal;

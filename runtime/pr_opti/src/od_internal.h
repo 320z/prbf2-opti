@@ -591,6 +591,7 @@ void walkFlatBinNodes(uint32_t startIdx,
 }
 
 void reserveSpatialCacheArenas();
+void markFlatBinCachesDirty();
 void installSpatialCacheHooks(uint8_t* exeBase, LogFn logFn);
 QuadMirror* findQuadMirrorLocked(void* culler);
 FlatBinCache* ensureFlatBinTree(void* culler);

@@ -378,6 +378,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
         g_ogUpdate(self, view);
         g_ogCellCache.valid = false;
         g_cellMinD2Valid = false;
+        resetLowLodCaches();
         return;
     }
 

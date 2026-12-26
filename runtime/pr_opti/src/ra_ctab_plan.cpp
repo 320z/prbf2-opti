@@ -778,6 +778,7 @@ static void buildInstancingPlan(PassPlan& plan,
         D3DCAPS9 caps{};
         if (SUCCEEDED(dev->GetDeviceCaps(&caps))) {
             g_instCapsOk = ((caps.VertexShaderVersion & 0xFFFFu) >= 0x0300u);
+            g_instMaxStreams = (caps.MaxStreams > 0u) ? caps.MaxStreams : 16u;
         }
     }
     if (!g_instCapsOk) {

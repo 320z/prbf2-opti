@@ -47,7 +47,7 @@ using FnStateMgrOnResetDevice = void (__attribute__((thiscall)) *)(void* self);
 FnStateMgrOnResetDevice g_origStateMgrOnResetDevice = nullptr;
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnLostDevice(void* self) {
-    propti::resetRaShaderCaches();
+    propti::notifyDeviceReset();
     if (g_origStateMgrOnLostDevice) {
         g_origStateMgrOnLostDevice(self);
     }
@@ -298,6 +298,7 @@ void notifyLevelReset() {
     resetRaShaderCaches();
     resetTerrainCaches();
     resetEnqueueCaches();
+    resetHudOptCaches();
     resetObjectDrawerCaches();
     resetOverGrowthCaches();
     resetSimCaches();
@@ -317,6 +318,7 @@ void notifyDeviceReset() {
     resetRaShaderCaches();
     resetTerrainCaches();
     resetEnqueueCaches();
+    resetHudOptCaches();
 }
 
 } // namespace propti

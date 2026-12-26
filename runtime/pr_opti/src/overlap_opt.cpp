@@ -251,9 +251,7 @@ inline void recordWorkerUs(int64_t dtTicks, std::atomic<uint32_t>& totalUs, std:
     const uint32_t us = static_cast<uint32_t>(static_cast<double>(dtTicks) * g_qpcToUs);
     totalUs.fetch_add(us, std::memory_order_relaxed);
     uint32_t cur = maxUs.load(std::memory_order_relaxed);
-    if (us > cur) {
-        maxUs.store(us, std::memory_order_relaxed);
-    }
+    while (us > cur && !maxUs.compare_exchange_weak(cur, us, std::memory_order_relaxed, std::memory_order_relaxed)) {}
 }
 
 void runPsmJob(void* raw) {
@@ -650,6 +648,9 @@ void onRenderFrameEndOverlapHook() {
 }
 
 void resetOverlapCaches() {
+    joinPsmIfNeeded();
+    g_pendingSound.valid = false;
+    joinSoundIfNeeded();
     g_terrainHooked = false;
     g_hookedTerrainVtbl = nullptr;
     g_lastRejectedTerrainVtbl = nullptr;

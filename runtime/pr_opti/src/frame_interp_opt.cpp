@@ -74,7 +74,7 @@ void interpObjectImpl(FrameInterpRaw* self, void* obj, float fraction, bool useG
         }
 
         void* const parent = *reinterpret_cast<void* const*>(cb + 0x28);
-        const bool eligible = !parent || (classId == g_cidSoldierTemplate) || isRotBundle;
+        const bool eligible = !parent || (useGuards && classId == g_cidSoldierTemplate) || isRotBundle;
 
         if (eligible) {
             const Mat4* currentTransform = parent

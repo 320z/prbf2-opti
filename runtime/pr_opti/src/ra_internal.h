@@ -604,6 +604,7 @@ extern std::vector<std::string> g_compiledPlanSummary;
 extern bool g_optInstancing;
 extern bool g_instCapsChecked;
 extern bool g_instCapsOk;
+extern uint32_t g_instMaxStreams;
 extern InstDeclCache g_instDeclCache;
 extern InstanceBufferRing g_instVbRing;
 extern uint64_t g_statInstShadersBuilt;
@@ -624,16 +625,15 @@ inline void resetDirectCachesAfterPreDraw() noexcept {
     g_lastTexValidMask = 0;
     g_dedupValidMask = 0;
     g_lastDirectLightsRegs = 0;
+    g_lastRsValid[0] = g_lastRsValid[1] = g_lastRsValid[2] = g_lastRsValid[3] = false;
     g_templateDirectDirty = true;
 }
 
 inline void resetAllPassCaches() noexcept {
     resetDirectCachesAfterPreDraw();
-    g_lastRsValid[0] = g_lastRsValid[1] = g_lastRsValid[2] = g_lastRsValid[3] = false;
     g_directTexTouchedMask = 0;
     g_effectDirty = false;
     g_materialStateDirty = true;
-    g_templateDirectDirty = true;
 }
 
 // ---------------------------------------------------------------------------

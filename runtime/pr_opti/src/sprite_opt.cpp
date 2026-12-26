@@ -211,12 +211,14 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
             *reinterpret_cast<uint32_t*>(p + 0x88) = static_cast<uint32_t>(lutIdx);
             *reinterpret_cast<uint32_t*>(p + 0x3C) = sinCosTable[lutIdx];
 
-            if (numUvFrames > 0u) {
+            if (numUvFrames > 0u && uvCols > 0u) {
                 const float frameF = *reinterpret_cast<float*>(p + 0x78) + effDt * uvSpeed;
                 *reinterpret_cast<float*>(p + 0x78) = frameF;
-                const int32_t frameI = fastFloorInt(frameF);
+                const int32_t frameI = fastFloorIntGuarded(frameF);
                 *reinterpret_cast<float*>(p + 0x30) = frameF - static_cast<float>(frameI);
-                const uint32_t curFrame = static_cast<uint32_t>(frameI) % numUvFrames;
+                int32_t wrapped = frameI % static_cast<int32_t>(numUvFrames);
+                if (wrapped < 0) wrapped += static_cast<int32_t>(numUvFrames);
+                const uint32_t curFrame = static_cast<uint32_t>(wrapped);
                 if (curFrame != (pFlags & 0xFu)) {
                     *reinterpret_cast<uint32_t*>(p + 0x54) = (pFlags & ~0xFu) | (curFrame & 0xFu);
                     const uint32_t nextFrame = (curFrame + 1u) % numUvFrames;

@@ -629,6 +629,7 @@ void resetEnqueueCachesImpl() {
         s = HeightProbeSlot{};
     }
     g_cachedSnap.valid = false;
+    g_bmZeroMatCached = nullptr;
 }
 
 void logEnqueueStatsImpl(LogFn logFn) {
