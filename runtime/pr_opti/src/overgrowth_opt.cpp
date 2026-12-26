@@ -296,6 +296,19 @@ struct PatchSlice {
     uint32_t prefixStart;
 };
 
+struct LowLodCellMargin {
+    const OverGrowthCellRaw* cell = nullptr;
+    const OverGrowthPatchRaw* patch = nullptr;
+    Vec3 camPos{};
+    float safeMarginSq = 0.0f;
+    uint32_t closeDistBits = 0;
+    uint32_t viewDistScaleBits = 0;
+    uint32_t lowSize = 0;
+    uint8_t hasClose = 0;
+    uint8_t empty = 0;
+    uint8_t valid = 0;
+};
+
 std::vector<TypeCullMeta> g_typeMeta;
 std::vector<PatchSlice> g_patchSlices;
 std::vector<uint32_t> g_patchStamp;
@@ -303,6 +316,7 @@ uint32_t g_patchStampGen = 0;
 std::vector<uint32_t> g_geomStamp;
 uint32_t g_geomStampGen = 0;
 std::vector<LowLodJob> g_lowLodJobs;
+std::vector<LowLodCellMargin> g_lowLodMargins;
 std::vector<OgFastRebuildJob> g_fastRebJobs;
 std::vector<uint32_t> g_fastPackIndices;
 std::vector<CellCand> g_visCandCells;
@@ -378,6 +392,7 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
         g_ogUpdate(self, view);
         g_ogCellCache.valid = false;
         g_cellMinD2Valid = false;
+        g_lowLodMargins.clear();
         resetLowLodCaches();
         return;
     }
@@ -440,6 +455,12 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
         stampGen = g_patchStampGen;
     }
 
+    const uint32_t closeDistBits = floatBits(self->closeDistance);
+    const uint32_t viewDistScaleBits = floatBits(self->viewDistanceScale);
+    if (g_lowLodMargins.size() != cellCount) {
+        g_lowLodMargins.assign(cellCount, LowLodCellMargin{});
+    }
+
     g_visCandCells.clear();
     uint32_t jobCount = 0u;
     size_t totalInsts = 0;
@@ -476,6 +497,23 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
             if (!inReach && !cell->hasCloseOverride) continue;
 
             const uint8_t patchChanged = (cell->lastPatch != patch) ? 1u : 0u;
+            if (!patchChanged) {
+                const LowLodCellMargin& m = g_lowLodMargins[idx];
+                if (m.valid && m.cell == cell && m.patch == patch &&
+                    m.closeDistBits == closeDistBits &&
+                    m.viewDistScaleBits == viewDistScaleBits &&
+                    m.lowSize == static_cast<uint32_t>(cell->lowLodInsts.size()) &&
+                    m.hasClose == cell->hasCloseOverride &&
+                    m.empty == cell->empty) {
+                    const float cdx = camPos.x - m.camPos.x;
+                    const float cdy = camPos.y - m.camPos.y;
+                    const float cdz = camPos.z - m.camPos.z;
+                    if (cdx * cdx + cdy * cdy + cdz * cdz < m.safeMarginSq) {
+                        continue;
+                    }
+                }
+            }
+
             totalInsts += patch->instances.size();
             if (jobCount >= g_lowLodJobs.size()) {
                 g_lowLodJobs.emplace_back();
@@ -483,6 +521,8 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
             LowLodJob& job = g_lowLodJobs[jobCount++];
             job.cell = cell;
             job.patch = patch;
+            job.cellIdx = static_cast<uint32_t>(idx);
+            job.minMargin = 0.0f;
             job.patchChanged = patchChanged;
             job.needsRebuild = 0u;
             job.invalidGeom = 0u;
@@ -504,11 +544,31 @@ void updateOverGrowthFast(OverGrowthRaw* self, void* view,
     const int64_t tDiff = g_logEnabled ? qpcNow() : 0;
     if (g_logEnabled) g_ticksOgLodDiff += (tDiff - tBase);
 
-    // Collect dirty cells and rebuild via cached zero-alloc SSE2 packer (parallel when >= 2 cells).
+    // Collect dirty cells and update exact per-cell camera-delta margins on unchanged cells.
     uint32_t dirtyCount = 0;
     for (uint32_t ji = 0; ji < jobCount; ++ji) {
         LowLodJob& job = g_lowLodJobs[ji];
-        if (!job.needsRebuild) continue;
+        LowLodCellMargin& m = g_lowLodMargins[job.cellIdx];
+        if (!job.needsRebuild) {
+            // 1cm safety pad covers float32 sqrt / triangle-inequality rounding.
+            const float safe = (job.minMargin > 0.01f) ? (job.minMargin - 0.01f) : 0.0f;
+            if (safe > 0.0f) {
+                m.cell = job.cell;
+                m.patch = job.patch;
+                m.camPos = camPos;
+                m.safeMarginSq = safe * safe;
+                m.closeDistBits = closeDistBits;
+                m.viewDistScaleBits = viewDistScaleBits;
+                m.lowSize = static_cast<uint32_t>(job.cell->lowLodInsts.size());
+                m.hasClose = job.cell->hasCloseOverride;
+                m.empty = job.cell->empty;
+                m.valid = 1u;
+            } else {
+                m.valid = 0u;
+            }
+            continue;
+        }
+        m.valid = 0u;
         if (dirtyCount >= g_fastRebJobs.size()) {
             g_fastRebJobs.emplace_back();
         }

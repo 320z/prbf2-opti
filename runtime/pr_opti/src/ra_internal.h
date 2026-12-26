@@ -717,6 +717,7 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
                                  uint32_t numBuckets,
                                  uint8_t* globalConstBlk,
                                  bool& outBucket0PreApplied,
+                                 bool& outBucket0Failed,
                                  const PassPlan*& outCallPlan,
                                  IDirect3DVertexShader9*& outCallOrigVs,
                                  uint32_t& outCallVbBaseOffset);

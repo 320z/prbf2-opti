@@ -88,6 +88,8 @@ struct RagDollVisCacheSlot {
     float posY = 0.0f;
     float posZ = 0.0f;
     uint32_t seenFrame = 0;
+    uint32_t lastFrame = 0;
+    float accumDt = 0.0f;
     uint8_t appliedAsleep = 0;
 };
 constexpr uint32_t kRagDollCacheSets = 128u;
@@ -197,6 +199,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/,
     g_visDistCandidates.clear();
     g_sortScratch.resize(n);
     KeyPtrEntry<void>* entries = g_sortScratch.data();
+    bool isSorted = true;
+    uint32_t prevKey = 0u;
     for (size_t i = 0; i < n; ++i) {
         if (i + 8 < n && first[i + 8]) {
             _mm_prefetch(static_cast<const char*>(first[i + 8]), _MM_HINT_T0);
@@ -206,7 +210,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/,
             if (pGeom) {
                 const auto* pBytes = static_cast<const char*>(pGeom);
                 _mm_prefetch(pBytes, _MM_HINT_T0);
-                _mm_prefetch(pBytes + 0x280, _MM_HINT_T0);
+                if (g_vtableStaticMesh && *reinterpret_cast<void* const*>(pGeom) == g_vtableStaticMesh) {
+                    _mm_prefetch(pBytes + 0x280, _MM_HINT_T0);
+                }
             }
         }
         void* obj = first[i];
@@ -217,21 +223,26 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/,
             }
             geom = objectGeometry(obj);
         }
-        entries[i].key = geom ? fastGeomSortKey(geom) : 0xFFFFFFFFu;
+        const uint32_t k = geom ? fastGeomSortKey(geom) : 0xFFFFFFFFu;
+        if (k < prevKey) isSorted = false;
+        prevKey = k;
+        entries[i].key = k;
         entries[i].ptr = obj;
     }
     g_visDistCandFirst = first;
     g_visDistCandSize = n;
     g_visDistCandValid = true;
 
-    KeyPtrEntry<void>* tmpPtr = nullptr;
-    if (n >= 128u) {
-        g_sortTmp.resize(n);
-        tmpPtr = g_sortTmp.data();
-    }
-    const KeyPtrEntry<void>* sorted = radixSortKeyPtr<void>(entries, tmpPtr, n, 128u);
-    for (size_t i = 0; i < n; ++i) {
-        first[i] = sorted[i].ptr;
+    if (!isSorted) {
+        KeyPtrEntry<void>* tmpPtr = nullptr;
+        if (n >= 128u) {
+            g_sortTmp.resize(n);
+            tmpPtr = g_sortTmp.data();
+        }
+        const KeyPtrEntry<void>* sorted = radixSortKeyPtr<void>(entries, tmpPtr, n, 128u);
+        for (size_t i = 0; i < n; ++i) {
+            first[i] = sorted[i].ptr;
+        }
     }
     if (g_logEnabled) g_ticksSort += (qpcNow() - t0);
 }
@@ -345,6 +356,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                 const float rz = *reinterpret_cast<const float*>(ragDoll + 0x28);
                 void* const geom = objectGeometry(obj);
                 RagDollVisCacheSlot& rslot = lookupRagDollVisSlot(obj, frame);
+                const uint32_t prevSeen = rslot.seenFrame;
                 rslot.seenFrame = frame;
                 if (awake == 0 &&
                     rslot.appliedAsleep != 0 &&
@@ -356,7 +368,24 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                     ++g_statVisRagSkipped;
                     return;
                 }
-                objectHandleVisualUpdate(obj, time, getDist());
+                float effDt = time;
+                if (awake != 0 && distSq >= (90.0f * 90.0f) &&
+                    rslot.soldier == obj && rslot.ragDoll == ragDoll &&
+                    rslot.geom == geom && rslot.charMode == charMode &&
+                    frame >= rslot.lastFrame) {
+                    const uint32_t stride = (distSq >= (150.0f * 150.0f)) ? 4u : 2u;
+                    const uint32_t age = frame - rslot.lastFrame;
+                    const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(obj) >> 6) % stride);
+                    if (!(age >= stride || (age >= stride - 1u && (frame % stride) == phase))) {
+                        if (prevSeen != frame) {
+                            rslot.accumDt += time;
+                            ++g_statVisRagSkipped;
+                        }
+                        return;
+                    }
+                    effDt = rslot.accumDt + time;
+                }
+                objectHandleVisualUpdate(obj, effDt, getDist());
                 rslot.soldier = obj;
                 rslot.ragDoll = const_cast<uint8_t*>(ragDoll);
                 rslot.geom = geom;
@@ -364,6 +393,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDraw
                 rslot.posX = rx;
                 rslot.posY = ry;
                 rslot.posZ = rz;
+                rslot.lastFrame = frame;
+                rslot.accumDt = 0.0f;
                 rslot.appliedAsleep = (awake == 0) ? 1u : 0u;
                 ++g_statVisSoldiersOther;
                 ++g_statVisSoldOthRag;

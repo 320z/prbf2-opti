@@ -216,6 +216,8 @@ struct TypeCullMeta {
 struct alignas(64) LowLodJob {
     OverGrowthCellRaw* cell = nullptr;
     OverGrowthPatchRaw* patch = nullptr;
+    uint32_t cellIdx = 0;
+    float minMargin = 0.0f;
     uint8_t patchChanged = 0;
     uint8_t needsRebuild = 0;
     uint8_t invalidGeom = 0;
@@ -341,7 +343,8 @@ bool cellLowLodMatchesExact(const OverGrowthCellRaw* cell,
                             const Vec3& camPos,
                             const std::vector<TypeCullMeta>& typeMeta,
                             std::vector<OverGrowthInstanceRaw*>* outNewInsts = nullptr,
-                            uint8_t* outInvalidGeom = nullptr);
+                            uint8_t* outInvalidGeom = nullptr,
+                            float* outMinMargin = nullptr);
 void lowLodEvalWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* rawCtx);
 void resetLowLodCaches();
 

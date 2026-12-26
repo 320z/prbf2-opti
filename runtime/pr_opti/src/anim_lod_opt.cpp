@@ -351,7 +351,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
     }
 
     const float rawMaxMs = (g_ragClientMaxMsPtr && *g_ragClientMaxMsPtr) ? **g_ragClientMaxMsPtr : 1.0f;
-    const float maxClientMs = (rawMaxMs > 0.35f) ? rawMaxMs : 0.35f;
+    const float maxClientMs = (rawMaxMs > 0.15f) ? rawMaxMs : 0.15f;
     const uint64_t deadline = sortFromViewer
         ? (g_ragUseTsc
             ? (rdtscNow() + static_cast<uint64_t>(static_cast<double>(maxClientMs) * g_ragTscPerMs))

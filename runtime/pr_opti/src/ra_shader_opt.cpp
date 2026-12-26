@@ -596,18 +596,21 @@ static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(
     uint8_t* const globalConstBlk = getGlobalConstBlock(g_raShaderConstantsPtr);
 
     bool bucket0PreApplied = false;
+    bool bucket0Failed = false;
     const PassPlan* callPlan = nullptr;
     IDirect3DVertexShader9* callOrigVs = nullptr;
     uint32_t callVbBaseOffset = 0;
     const bool callInstActive =
         (g_optInstancing && fastRaSlotsOk && !isInstProbeEnabled() &&
          tryPrepareInstancedWalkNear(shader, items, nextArr, count, numBuckets, globalConstBlk,
-                                      bucket0PreApplied, callPlan, callOrigVs, callVbBaseOffset));
+                                      bucket0PreApplied, bucket0Failed, callPlan, callOrigVs, callVbBaseOffset));
 
     uint32_t failedBucket = numBuckets;
     if (callInstActive) {
         failedBucket = executeInstancedWalkNear(shader, items, nextArr, numBuckets,
                                                 callPlan, callOrigVs, callVbBaseOffset, globalConstBlk);
+    } else if (bucket0Failed) {
+        failedBucket = 0;
     } else {
         for (uint32_t b = 0; b < numBuckets; ++b) {
             const MatBucket& bucket = g_walkNearBuckets[b];

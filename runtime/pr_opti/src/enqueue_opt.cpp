@@ -738,7 +738,7 @@ bool shouldRunHeightProbe(void* mesh, uint32_t frame, double nowSec, float x, fl
             if (distSq >= 0.09f) {
                 need = (ageSec >= 0.16 + stagger);
             } else {
-                need = (ageSec >= 0.50 + stagger * 2.0);
+                need = (ageSec >= 1.50 + stagger * 2.0);
             }
         }
     }

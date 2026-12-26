@@ -543,6 +543,9 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
                     __builtin_prefetch(pe.obj, 0, 1);
                     if (pe.ebCanBeDormant) {
                         __builtin_prefetch(static_cast<const uint8_t*>(pe.obj) + 0x15C, 0, 1);
+                        if (pe.ebCanBeDormant == 2u) {
+                            __builtin_prefetch(static_cast<const uint8_t*>(pe.obj) + 0xB8, 0, 1);
+                        }
                     }
                 }
             }

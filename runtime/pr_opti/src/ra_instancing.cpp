@@ -751,6 +751,67 @@ static void packInstancesToVbImpl(float* dstBase,
     const InstPackStep* stepArr = steps.data();
     const size_t nSteps = steps.size();
 
+    // Fast path for the 2 dominant opaque StaticMesh layouts:
+    //   2-step (stride 28): Mat4T4 (block 1) + Mat4T3 (block 1)
+    //   3-step (stride 32): Mat4T4 (block 1) + Mat4T3 (block 1) + Vec4 (block 1)
+    if (nSteps == 2u && strideFloats == 28u &&
+        stepArr[0].kind == InstPackKind::Mat4T4 && stepArr[0].blockIdx == 1u && stepArr[0].dstFloats == 0u &&
+        stepArr[1].kind == InstPackKind::Mat4T3 && stepArr[1].blockIdx == 1u && stepArr[1].dstFloats == 16u) {
+        const uint32_t off0 = stepArr[0].byteOffset + 4u;
+        const uint32_t off1 = stepArr[1].byteOffset + 4u;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (i + 2u < count) {
+                RenderQueueEntryRaw* ne = entries[i + 2u].e;
+                __builtin_prefetch(ne, 0, 1);
+                if (ne->objectParameters) __builtin_prefetch(ne->objectParameters, 0, 1);
+            }
+            const auto* blk = static_cast<const uint8_t*>(entries[i].e->objectParameters);
+            float* const out = dstBase + static_cast<size_t>(i) * 28u;
+            if (!blk) {
+                std::memset(out, 0, 28u * sizeof(float));
+                continue;
+            }
+            if constexpr (AlignedDst) {
+                transpose4x4Aligned(reinterpret_cast<const float*>(blk + off0), out);
+                transpose4x3Aligned(reinterpret_cast<const float*>(blk + off1), out + 16);
+            } else {
+                transpose4x4(reinterpret_cast<const float*>(blk + off0), out);
+                transpose4x3(reinterpret_cast<const float*>(blk + off1), out + 16);
+            }
+        }
+        return;
+    }
+    if (nSteps == 3u && strideFloats == 32u &&
+        stepArr[0].kind == InstPackKind::Mat4T4 && stepArr[0].blockIdx == 1u && stepArr[0].dstFloats == 0u &&
+        stepArr[1].kind == InstPackKind::Mat4T3 && stepArr[1].blockIdx == 1u && stepArr[1].dstFloats == 16u &&
+        stepArr[2].kind == InstPackKind::Vec4   && stepArr[2].blockIdx == 1u && stepArr[2].dstFloats == 28u) {
+        const uint32_t off0 = stepArr[0].byteOffset + 4u;
+        const uint32_t off1 = stepArr[1].byteOffset + 4u;
+        const uint32_t off2 = stepArr[2].byteOffset + 4u;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (i + 2u < count) {
+                RenderQueueEntryRaw* ne = entries[i + 2u].e;
+                __builtin_prefetch(ne, 0, 1);
+                if (ne->objectParameters) __builtin_prefetch(ne->objectParameters, 0, 1);
+            }
+            const auto* blk = static_cast<const uint8_t*>(entries[i].e->objectParameters);
+            float* const out = dstBase + static_cast<size_t>(i) * 32u;
+            if (!blk) {
+                std::memset(out, 0, 32u * sizeof(float));
+                continue;
+            }
+            if constexpr (AlignedDst) {
+                transpose4x4Aligned(reinterpret_cast<const float*>(blk + off0), out);
+                transpose4x3Aligned(reinterpret_cast<const float*>(blk + off1), out + 16);
+            } else {
+                transpose4x4(reinterpret_cast<const float*>(blk + off0), out);
+                transpose4x3(reinterpret_cast<const float*>(blk + off1), out + 16);
+            }
+            storeFloat4<AlignedDst>(out + 28, _mm_loadu_ps(reinterpret_cast<const float*>(blk + off2)));
+        }
+        return;
+    }
+
     for (uint32_t i = 0; i < count; ++i) {
         if (i + 2u < count) {
             RenderQueueEntryRaw* ne = entries[i + 2u].e;
@@ -872,11 +933,13 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
                                  uint32_t numBuckets,
                                  uint8_t* globalConstBlk,
                                  bool& outBucket0PreApplied,
+                                 bool& outBucket0Failed,
                                  const PassPlan*& outCallPlan,
                                  IDirect3DVertexShader9*& outCallOrigVs,
                                  uint32_t& outCallVbBaseOffset) {
     using namespace proffsets::renddx9;
     outBucket0PreApplied = false;
+    outBucket0Failed = false;
     outCallPlan = nullptr;
     outCallOrigVs = nullptr;
     outCallVbBaseOffset = 0;
@@ -887,6 +950,7 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
     void* mat0 = b0.material;
     void** mat0Vtbl = *reinterpret_cast<void***>(mat0);
     if (reinterpret_cast<FnApplyStreams>(mat0Vtbl[kSlot_Mat_ApplyStreams])(mat0, shader) == 0) {
+        outBucket0Failed = true;
         return false;
     }
 
@@ -913,6 +977,10 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
     g_instBucketBuf.clear();
     g_instBucketRanges.resize(numBuckets);
     uint32_t multiInstBuckets = 0;
+    const bool hasBatchKey =
+        !plan0->instanceFallbackOps.empty() ||
+        !plan0->instBatchSharedOps.empty() ||
+        plan0->instStmPsFixup.active;
 
     for (uint32_t b = 0; b < numBuckets; ++b) {
         const uint32_t startOff = static_cast<uint32_t>(g_instBucketBuf.size());
@@ -941,16 +1009,19 @@ bool tryPrepareInstancedWalkNear(RaShaderRaw* shader,
             if (nk != 0xFFFFFFFFu) {
                 RenderQueueEntryRaw* ne = items[nk];
                 __builtin_prefetch(ne, 0, 1);
-                if (ne->objectParameters) __builtin_prefetch(ne->objectParameters, 0, 1);
+                if (hasBatchKey && ne->objectParameters) __builtin_prefetch(ne->objectParameters, 0, 1);
             }
             RenderQueueEntryRaw* e = items[k];
             if (!e->clipPlanes.empty() || e->tail10C != 0) {
                 clipOrTail = true;
                 break;
             }
-            const uint64_t key = computeInstBatchKey(plan0, e, globalConstBlk);
-            if (ord == 0) k0 = key;
-            else if (key != k0) allSameKey = false;
+            uint64_t key = 0ULL;
+            if (hasBatchKey) {
+                key = computeInstBatchKey(plan0, e, globalConstBlk);
+                if (ord == 0) k0 = key;
+                else if (key != k0) allSameKey = false;
+            }
             g_instBucketBuf.push_back(InstSortEntry{key, ord++, e});
             k = nk;
         }

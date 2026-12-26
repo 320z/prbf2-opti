@@ -29,9 +29,12 @@ struct TechCacheEntry {
     const void* self;
     const void* d3dx;
     const void* techPtr;
+    uint64_t nameHash;
 };
-constexpr size_t kTechCacheSize = 64u;
-TechCacheEntry g_techCache[kTechCacheSize] = {};
+constexpr size_t kTechCacheSets = 64u;
+constexpr size_t kTechCacheWays = 2u;
+TechCacheEntry g_techCache[kTechCacheSets * kTechCacheWays] = {};
+uint8_t g_techCacheMru[kTechCacheSets] = {};
 
 struct TexParamSlot {
     bool valid = false;
@@ -91,7 +94,7 @@ struct ParamCacheScope {
 };
 
 // ---------------------------------------------------------------------------
-// T2: Global Effect::setTechnique 64-entry direct-mapped cache
+// T2: Global Effect::setTechnique 128-entry 2-way set-associative cache
 // ---------------------------------------------------------------------------
 PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookEffectSetTechnique(void* self, const VC71String* name) {
     if (!self || !name) {
@@ -101,35 +104,60 @@ PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookEffectSetTechnique(void* sel
     const auto* bytes = static_cast<const uint8_t*>(self);
     const void* d3dx = *reinterpret_cast<void* const*>(bytes + 0x08);
     const void* techPtr = *reinterpret_cast<void* const*>(bytes + 0x34);
-    const size_t idx = (reinterpret_cast<uintptr_t>(self) >> 5) & (kTechCacheSize - 1u);
-    TechCacheEntry& slot = g_techCache[idx];
+    const char* nameStr = name->c_str();
+    const uint64_t nameHash = nameStr ? fnv1a64(nameStr, name->size) : 0ull;
+    const size_t setIdx = ((reinterpret_cast<uintptr_t>(self) >> 5) ^
+                           static_cast<size_t>(nameHash)) & (kTechCacheSets - 1u);
+    TechCacheEntry* ways = &g_techCache[setIdx * kTechCacheWays];
 
-    if (d3dx && techPtr &&
-        slot.self == self && slot.d3dx == d3dx && slot.techPtr == techPtr &&
-        vc71StringEquals(reinterpret_cast<const VC71String*>(bytes + 0x38), name)) {
-        const void* wantHandle = *reinterpret_cast<void* const*>(
-            static_cast<const uint8_t*>(techPtr) + 0x1C);
-        void** d3dxVtbl = *reinterpret_cast<void***>(const_cast<void*>(d3dx));
-        if (wantHandle && d3dxVtbl) {
-            // ID3DXEffect::SetTechnique is at +0xE8, GetCurrentTechnique at +0xEC (d3dx9effect.h).
-            auto getCurTech = reinterpret_cast<FnD3dxGetCurrentTechnique>(d3dxVtbl[0xEC / 4]);
-            if (getCurTech(d3dx) == wantHandle) {
-                ++g_techSkip;
-                return 1;
+    for (size_t w = 0; w < kTechCacheWays; ++w) {
+        const TechCacheEntry& slot = ways[w];
+        if (d3dx && techPtr &&
+            slot.self == self && slot.d3dx == d3dx &&
+            slot.nameHash == nameHash && slot.techPtr == techPtr &&
+            vc71StringEquals(reinterpret_cast<const VC71String*>(bytes + 0x38), name)) {
+            const void* wantHandle = *reinterpret_cast<void* const*>(
+                static_cast<const uint8_t*>(techPtr) + 0x1C);
+            void** d3dxVtbl = *reinterpret_cast<void***>(const_cast<void*>(d3dx));
+            if (wantHandle && d3dxVtbl) {
+                // ID3DXEffect::SetTechnique is at +0xE8, GetCurrentTechnique at +0xEC (d3dx9effect.h).
+                auto getCurTech = reinterpret_cast<FnD3dxGetCurrentTechnique>(d3dxVtbl[0xEC / 4]);
+                if (getCurTech(d3dx) == wantHandle) {
+                    g_techCacheMru[setIdx] = static_cast<uint8_t>(w);
+                    ++g_techSkip;
+                    return 1;
+                }
+                auto setTech = reinterpret_cast<FnD3dxSetTechnique>(d3dxVtbl[0xE8 / 4]);
+                if (SUCCEEDED(setTech(d3dx, wantHandle))) {
+                    g_techCacheMru[setIdx] = static_cast<uint8_t>(w);
+                    ++g_techFastSet;
+                    return 1;
+                }
             }
-            auto setTech = reinterpret_cast<FnD3dxSetTechnique>(d3dxVtbl[0xE8 / 4]);
-            if (SUCCEEDED(setTech(d3dx, wantHandle))) {
-                ++g_techFastSet;
-                return 1;
-            }
+            break;
         }
     }
 
     const uint8_t ok = g_origSetTechnique(self, name);
     if (ok) {
-        slot.self = self;
-        slot.d3dx = *reinterpret_cast<void* const*>(bytes + 0x08);
-        slot.techPtr = *reinterpret_cast<void* const*>(bytes + 0x34);
+        const void* newD3dx = *reinterpret_cast<void* const*>(bytes + 0x08);
+        const void* newTech = *reinterpret_cast<void* const*>(bytes + 0x34);
+        size_t victim = (g_techCacheMru[setIdx] ^ 1u) & 1u;
+        for (size_t w = 0; w < kTechCacheWays; ++w) {
+            if (ways[w].self == self && ways[w].d3dx == newD3dx && ways[w].nameHash == nameHash) {
+                victim = w;
+                break;
+            }
+            if (!ways[w].self) {
+                victim = w;
+                break;
+            }
+        }
+        ways[victim].self = self;
+        ways[victim].d3dx = newD3dx;
+        ways[victim].techPtr = newTech;
+        ways[victim].nameHash = nameHash;
+        g_techCacheMru[setIdx] = static_cast<uint8_t>(victim);
     }
     ++g_techMiss;
     return ok;
@@ -404,6 +432,7 @@ bool installTerrainOptHooks(HMODULE rendMod, const Config& cfg, TerrainOptLogFn 
     uint8_t* rendBase = reinterpret_cast<uint8_t*>(rendMod);
 
     std::memset(g_techCache, 0, sizeof(g_techCache));
+    std::memset(g_techCacheMru, 0, sizeof(g_techCacheMru));
     resetParamCache();
     g_paramCache.active = false;
 
@@ -421,6 +450,7 @@ bool installTerrainOptHooks(HMODULE rendMod, const Config& cfg, TerrainOptLogFn 
 
 void resetTerrainCaches() {
     std::memset(g_techCache, 0, sizeof(g_techCache));
+    std::memset(g_techCacheMru, 0, sizeof(g_techCacheMru));
     resetParamCache();
     g_paramCache.active = false;
 }

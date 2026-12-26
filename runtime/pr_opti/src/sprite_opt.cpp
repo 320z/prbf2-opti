@@ -314,35 +314,15 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSpriteParticlePrep(
         return;
     }
 
-    *reinterpret_cast<float*>(self + 0x1C3C) = frameDt;
-
-    const Mat4* viewMat  = reinterpret_cast<FnGetMat4>(vtblOf(view)[0x68 / 4])(view);
-    const Mat4* worldMat = reinterpret_cast<FnGetMat4>(vtblOf(view)[0x64 / 4])(view);
-    const Mat4* projMat  = reinterpret_cast<FnGetMat4>(vtblOf(view)[0x6C / 4])(view);
-
-    std::memcpy(self + 0x1C58, viewMat, sizeof(Mat4));
-    Mat4 invWorld{};
-    g_fnSpriteMat4Invert(worldMat, &invWorld);
-    g_fnSpriteMat4Mult(reinterpret_cast<Mat4*>(self + 0x1C98), &invWorld, projMat);
-
-    *reinterpret_cast<uint32_t*>(self + 0x1D18) = g_spriteScalarPtr ? *g_spriteScalarPtr : 0u;
-    *reinterpret_cast<float*>(self + 0x1D1C) = 255.0f;
-    *reinterpret_cast<uint32_t*>(self + 0x1D20) = 0;
-    *reinterpret_cast<uint32_t*>(self + 0x1D24) = 0;
-
-    *reinterpret_cast<float*>(self + 0x1C40) = viewMat->m[2];
-    *reinterpret_cast<float*>(self + 0x1C44) = viewMat->m[6];
-    *reinterpret_cast<float*>(self + 0x1C48) = viewMat->m[10];
-    *reinterpret_cast<float*>(self + 0x1C4C) = viewMat->m[14];
-
-    const FrustumSSE frustumSse = buildFrustumSSE(frustumPlanes);
-    const float nearPlane = reinterpret_cast<FnGetFlt>(vtblOf(view)[0x34 / 4])(view);
-    const Vec3 camPos{worldMat->m[12], worldMat->m[13], worldMat->m[14]};
-    const uint8_t* psm = g_psmGlobalPtr ? static_cast<const uint8_t*>(*g_psmGlobalPtr) : nullptr;
-    void* rendBase = g_rendBaseGlobalPtr ? *g_rendBaseGlobalPtr : nullptr;
-    const uint32_t frameOrd = rendBase
-        ? reinterpret_cast<FnGetU32>(vtblOf(rendBase)[0x54 / 4])(rendBase)
-        : 0u;
+    const Mat4* viewMat = nullptr;
+    const Mat4* worldMat = nullptr;
+    const Mat4* projMat = nullptr;
+    FrustumSSE frustumSse{};
+    float nearPlane = 0.0f;
+    Vec3 camPos{};
+    const uint8_t* psm = nullptr;
+    uint32_t frameOrd = 0u;
+    bool matricesReady = false;
 
     const bool wantFlag = ((flag1P & 0xFFu) != 0u);
     void** emits = emitList->first;
@@ -357,6 +337,38 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSpriteParticlePrep(
         const uint32_t pCount = *reinterpret_cast<const uint32_t*>(emit + 0x28);
         if (emit[0x14C] == 0u && pCount == 0u) continue;
         if (reinterpret_cast<FnGetType>(vtblOf(emit)[0x04 / 4])(emit) != 0u) continue;
+
+        if (!matricesReady) {
+            matricesReady = true;
+            *reinterpret_cast<float*>(self + 0x1C3C) = frameDt;
+            viewMat  = reinterpret_cast<FnGetMat4>(vtblOf(view)[0x68 / 4])(view);
+            worldMat = reinterpret_cast<FnGetMat4>(vtblOf(view)[0x64 / 4])(view);
+            projMat  = reinterpret_cast<FnGetMat4>(vtblOf(view)[0x6C / 4])(view);
+
+            std::memcpy(self + 0x1C58, viewMat, sizeof(Mat4));
+            Mat4 invWorld{};
+            g_fnSpriteMat4Invert(worldMat, &invWorld);
+            g_fnSpriteMat4Mult(reinterpret_cast<Mat4*>(self + 0x1C98), &invWorld, projMat);
+
+            *reinterpret_cast<uint32_t*>(self + 0x1D18) = g_spriteScalarPtr ? *g_spriteScalarPtr : 0u;
+            *reinterpret_cast<float*>(self + 0x1D1C) = 255.0f;
+            *reinterpret_cast<uint32_t*>(self + 0x1D20) = 0;
+            *reinterpret_cast<uint32_t*>(self + 0x1D24) = 0;
+
+            *reinterpret_cast<float*>(self + 0x1C40) = viewMat->m[2];
+            *reinterpret_cast<float*>(self + 0x1C44) = viewMat->m[6];
+            *reinterpret_cast<float*>(self + 0x1C48) = viewMat->m[10];
+            *reinterpret_cast<float*>(self + 0x1C4C) = viewMat->m[14];
+
+            frustumSse = buildFrustumSSE(frustumPlanes);
+            nearPlane = reinterpret_cast<FnGetFlt>(vtblOf(view)[0x34 / 4])(view);
+            camPos = Vec3{worldMat->m[12], worldMat->m[13], worldMat->m[14]};
+            psm = g_psmGlobalPtr ? static_cast<const uint8_t*>(*g_psmGlobalPtr) : nullptr;
+            void* rendBase = g_rendBaseGlobalPtr ? *g_rendBaseGlobalPtr : nullptr;
+            frameOrd = rendBase
+                ? reinterpret_cast<FnGetU32>(vtblOf(rendBase)[0x54 / 4])(rendBase)
+                : 0u;
+        }
 
         const float minX = *reinterpret_cast<const float*>(emit + 0xFC);
         const float minY = *reinterpret_cast<const float*>(emit + 0x100);

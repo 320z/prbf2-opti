@@ -44,8 +44,7 @@ void processStaticMeshOnWorker(uint8_t* sm, const FrameSnapshot& snap, WorkerScr
     const float dx = snap.camMat.m[12] - transform->m[12];
     const float dy = snap.camMat.m[13] - transform->m[13];
     const float dz = snap.camMat.m[14] - transform->m[14];
-    const float distance = static_cast<float>(std::sqrt(
-        static_cast<double>(dz) * dz + static_cast<double>(dy) * dy + static_cast<double>(dx) * dx));
+    const float distance = std::sqrt(dz * dz + dy * dy + dx * dx);
     fieldAt<float>(sm, 0x288) = distance;
     fieldAt<float>(sm, 0x258) = distance; // op.tail220 (+0x38 + 0x220)
 

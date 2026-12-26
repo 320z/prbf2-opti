@@ -334,7 +334,18 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw*
         if (!geom) continue;
         if (g_vtableStaticMesh && *reinterpret_cast<void**>(geom) != g_vtableStaticMesh) continue;
 
-        const int recordCount = geomOccluderRecordCount(geom);
+        // Verified against RendDX9+0x0FC120: StaticMesh occluder records vector at +0x33C/+0x340.
+        int recordCount;
+        if (g_vtableStaticMesh) {
+            const auto* gb = static_cast<const uint8_t*>(geom);
+            const uint8_t* rFirst = *reinterpret_cast<const uint8_t* const*>(gb + 0x33C);
+            if (!rFirst) continue;
+            const uint8_t* rLast = *reinterpret_cast<const uint8_t* const*>(gb + 0x340);
+            if (rLast <= rFirst) continue;
+            recordCount = static_cast<int>(static_cast<size_t>(rLast - rFirst) / 0x24u);
+        } else {
+            recordCount = geomOccluderRecordCount(geom);
+        }
         if (recordCount <= 0) continue;
 
         const Vec3& pos = objectAbsolutePosition(obj);
@@ -467,7 +478,8 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* se
     uint32_t hiddenWithGeom = 0;
     size_t write = 0;
 
-    if (g_mtCullPrep && g_pool && g_pool->active() && count >= 96 && g_hiddenFlags.ensure(count)) {
+    if (g_mtCullPrep && g_pool && g_pool->active() && count >= 256u &&
+        count * g_flatPlanesSoA.size() >= 2048u && g_hiddenFlags.ensure(count)) {
         ++g_statMtCullDispatches;
         ParallelCullCtx ctx{first, g_hiddenFlags.ptr, planesSoA, ranges, numOcc, precise};
         g_pool->parallelFor(static_cast<uint32_t>(count), 64, &cullSliceWorker, &ctx);

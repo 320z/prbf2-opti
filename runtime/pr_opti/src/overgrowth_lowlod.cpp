@@ -441,8 +441,10 @@ bool cellLowLodMatchesExact(const OverGrowthCellRaw* cell,
                             const Vec3& camPos,
                             const std::vector<TypeCullMeta>& typeMeta,
                             std::vector<OverGrowthInstanceRaw*>* outNewInsts,
-                            uint8_t* outInvalidGeom) {
+                            uint8_t* outInvalidGeom,
+                            float* outMinMargin) {
     if (outInvalidGeom) *outInvalidGeom = 0u;
+    if (outMinMargin) *outMinMargin = 0.0f;
 
     OverGrowthInstanceRaw* instBeg = patch->instances.first;
     OverGrowthInstanceRaw* instEnd = patch->instances.last;
@@ -454,6 +456,7 @@ bool cellLowLodMatchesExact(const OverGrowthCellRaw* cell,
 
     size_t idx = 0;
     bool matched = true;
+    float minMargin = 1.0e30f;
     for (size_t i = 0; i < patchInstCount; ++i) {
         if (i + 4 < patchInstCount) {
             const char* pf = reinterpret_cast<const char*>(&instBeg[i + 4]);
@@ -467,7 +470,14 @@ bool cellLowLodMatchesExact(const OverGrowthCellRaw* cell,
             if (outNewInsts) outNewInsts->clear();
             return false;
         }
-        const bool inClose = isInstanceInClose(inst, typeMeta[gIdx], camPos);
+        const TypeCullMeta& tm = typeMeta[gIdx];
+        float distSq = 0.0f, drawRadSq = 0.0f;
+        const bool inClose = evalInstanceCloseDist(inst, tm, camPos, distSq, drawRadSq);
+        if (matched && outMinMargin) {
+            const float absDrawRad = std::fabs(tm.cullRadiusScale * inst->cullRadius + tm.extraDist);
+            const float margin = std::fabs(std::sqrt(distSq) - absDrawRad);
+            if (margin < minMargin) minMargin = margin;
+        }
 
         if (matched) {
             if (idx < lowSize) {
@@ -521,6 +531,7 @@ bool cellLowLodMatchesExact(const OverGrowthCellRaw* cell,
     const uint8_t expHasClose = (patchInstCount != lowSize) ? 1u : 0u;
     const uint8_t expEmpty = (lowSize == 0 || patchInstCount == 0) ? 1u : 0u;
     if (idx == lowSize && cell->hasCloseOverride == expHasClose && cell->empty == expEmpty) {
+        if (outMinMargin) *outMinMargin = minMargin;
         return true;
     }
     if (outNewInsts) {
@@ -575,11 +586,14 @@ void lowLodEvalWorkerSlice(uint32_t begin, uint32_t end, uint32_t /*workerIdx*/,
     for (uint32_t i = begin; i < end; ++i) {
         LowLodJob& job = jobs[i];
         if (job.patchChanged) {
+            job.minMargin = 0.0f;
             buildLowLodInstsForChangedPatch(job, camPos, typeMeta);
         } else {
             job.invalidGeom = 0u;
+            float margin = 0.0f;
             job.needsRebuild = cellLowLodMatchesExact(
-                job.cell, job.patch, camPos, typeMeta, &job.newInsts, &job.invalidGeom) ? 0u : 1u;
+                job.cell, job.patch, camPos, typeMeta, &job.newInsts, &job.invalidGeom, &margin) ? 0u : 1u;
+            job.minMargin = job.needsRebuild ? 0.0f : margin;
         }
     }
 }
