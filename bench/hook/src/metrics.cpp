@@ -431,6 +431,16 @@ std::string escapeJsonStr(const std::string& s) {
     return out;
 }
 
+uint64_t currentUnixEpochMs() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER uli{};
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    constexpr uint64_t kEpochDiff100ns = 116444736000000000ULL;
+    return (uli.QuadPart >= kEpochDiff100ns) ? ((uli.QuadPart - kEpochDiff100ns) / 10000ULL) : 0ULL;
+}
+
 } // namespace
 
 ShaderMeta MetricsTracker::analyzeShaderBytecode(const DWORD* fn) {
@@ -720,6 +730,23 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
                 cpuProf_.setSamplingActive(true);
             }
         } else {
+            if (recorded_.empty()) {
+                recordStartEpochMs_ = currentUnixEpochMs();
+            }
+            const size_t recIdx = recorded_.size();
+            if (gameHwnd_ && (recIdx == 0 || (recIdx & 3u) == 0 ||
+                              (cfg_.maxFrames > 0 && static_cast<int>(recIdx) + 1 >= cfg_.maxFrames))) {
+                HWND fg = GetForegroundWindow();
+                bool isFg = (fg == gameHwnd_) || (fg != nullptr && GetAncestor(fg, GA_ROOT) == gameHwnd_);
+                bool focusedNow = isFg && !IsIconic(gameHwnd_);
+                if (lastRecordedFocused_ >= 0 && (lastRecordedFocused_ != 0) != focusedNow) {
+                    recordedFocusTransitions_++;
+                }
+                lastRecordedFocused_ = focusedNow ? 1 : 0;
+            }
+            if (lastRecordedFocused_ == 0) {
+                recordedUnfocusedFrames_++;
+            }
             cpuProf_.onFrameEnd(true);
             recorded_.push_back(cur_);
             for (const auto& kv : shaderMap_) {
@@ -818,12 +845,24 @@ bool MetricsTracker::shouldAutoScreenshotThisFrame() const {
     return false;
 }
 
+void MetricsTracker::onPresentError() {
+    if (recording_ && scene3dActive_ && skipRenderRemaining_ == 0 && warmupRemaining_ == 0) {
+        recordedPresentErrors_++;
+    }
+}
+
 void MetricsTracker::startRecording() {
     recorded_.clear();
     recorded_.reserve(4096);
     recShaderTotals_.clear();
     recPassTotals_.clear();
     cpuProf_.resetRecorded();
+    recordStartEpochMs_ = 0;
+    recordEndEpochMs_ = 0;
+    recordedUnfocusedFrames_ = 0;
+    recordedFocusTransitions_ = 0;
+    recordedPresentErrors_ = 0;
+    lastRecordedFocused_ = -1;
     skipRenderRemaining_ = cfg_.skipRenderFrames;
     warmupRemaining_ = cfg_.warmupFrames;
     recording_ = true;
@@ -840,6 +879,7 @@ void MetricsTracker::stopAndFlush() {
     cpuProf_.setSamplingActive(false);
     if (flushed_ || recorded_.empty()) return;
     flushed_ = true;
+    recordEndEpochMs_ = currentUnixEpochMs();
 
     ensureOutDir();
     std::string csvPath = cfg_.outDir + "\\prbench_frames.csv";
@@ -1002,7 +1042,12 @@ void MetricsTracker::writeSummaryJson(const std::string& path, const SummaryStat
         "  \"avg_offscreen_dcs\": %.1f,\n"
         "  \"avg_backbuffer_dcs\": %.1f,\n"
         "  \"created_tex_mb\": %.1f,\n"
-        "  \"created_geom_mb\": %.1f,\n",
+        "  \"created_geom_mb\": %.1f,\n"
+        "  \"record_start_epoch_ms\": %llu,\n"
+        "  \"record_end_epoch_ms\": %llu,\n"
+        "  \"unfocused_frames\": %u,\n"
+        "  \"focus_transitions\": %u,\n"
+        "  \"present_errors\": %u,\n",
         cfg_.runLabel.c_str(),
         s.frames, s.totalSec,
         s.avgFps, s.p1LowFps, s.p01LowFps,
@@ -1011,7 +1056,12 @@ void MetricsTracker::writeSummaryJson(const std::string& path, const SummaryStat
         s.avgDrawCalls, s.maxDrawCalls, s.avgTriangles, s.avgTrisPerDc,
         s.avgUniqueTex, s.avgTexBinds, s.avgShaderSwitches, s.avgRsChanges,
         s.avgOffscreenDcs, s.avgBackbufferDcs,
-        s.createdTexMb, s.createdGeomMb);
+        s.createdTexMb, s.createdGeomMb,
+        static_cast<unsigned long long>(recordStartEpochMs_),
+        static_cast<unsigned long long>(recordEndEpochMs_),
+        recordedUnfocusedFrames_,
+        recordedFocusTransitions_,
+        recordedPresentErrors_);
 
     const double invFrames = (s.frames > 0) ? (1.0 / static_cast<double>(s.frames)) : 1.0;
 

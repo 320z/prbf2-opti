@@ -21,15 +21,18 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import copy
 from dataclasses import dataclass
 import getpass
 import json
 import math
 import os
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -758,6 +761,272 @@ def seed_video_profile(rt: WineRuntime, width: int, height: int, quality: str = 
             gfile.write_text(global_con, encoding="ascii")
 
 
+def _read_text_quiet(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+
+
+def read_cpu_policy() -> tuple[str, str]:
+    gov = _read_text_quiet(Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")) or "unknown"
+    epp = _read_text_quiet(Path("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")) or "n/a"
+    return gov, epp
+
+
+def detect_power_profile() -> str:
+    if not shutil.which("powerprofilesctl"):
+        return "unavailable"
+    try:
+        p = subprocess.run(
+            ["powerprofilesctl", "get"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        )
+        if p.returncode == 0 and p.stdout.strip():
+            return p.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "daemon-inactive"
+
+
+def _sample_cpu_mhz() -> tuple[float | None, float | None]:
+    freqs: list[float] = []
+    cpu_root = Path("/sys/devices/system/cpu")
+    try:
+        for p in cpu_root.glob("cpu[0-9]*/cpufreq/scaling_cur_freq"):
+            txt = _read_text_quiet(p)
+            if txt and txt.isdigit():
+                freqs.append(int(txt) / 1000.0)
+    except OSError:
+        pass
+    if not freqs:
+        return None, None
+    return sum(freqs) / len(freqs), max(freqs)
+
+
+def _query_nvidia_smi(include_name: bool = False) -> dict[str, Any] | None:
+    if not shutil.which("nvidia-smi"):
+        return None
+    fields = "clocks.current.graphics,clocks.current.memory,temperature.gpu,power.draw,pstate"
+    if include_name:
+        fields = "name," + fields
+    try:
+        p = subprocess.run(
+            ["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        )
+        if p.returncode != 0:
+            return None
+        line = (p.stdout.strip().splitlines() or [""])[0]
+        parts = [x.strip() for x in line.split(",")]
+        expected = 6 if include_name else 5
+        if len(parts) < expected:
+            return None
+        idx = 0
+        out: dict[str, Any] = {}
+        if include_name:
+            out["gpu_name"] = parts[0]
+            idx = 1
+
+        def _flt(s: str) -> float | None:
+            try:
+                return float(s)
+            except ValueError:
+                return None
+
+        out["gpu_mhz"] = _flt(parts[idx])
+        out["gpu_mem_mhz"] = _flt(parts[idx + 1])
+        out["gpu_temp_c"] = _flt(parts[idx + 2])
+        out["gpu_power_w"] = _flt(parts[idx + 3])
+        out["gpu_pstate"] = parts[idx + 4]
+        return out
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+class HardwareMonitor:
+    """Background 4 Hz sampler capturing CPU/GPU clocks, temps, and governor stability."""
+
+    def __init__(self, interval_sec: float = 0.25) -> None:
+        self.interval_sec = interval_sec
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.samples: list[dict[str, Any]] = []
+        self.start_gov, self.start_epp = read_cpu_policy()
+        self.end_gov, self.end_epp = self.start_gov, self.start_epp
+        self.power_profile = detect_power_profile()
+        init_gpu = _query_nvidia_smi(include_name=True)
+        self.gpu_name = (init_gpu or {}).get("gpu_name", "unknown")
+        self._has_nvidia = init_gpu is not None
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            ts_ms = int(time.time() * 1000)
+            cpu_avg, cpu_max = _sample_cpu_mhz()
+            gov, epp = read_cpu_policy()
+            rec: dict[str, Any] = {
+                "ts_ms": ts_ms,
+                "cpu_mhz_avg": cpu_avg,
+                "cpu_mhz_max": cpu_max,
+                "gov": gov,
+                "epp": epp,
+            }
+            if self._has_nvidia:
+                g = _query_nvidia_smi(include_name=False)
+                if g:
+                    rec.update(g)
+            self.samples.append(rec)
+            self._stop.wait(self.interval_sec)
+
+    def start(self) -> None:
+        self.start_gov, self.start_epp = read_cpu_policy()
+        self.power_profile = detect_power_profile()
+        self._thread = threading.Thread(target=self._run, name="prbench-hwmon", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        self.end_gov, self.end_epp = read_cpu_policy()
+
+    def summarize(
+        self,
+        rec_start_ms: int,
+        rec_end_ms: int,
+        unfocused_frames: int,
+        focus_transitions: int,
+        present_errors: int,
+        total_frames: int,
+        swapchain_recreations: list[int],
+        swapchain_errors: list[int],
+    ) -> dict[str, Any]:
+        # Filter samples strictly to the recorded frame window when timestamps exist.
+        # Avoid extending past rec_end_ms so powerprofilesctl teardown doesn't look like mid-run drift.
+        if rec_start_ms > 0 and rec_end_ms > rec_start_ms:
+            win = [s for s in self.samples if rec_start_ms <= s["ts_ms"] <= rec_end_ms]
+            if not win:
+                win = [s for s in self.samples if (rec_start_ms - 250) <= s["ts_ms"] <= rec_end_ms]
+            rec_sc_rec = sum(1 for ts in swapchain_recreations if rec_start_ms <= ts <= rec_end_ms)
+            rec_sc_err = sum(1 for ts in swapchain_errors if rec_start_ms <= ts <= rec_end_ms)
+        else:
+            win = self.samples[len(self.samples) // 2 :] if len(self.samples) >= 4 else self.samples
+            rec_sc_rec = len(swapchain_recreations)
+            rec_sc_err = len(swapchain_errors)
+        if not win:
+            win = self.samples
+
+        policies = [(s.get("gov") or "unknown", s.get("epp") or "n/a") for s in win if s.get("gov")]
+        distinct_policies = list(dict.fromkeys(policies))
+        gov_changed = len(distinct_policies) > 1
+        if policies:
+            eff_gov, eff_epp = max(distinct_policies, key=lambda p: policies.count(p))
+        else:
+            eff_gov, eff_epp = self.end_gov, self.end_epp
+
+        cpu_avgs = [float(s["cpu_mhz_avg"]) for s in win if s.get("cpu_mhz_avg") is not None]
+        cpu_maxs = [float(s["cpu_mhz_max"]) for s in win if s.get("cpu_mhz_max") is not None]
+        gpu_mhzs = [float(s["gpu_mhz"]) for s in win if s.get("gpu_mhz") is not None]
+        gpu_mems = [float(s["gpu_mem_mhz"]) for s in win if s.get("gpu_mem_mhz") is not None]
+        gpu_tmps = [float(s["gpu_temp_c"]) for s in win if s.get("gpu_temp_c") is not None]
+        gpu_pwrs = [float(s["gpu_power_w"]) for s in win if s.get("gpu_power_w") is not None]
+
+        taint_reasons: list[str] = []
+        if unfocused_frames > 0:
+            taint_reasons.append(f"window unfocused during recording ({unfocused_frames}/{total_frames} frames, {focus_transitions} transitions)")
+        if rec_sc_err > 0:
+            taint_reasons.append(f"DXVK swapchain creation failed during recording ({rec_sc_err}x — window occluded/minimized)")
+        if present_errors > 0:
+            taint_reasons.append(f"D3D9 Present errors during recording ({present_errors} frames)")
+        if gov_changed:
+            pol_str = " -> ".join(f"{g}/{e}" for g, e in distinct_policies)
+            taint_reasons.append(f"CPU governor/EPP shifted during recording ({pol_str})")
+        if len(gpu_mhzs) >= 4:
+            g_avg = sum(gpu_mhzs) / len(gpu_mhzs)
+            if g_avg > 0 and (max(gpu_mhzs) - min(gpu_mhzs)) / g_avg > 0.12:
+                taint_reasons.append(f"unstable GPU clock during recording ({min(gpu_mhzs):.0f}-{max(gpu_mhzs):.0f} MHz, avg {g_avg:.0f})")
+        if len(cpu_maxs) >= 4:
+            c_avg = sum(cpu_maxs) / len(cpu_maxs)
+            if c_avg > 0 and (max(cpu_maxs) - min(cpu_maxs)) / c_avg > 0.15:
+                taint_reasons.append(f"unstable peak CPU clock during recording ({min(cpu_maxs):.0f}-{max(cpu_maxs):.0f} MHz, avg {c_avg:.0f})")
+
+        env_info: dict[str, Any] = {
+            "power_profile": self.power_profile,
+            "cpu_governor": eff_gov,
+            "cpu_epp": eff_epp,
+            "cpu_governor_changed": gov_changed,
+            "samples": len(win),
+            "unfocused_frames": unfocused_frames,
+            "focus_transitions": focus_transitions,
+            "present_errors": present_errors,
+            "swapchain_recreations_total": len(swapchain_recreations),
+            "swapchain_recreations_recorded": rec_sc_rec,
+            "swapchain_errors_total": len(swapchain_errors),
+            "swapchain_errors_recorded": rec_sc_err,
+            "tainted": bool(taint_reasons),
+            "taint_reasons": taint_reasons,
+        }
+        if cpu_avgs:
+            env_info["cpu_mhz_avg"] = round(sum(cpu_avgs) / len(cpu_avgs), 1)
+            env_info["cpu_mhz_min"] = round(min(cpu_avgs), 1)
+            env_info["cpu_mhz_max"] = round(max(cpu_avgs), 1)
+        if cpu_maxs:
+            env_info["cpu_max_core_mhz_avg"] = round(sum(cpu_maxs) / len(cpu_maxs), 1)
+            env_info["cpu_max_core_mhz_min"] = round(min(cpu_maxs), 1)
+            env_info["cpu_max_core_mhz_max"] = round(max(cpu_maxs), 1)
+        if gpu_mhzs:
+            env_info["gpu_name"] = self.gpu_name
+            env_info["gpu_mhz_avg"] = round(sum(gpu_mhzs) / len(gpu_mhzs), 1)
+            env_info["gpu_mhz_min"] = round(min(gpu_mhzs), 1)
+            env_info["gpu_mhz_max"] = round(max(gpu_mhzs), 1)
+        if gpu_mems:
+            env_info["gpu_mem_mhz_avg"] = round(sum(gpu_mems) / len(gpu_mems), 1)
+        if gpu_tmps:
+            env_info["gpu_temp_avg_c"] = round(sum(gpu_tmps) / len(gpu_tmps), 1)
+            env_info["gpu_temp_max_c"] = round(max(gpu_tmps), 1)
+        if gpu_pwrs:
+            env_info["gpu_power_avg_w"] = round(sum(gpu_pwrs) / len(gpu_pwrs), 1)
+        return env_info
+
+
+def _wrap_launch_cmd(
+    game_cmd: list[str],
+    args: argparse.Namespace,
+) -> list[str]:
+    cmd = list(game_cmd)
+    if getattr(args, "gamescope", False):
+        gs = shutil.which("gamescope")
+        if not gs:
+            raise RuntimeError("--gamescope requested, but 'gamescope' is not installed on PATH")
+        cmd = [
+            gs,
+            "-W", str(args.width),
+            "-H", str(args.height),
+            "-w", str(args.width),
+            "-h", str(args.height),
+            "--",
+            *cmd,
+        ]
+    pp = getattr(args, "power_profile", "none") or "none"
+    if pp != "none":
+        cur_prof = detect_power_profile()
+        if cur_prof not in ("unavailable", "daemon-inactive"):
+            cmd = ["powerprofilesctl", "launch", "-p", pp, "--", *cmd]
+        else:
+            gov, epp = read_cpu_policy()
+            print(
+                f"[prbench] WARNING: --power-profile {pp} requested, but power-profiles-daemon is {cur_prof} "
+                f"(current governor={gov}, epp={epp}; lock manually with: sudo cpupower frequency-set -g {pp})"
+            )
+    return cmd
+
+
 def launch_prbf2(
     args: argparse.Namespace,
     extra_game_args: list[str],
@@ -901,7 +1170,7 @@ def launch_prbf2(
     if args.no_sound:
         game_args += ["+noSound", "1"]
     game_args += extra_game_args
-    game_cmd = rt.build_cmd(exe_path, game_args)
+    game_cmd = _wrap_launch_cmd(rt.build_cmd(exe_path, game_args), args)
 
     print(f"[prbench] Runner  : {rt.mode} ({rt.runner})")
     if rt.wineserver is not None:
@@ -912,9 +1181,33 @@ def launch_prbf2(
     print(f"[prbench] Overlay : {'ON' if overlay_on else 'OFF (zero-overhead)'}")
     print(f"[prbench] Launch  : {' '.join(game_cmd)}")
 
+    hwmon = HardwareMonitor(interval_sec=0.25)
+    swapchain_recreations: list[int] = []
+    swapchain_errors: list[int] = []
+    hwmon.start()
+    returncode = -1
     try:
-        proc = subprocess.run(game_cmd, cwd=str(RUNTIME_DIR), env=env)
+        child = subprocess.Popen(
+            game_cmd,
+            cwd=str(RUNTIME_DIR),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        assert child.stdout is not None
+        for line in child.stdout:
+            sys.stdout.write(line)
+            if "recreating swapchain" in line:
+                swapchain_recreations.append(int(time.time() * 1000))
+            elif "Surface does not allow swapchain creation" in line:
+                swapchain_errors.append(int(time.time() * 1000))
+        returncode = child.wait()
     finally:
+        hwmon.stop()
         if ffmpeg_proc is not None:
             try:
                 ffmpeg_proc.wait(timeout=20)
@@ -933,13 +1226,26 @@ def launch_prbf2(
 
     summary_path = out_dir / "prbench_summary.json"
     if summary_path.is_file():
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        env_info = hwmon.summarize(
+            rec_start_ms=int(summary.get("record_start_epoch_ms", 0) or 0),
+            rec_end_ms=int(summary.get("record_end_epoch_ms", 0) or 0),
+            unfocused_frames=int(summary.get("unfocused_frames", 0) or 0),
+            focus_transitions=int(summary.get("focus_transitions", 0) or 0),
+            present_errors=int(summary.get("present_errors", 0) or 0),
+            total_frames=int(summary.get("frames", 0) or 0),
+            swapchain_recreations=swapchain_recreations,
+            swapchain_errors=swapchain_errors,
+        )
+        summary["environment"] = env_info
+        summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print("\n[prbench] Run summary:")
-        print_summary(json.loads(summary_path.read_text(encoding="utf-8")))
+        print_summary(summary)
     load_log = out_dir / "prbench_load.log"
     if load_log.is_file():
         print("\n[prbench] Load profile:")
         print(load_log.read_text(encoding="utf-8", errors="ignore").rstrip())
-    return proc.returncode
+    return returncode
 
 
 def print_summary(s: dict[str, Any]) -> None:
@@ -952,6 +1258,25 @@ def print_summary(s: dict[str, Any]) -> None:
     print(f"  Triangles / T/DC : {s.get('avg_triangles', 0)/1000.0:.1f}K  ({s.get('avg_tris_per_dc', 0):.1f} tris/DC)")
     print(f"  Unique Tex / Sh  : {s.get('avg_unique_textures', 0):.0f} tex  |  {s.get('avg_shader_switches', 0):.0f} shader switches")
     print(f"  Created VRAM     : Tex {s.get('created_tex_mb', 0):.1f} MB  |  Geom {s.get('created_geom_mb', 0):.1f} MB")
+    env = s.get("environment")
+    if isinstance(env, dict):
+        parts = [f"gov={env.get('cpu_governor', '?')}/{env.get('cpu_epp', '?')}"]
+        if "cpu_max_core_mhz_avg" in env:
+            parts.append(f"CPU={env['cpu_max_core_mhz_avg']:.0f}MHz(peak-avg)")
+        elif "cpu_mhz_avg" in env:
+            parts.append(f"CPU={env['cpu_mhz_avg']:.0f}MHz")
+        if "gpu_mhz_avg" in env:
+            g_str = f"GPU={env['gpu_mhz_avg']:.0f}MHz"
+            if "gpu_temp_max_c" in env:
+                g_str += f"/{env['gpu_temp_max_c']:.0f}C"
+            parts.append(g_str)
+        parts.append(f"unfocused={env.get('unfocused_frames', 0)}")
+        parts.append(f"sc_err={env.get('swapchain_errors_recorded', 0)}")
+        print(f"  Environment      : {' | '.join(parts)}")
+        if env.get("tainted"):
+            print("  *** TAINTED RUN ***:")
+            for reason in env.get("taint_reasons", []):
+                print(f"    - {reason}")
     cpu_cats = s.get("cpu_categories")
     if cpu_cats:
         cat_str = " | ".join(f"{c['category']} {c['avg_ms']:.2f}ms ({c['frame_pct']:.1f}%)" for c in cpu_cats)
@@ -1207,9 +1532,49 @@ def cmd_gen_cam(args: argparse.Namespace) -> int:
     return 0
 
 
+def evaluate_compare_taint(
+    base: dict[str, Any],
+    cand: dict[str, Any],
+    clock_drift_pct: float = 3.0,
+) -> list[str]:
+    warnings: list[str] = []
+    b_env = base.get("environment") if isinstance(base.get("environment"), dict) else {}
+    c_env = cand.get("environment") if isinstance(cand.get("environment"), dict) else {}
+
+    for side, s, env in (("baseline", base, b_env), ("candidate", cand, c_env)):
+        if env.get("tainted"):
+            for r in env.get("taint_reasons", []):
+                warnings.append(f"[{side}] {r}")
+        else:
+            uf = int(s.get("unfocused_frames", 0) or 0)
+            if uf > 0:
+                warnings.append(f"[{side}] window unfocused during recording ({uf} frames)")
+
+    if b_env and c_env:
+        bg, be = b_env.get("cpu_governor"), b_env.get("cpu_epp")
+        cg, ce = c_env.get("cpu_governor"), c_env.get("cpu_epp")
+        if (bg, be) != (cg, ce):
+            warnings.append(f"CPU policy mismatch: baseline={bg}/{be} vs candidate={cg}/{ce}")
+
+        cpu_key = (
+            "cpu_max_core_mhz_avg"
+            if ("cpu_max_core_mhz_avg" in b_env and "cpu_max_core_mhz_avg" in c_env)
+            else "cpu_mhz_avg"
+        )
+        cpu_lbl = "Peak CPU clock" if cpu_key == "cpu_max_core_mhz_avg" else "Avg CPU clock"
+        for key, label in ((cpu_key, cpu_lbl), ("gpu_mhz_avg", "Avg GPU clock")):
+            bv, cv = b_env.get(key), c_env.get(key)
+            if isinstance(bv, (int, float)) and isinstance(cv, (int, float)) and bv > 0:
+                pct = abs(cv - bv) / bv * 100.0
+                if pct > clock_drift_pct:
+                    warnings.append(f"{label} drifted {pct:.1f}% ({bv:.0f} -> {cv:.0f} MHz)")
+    return warnings
+
+
 def cmd_compare(args: argparse.Namespace) -> int:
     base = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
     cand = json.loads(Path(args.candidate).read_text(encoding="utf-8"))
+    warnings = evaluate_compare_taint(base, cand)
 
     rows = [
         ("Avg FPS",            "avg_fps",             True,  "{:.1f}"),
@@ -1236,6 +1601,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
         diff: dict[str, Any] = {
             "baseline": base.get("label", args.baseline),
             "candidate": cand.get("label", args.candidate),
+            "tainted": bool(warnings),
+            "warnings": warnings,
             "metrics": {},
         }
         for name, key, higher_better, _ in rows:
@@ -1255,6 +1622,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
     c_lbl = str(cand.get("label", "candidate"))
     print(f"\nPR:BF2 A/B Benchmark Comparison: {b_lbl}  ->  {c_lbl}")
     print(f"Frames: {base.get('frames', 0)} vs {cand.get('frames', 0)}")
+    if warnings:
+        print("!!! TAINT / CLOCK-DRIFT WARNINGS !!!")
+        for w in warnings:
+            print(f"  ! {w}")
     print("-" * 74)
     print(f"{'Metric':22s} {'Baseline':>12s} {'Candidate':>12s} {'Delta':>12s} {'%':>10s}")
     print("-" * 74)
@@ -1269,6 +1640,23 @@ def cmd_compare(args: argparse.Namespace) -> int:
               "-" if ((pct < -0.5 and higher_better) or (pct > 0.5 and not higher_better)) else " ")
         print(f"{name:22s} {fmt.format(b):>12s} {fmt.format(c):>12s} {delta:+12.2f} {pct:+8.1f}% {tag}")
     print("-" * 74)
+
+    b_env = base.get("environment") if isinstance(base.get("environment"), dict) else {}
+    c_env = cand.get("environment") if isinstance(cand.get("environment"), dict) else {}
+    if b_env or c_env:
+        print("\nEnvironment & Clock Parity:")
+        print(f"  Policy (gov/epp) : {b_env.get('cpu_governor', '?')}/{b_env.get('cpu_epp', '?')}  vs  {c_env.get('cpu_governor', '?')}/{c_env.get('cpu_epp', '?')}")
+        if "cpu_max_core_mhz_avg" in b_env or "cpu_max_core_mhz_avg" in c_env:
+            print(f"  CPU Peak MHz avg : {b_env.get('cpu_max_core_mhz_avg', 0):.0f} MHz  vs  {c_env.get('cpu_max_core_mhz_avg', 0):.0f} MHz")
+        if "gpu_mhz_avg" in b_env or "gpu_mhz_avg" in c_env:
+            print(
+                f"  GPU MHz / Temp   : {b_env.get('gpu_mhz_avg', 0):.0f} MHz ({b_env.get('gpu_temp_max_c', 0):.0f}C)  vs  "
+                f"{c_env.get('gpu_mhz_avg', 0):.0f} MHz ({c_env.get('gpu_temp_max_c', 0):.0f}C)"
+            )
+        print(
+            f"  Unfocused / SCErr: {b_env.get('unfocused_frames', base.get('unfocused_frames', 0))}/{b_env.get('swapchain_errors_recorded', 0)}  vs  "
+            f"{c_env.get('unfocused_frames', cand.get('unfocused_frames', 0))}/{c_env.get('swapchain_errors_recorded', 0)}"
+        )
 
     b_subs = {r["name"]: r for r in base.get("cpu_subsystems", [])}
     c_subs = {r["name"]: r for r in cand.get("cpu_subsystems", [])}
@@ -1294,6 +1682,169 @@ def cmd_compare(args: argparse.Namespace) -> int:
             pct = ((cms - bms) / bms * 100.0) if bms > 1e-6 else 0.0
             print(f"{name:28s} {cat:10s} {bms:9.3f} {cms:9.3f} {d:+9.3f} {pct:+7.1f}%")
         print("-" * 78)
+    return 0
+
+
+def _aggregate_ab_side(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    clean = [r for r in runs if not (r.get("environment") or {}).get("tainted")]
+    used = clean if clean else runs
+    keys = (
+        "avg_fps", "p1_low_fps", "p01_low_fps",
+        "avg_frame_ms", "median_frame_ms", "p95_frame_ms", "p99_frame_ms",
+        "avg_cpu_submit_ms", "avg_gpu_ms", "avg_draw_calls", "avg_triangles",
+    )
+    out: dict[str, Any] = {
+        "total_runs": len(runs),
+        "clean_runs": len(clean),
+        "tainted_runs": len(runs) - len(clean),
+        "labels": [r.get("label", "?") for r in runs],
+        "medians": {},
+        "spreads": {},
+    }
+    for k in keys:
+        vals = [float(r[k]) for r in used if k in r and float(r[k]) >= 0]
+        if vals:
+            out["medians"][k] = round(statistics.median(vals), 3)
+            out["spreads"][k] = [round(min(vals), 3), round(max(vals), 3)]
+    cpu_mhz = [float(r["environment"]["cpu_max_core_mhz_avg"]) for r in used if "cpu_max_core_mhz_avg" in (r.get("environment") or {})]
+    gpu_mhz = [float(r["environment"]["gpu_mhz_avg"]) for r in used if "gpu_mhz_avg" in (r.get("environment") or {})]
+    if cpu_mhz:
+        out["medians"]["cpu_max_core_mhz_avg"] = round(statistics.median(cpu_mhz), 1)
+    if gpu_mhz:
+        out["medians"]["gpu_mhz_avg"] = round(statistics.median(gpu_mhz), 1)
+    return out
+
+
+def cmd_ab(args: argparse.Namespace) -> int:
+    repeats = max(1, int(args.repeats))
+    cooldown = max(0.0, float(args.cooldown))
+    max_retries = max(0, int(args.retry_tainted))
+
+    def _make_side_args(side: str, run_label: str) -> argparse.Namespace:
+        ns = copy.deepcopy(args)
+        ns.label = run_label
+        pfx = f"{side}_"
+        if getattr(args, f"{pfx}no_dlls", False):
+            ns.opt_dll = None
+            ns.qol_dll = None
+            ns.memory_dll = None
+            ns.openal_dll = None
+            ns.opt_flags = None
+            ns.qol_flags = None
+        for attr in ("staging", "opt_dll", "qol_dll", "memory_dll", "openal_dll", "opt_flags", "qol_flags"):
+            val = getattr(args, f"{pfx}{attr}", None)
+            if val is not None:
+                setattr(ns, attr, val if val != "none" else None)
+        return ns
+
+    side_runs: dict[str, list[dict[str, Any]]] = {"a": [], "b": []}
+    side_names = {"a": args.a_label, "b": args.b_label}
+
+    print(
+        f"[prbench][ab] Interleaved A/B: '{args.a_label}' vs '{args.b_label}' "
+        f"(repeats={repeats}, cooldown={cooldown:.1f}s, retry_tainted={max_retries}, power_profile={args.power_profile})"
+    )
+
+    for rep in range(1, repeats + 1):
+        # Alternate A/B vs B/A order on even repeats to cancel monotonic thermal drift
+        order = ("a", "b") if (rep % 2 == 1) else ("b", "a")
+        for side in order:
+            attempt = 0
+            while True:
+                suffix = "" if attempt == 0 else f"_retry{attempt}"
+                lbl = f"{args.label}_{side_names[side]}_r{rep}{suffix}"
+                print(f"\n[prbench][ab] === Repeat {rep}/{repeats} | Side {side.upper()} ({side_names[side]}) -> {lbl} ===")
+                ns = _make_side_args(side, lbl)
+                rc = cmd_timedemo(ns)
+                if rc != 0:
+                    print(f"[prbench][ab] ERROR: run {lbl} exited with code {rc}")
+                    return rc
+                summary_path = RESULTS_DIR / lbl / "prbench_summary.json"
+                if not summary_path.is_file():
+                    print(f"[prbench][ab] ERROR: missing summary {summary_path}")
+                    return 1
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                tainted = bool((summary.get("environment") or {}).get("tainted"))
+                if tainted and attempt < max_retries:
+                    attempt += 1
+                    print(f"[prbench][ab] Run {lbl} was TAINTED; retrying ({attempt}/{max_retries}) after {cooldown:.1f}s cooldown...")
+                    if cooldown > 0:
+                        time.sleep(cooldown)
+                    continue
+                side_runs[side].append(summary)
+                break
+            if cooldown > 0 and not (rep == repeats and side == order[-1]):
+                time.sleep(cooldown)
+
+    agg_a = _aggregate_ab_side(side_runs["a"])
+    agg_b = _aggregate_ab_side(side_runs["b"])
+
+    ab_warnings: list[str] = []
+    if agg_a["tainted_runs"] > 0:
+        ab_warnings.append(f"Side A ({args.a_label}) had {agg_a['tainted_runs']}/{agg_a['total_runs']} tainted runs")
+    if agg_b["tainted_runs"] > 0:
+        ab_warnings.append(f"Side B ({args.b_label}) had {agg_b['tainted_runs']}/{agg_b['total_runs']} tainted runs")
+    for ck, lbl_c in (("cpu_max_core_mhz_avg", "Median Peak CPU MHz"), ("gpu_mhz_avg", "Median GPU MHz")):
+        av, bv = agg_a["medians"].get(ck), agg_b["medians"].get(ck)
+        if av and bv and av > 0:
+            pct = abs(bv - av) / av * 100.0
+            if pct > 3.0:
+                ab_warnings.append(f"{lbl_c} differed by {pct:.1f}% ({av:.0f} vs {bv:.0f} MHz)")
+
+    ab_report = {
+        "label": args.label,
+        "a_label": args.a_label,
+        "b_label": args.b_label,
+        "repeats": repeats,
+        "tainted": bool(ab_warnings),
+        "warnings": ab_warnings,
+        "a": agg_a,
+        "b": agg_b,
+    }
+    ab_out = RESULTS_DIR / f"{args.label}_ab_summary.json"
+    ab_out.parent.mkdir(parents=True, exist_ok=True)
+    ab_out.write_text(json.dumps(ab_report, indent=2) + "\n", encoding="utf-8")
+
+    print(f"\nPR:BF2 Interleaved A/B Median Summary ({repeats} repeats): {args.a_label}  ->  {args.b_label}")
+    print(f"Clean runs: A={agg_a['clean_runs']}/{agg_a['total_runs']}  B={agg_b['clean_runs']}/{agg_b['total_runs']}  | Saved: {ab_out}")
+    if ab_warnings:
+        print("!!! A/B TAINT / CLOCK-DRIFT WARNINGS !!!")
+        for w in ab_warnings:
+            print(f"  ! {w}")
+    print("-" * 88)
+    print(f"{'Metric':20s} {'Med A':>10s} {'[min..max]':>15s} {'Med B':>10s} {'[min..max]':>15s} {'Delta %':>10s}")
+    print("-" * 88)
+    ab_rows = [
+        ("Avg FPS",         "avg_fps",           True,  "{:.1f}"),
+        ("1% Low FPS",      "p1_low_fps",        True,  "{:.1f}"),
+        ("0.1% Low FPS",    "p01_low_fps",       True,  "{:.1f}"),
+        ("Avg Frame (ms)",  "avg_frame_ms",      False, "{:.2f}"),
+        ("p95 Frame (ms)",  "p95_frame_ms",      False, "{:.2f}"),
+        ("p99 Frame (ms)",  "p99_frame_ms",      False, "{:.2f}"),
+        ("CPU Submit (ms)", "avg_cpu_submit_ms", False, "{:.2f}"),
+        ("GPU Time (ms)",   "avg_gpu_ms",        False, "{:.2f}"),
+        ("Avg Draw Calls",  "avg_draw_calls",    False, "{:.0f}"),
+    ]
+    for name, k, higher_better, fmt in ab_rows:
+        av = agg_a["medians"].get(k)
+        bv = agg_b["medians"].get(k)
+        if av is None or bv is None:
+            continue
+        sa = agg_a["spreads"].get(k, [av, av])
+        sb = agg_b["spreads"].get(k, [bv, bv])
+        pct = ((bv - av) / av * 100.0) if abs(av) > 1e-9 else 0.0
+        tag = "+" if ((pct > 0.5 and higher_better) or (pct < -0.5 and not higher_better)) else (
+              "-" if ((pct < -0.5 and higher_better) or (pct > 0.5 and not higher_better)) else " ")
+        a_rng = f"[{fmt.format(sa[0])}..{fmt.format(sa[1])}]"
+        b_rng = f"[{fmt.format(sb[0])}..{fmt.format(sb[1])}]"
+        print(f"{name:20s} {fmt.format(av):>10s} {a_rng:>15s} {fmt.format(bv):>10s} {b_rng:>15s} {pct:+8.1f}% {tag}")
+    print("-" * 88)
+    if "cpu_max_core_mhz_avg" in agg_a["medians"] or "gpu_mhz_avg" in agg_a["medians"]:
+        print(
+            f"Clocks (median): CPU peak {agg_a['medians'].get('cpu_max_core_mhz_avg', 0):.0f} vs "
+            f"{agg_b['medians'].get('cpu_max_core_mhz_avg', 0):.0f} MHz  |  "
+            f"GPU {agg_a['medians'].get('gpu_mhz_avg', 0):.0f} vs {agg_b['medians'].get('gpu_mhz_avg', 0):.0f} MHz"
+        )
     return 0
 
 
@@ -1674,6 +2225,32 @@ def add_common_launch_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--screenshot-frames", default=None, help="Comma-separated recorded frame indices to dump BMP+JSON")
     p.add_argument("--wined3d", action="store_true", help="Use WineD3D instead of DXVK")
     p.add_argument("--dxvk-hud", default=None, help="Optional DXVK_HUD string (e.g. fps,drawcalls)")
+    p.add_argument(
+        "--power-profile",
+        choices=("none", "performance", "balanced"),
+        default="none",
+        help="Wrap launch with powerprofilesctl launch -p <profile> when daemon is active",
+    )
+    p.add_argument(
+        "--gamescope",
+        action="store_true",
+        help="Run PRBF2 inside an isolated gamescope nested compositor for guaranteed focus",
+    )
+
+
+def add_timedemo_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--demo", default=None, help="Path to .bf2demo file")
+    p.add_argument("--cam", default=None, help="Optional .bf2cam camera track")
+    p.add_argument("--hotzone", default=None, help="Optional *_hotzone.json from analyze_demo.py (auto-wires demo, cam, sync, fast-forward)")
+    p.add_argument("--sync-camera", action="store_true", help="Set demo.syncCameraAndDemo 1 (use exact world ticks from .bf2cam)")
+    p.add_argument("--skip-render-frames", type=int, default=0, help="Fast-forward N 3D frames skipping GPU draws/Present before warmup")
+    p.add_argument("--fps", type=int, default=30, help="Demo target renderFps")
+    p.add_argument("--fov", type=float, default=85.0, help="Demo FOV in degrees")
+    p.add_argument("--video-out", default=None, help="Optional MP4 output path for frame-locked raw backbuffer capture")
+    p.add_argument("--video-encoder", choices=("nvenc", "x264"), default="nvenc", help="Video encoder for --video-out (default nvenc)")
+    p.add_argument("--video-crf", type=int, default=14, help="CQ/CRF quality for --video-out (default 14)")
+    p.add_argument("--gamemode", default=None, help="Optional game mode (auto-detected from _gpm_<mode>_<layer> filename)")
+    p.add_argument("--max-players", type=int, default=0, help="Optional layer size 16/32/64/128 (auto-detected from filename)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1703,19 +2280,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_td = sub.add_parser("timedemo", help="Run automated menu-less PRBF2 timedemo benchmark")
     add_common_launch_args(p_td)
-    p_td.add_argument("--demo", default=None, help="Path to .bf2demo file")
-    p_td.add_argument("--cam", default=None, help="Optional .bf2cam camera track")
-    p_td.add_argument("--hotzone", default=None, help="Optional *_hotzone.json from analyze_demo.py (auto-wires demo, cam, sync, fast-forward)")
-    p_td.add_argument("--sync-camera", action="store_true", help="Set demo.syncCameraAndDemo 1 (use exact world ticks from .bf2cam)")
-    p_td.add_argument("--skip-render-frames", type=int, default=0, help="Fast-forward N 3D frames skipping GPU draws/Present before warmup")
-    p_td.add_argument("--fps", type=int, default=30, help="Demo target renderFps")
-    p_td.add_argument("--fov", type=float, default=85.0, help="Demo FOV in degrees")
-    p_td.add_argument("--video-out", default=None, help="Optional MP4 output path for frame-locked raw backbuffer capture")
-    p_td.add_argument("--video-encoder", choices=("nvenc", "x264"), default="nvenc", help="Video encoder for --video-out (default nvenc)")
-    p_td.add_argument("--video-crf", type=int, default=14, help="CQ/CRF quality for --video-out (default 14)")
-    p_td.add_argument("--gamemode", default=None, help="Optional game mode (auto-detected from _gpm_<mode>_<layer> filename)")
-    p_td.add_argument("--max-players", type=int, default=0, help="Optional layer size 16/32/64/128 (auto-detected from filename)")
+    add_timedemo_args(p_td)
     p_td.set_defaults(func=cmd_timedemo)
+
+    p_ab = sub.add_parser("ab", help="Run interleaved A/B/B/A timedemo benchmark with median aggregation & taint checks")
+    add_common_launch_args(p_ab)
+    add_timedemo_args(p_ab)
+    p_ab.set_defaults(power_profile="performance")
+    p_ab.add_argument("--repeats", type=int, default=3, help="Number of paired A/B repeats (default: 3)")
+    p_ab.add_argument("--cooldown", type=float, default=3.0, help="Cooldown seconds between runs (default: 3.0)")
+    p_ab.add_argument("--retry-tainted", type=int, default=1, help="Max retries per run if tainted by focus loss or clock instability (default: 1)")
+    p_ab.add_argument("--a-label", default="base", help="Short label for side A (default: base)")
+    p_ab.add_argument("--b-label", default="cand", help="Short label for side B (default: cand)")
+    for side in ("a", "b"):
+        p_ab.add_argument(f"--{side}-no-dlls", action="store_true", help=f"Clear shared opt/qol/memory/openal DLLs on side {side.upper()}")
+        p_ab.add_argument(f"--{side}-staging", default=None, help=f"Staging override for side {side.upper()} (use 'none' to clear)")
+        p_ab.add_argument(f"--{side}-opt-dll", default=None, help=f"opt-dll override for side {side.upper()} (use 'none' to clear)")
+        p_ab.add_argument(f"--{side}-qol-dll", default=None, help=f"qol-dll override for side {side.upper()} (use 'none' to clear)")
+        p_ab.add_argument(f"--{side}-memory-dll", default=None, help=f"memory-dll override for side {side.upper()} (use 'none' to clear)")
+        p_ab.add_argument(f"--{side}-openal-dll", default=None, help=f"openal-dll override for side {side.upper()} (use 'none' to clear)")
+        p_ab.add_argument(f"--{side}-opt-flags", default=None, help=f"PR_OPTI_FLAGS override for side {side.upper()} (use 'none' to clear)")
+        p_ab.add_argument(f"--{side}-qol-flags", default=None, help=f"PR_QOL_FLAGS override for side {side.upper()} (use 'none' to clear)")
+    p_ab.set_defaults(func=cmd_ab)
 
     p_cam = sub.add_parser("gen-cam", help="Generate deterministic .bf2cam track from JSON waypoints")
     p_cam.add_argument("--waypoints", required=True, help="JSON waypoint file")

@@ -199,6 +199,8 @@ public:
 
     void initQueries(IDirect3DDevice9* realDev);
     void releaseQueries();
+    void setGameWindow(HWND hwnd) { gameHwnd_ = hwnd; }
+    void onPresentError();
 
     // Per-call D3D9 hooks
     void onBeginScene(IDirect3DDevice9* realDev);
@@ -328,6 +330,13 @@ private:
     static std::string combineShaderHints(const ShaderMeta* vs, const ShaderMeta* ps);
 
     // Recording state
+    HWND gameHwnd_ = nullptr;
+    uint64_t recordStartEpochMs_ = 0;
+    uint64_t recordEndEpochMs_ = 0;
+    uint32_t recordedUnfocusedFrames_ = 0;
+    uint32_t recordedFocusTransitions_ = 0;
+    uint32_t recordedPresentErrors_ = 0;
+    int8_t lastRecordedFocused_ = -1;
     bool recording_ = false;
     bool flushed_ = false;
     bool scene3dActive_ = false;

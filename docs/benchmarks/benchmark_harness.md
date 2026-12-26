@@ -6,7 +6,7 @@ Automated, hands-free performance benchmarking, live profiling, and game launchi
 
 ## Architecture
 
-- **`bench/prbench.py`** — Unified orchestrator CLI (`build`, `play`, `run`, `record-demo`, `gen-cam`, `timedemo`, `compare`, `kill`, `clean`).
+- **`bench/prbench.py`** — Unified orchestrator CLI (`build`, `play`, `run`, `record-demo`, `gen-cam`, `timedemo`, `ab`, `compare`, `kill`, `clean`).
   - Defaults to `/usr/bin/wine` (**Wine 11.23**) + `WINESERVER=~/.local/bin/wineserver-prfix` (auto-detected, overridable via `--wine`, `--wineserver`, `PRBENCH_WINE`, `PRBENCH_WINESERVER`, or `--proton` for Steam Proton fallback).
   - Mirrors read-only retail PR:BF2 into `bench/runtime/` via symlinks (copying `PRBF2.exe`, `PRBF2_w32ded.exe`, `RendDX9.dll`, `rhooks.dll`, and `d3d9.dll` so Wine app-dir lookup resolves cleanly).
   - Stages optimization overlays into `bench/runtime/mods/pr_opti` when `--staging <dir>` is passed (zero-copy symlinks overriding only modified files).
@@ -16,7 +16,7 @@ Automated, hands-free performance benchmarking, live profiling, and game launchi
 - **`bench/hook/`** — Measurement-only 32-bit `d3d9.dll` COM proxy (`IDirect3D9`, `IDirect3DDevice9`, `IDirect3DSwapChain9`) + ImGui overlay:
   - Built with `bash bench/hook/build.sh` natively (`i686-w64-mingw32-g++`) or inside `localhost/prbench-mingw:latest` (`bench/hook/Containerfile`).
   - `build.sh` tracks `src/*.h` timestamps and rebuilds all `src/*.cpp` whenever any header changes.
-  - Tracks FPS, 1%/0.1% lows, frame time, CPU submit ms, async GPU timestamp ms, draw calls (backbuffer vs offscreen), triangles, tris/DC, shader switches, unique textures, texture binds, render-state changes, CTAB per-subsystem shader attribution, and created texture/geometry VRAM.
+  - Tracks FPS, 1%/0.1% lows, frame time, CPU submit ms, async GPU timestamp ms, draw calls (backbuffer vs offscreen), triangles, tris/DC, shader switches, unique textures, texture binds, render-state changes, CTAB per-subsystem shader attribution, created texture/geometry VRAM, plus recorded-window timestamps (`record_start_epoch_ms` / `record_end_epoch_ms`), `unfocused_frames`, `focus_transitions`, and `present_errors`.
   - Exports `prbench_summary.json`, `prbench_frames.csv`, `prbench.log`, and clean BMP + JSON snapshots (captured before ImGui renders).
   - Live hotkeys: `F9` Record/Stop, `F10` Toggle HUD, `F11` Toggle Mouse Capture, `F12` Screenshot + JSON.
   - Auto-continues `"BF2 Error"` assertion dialogs and logs them to `prbench.log`.
@@ -53,7 +53,16 @@ python3 bench/prbench.py timedemo \
   --label rt_omaha \
   --no-overlay --cpu-profile
 
-# Print A/B delta table (or add --json)
+# Run interleaved A/B/B/A timedemo benchmark with median aggregation, clock/focus telemetry & taint checks
+python3 bench/prbench.py ab \
+  --hotzone bench/demos/battle/reichswald_battle_gpm_cq_32_hotzone.json \
+  --width 2560 --height 1440 --fps 60 --no-overlay \
+  --opt-dll runtime/build/pr_opti.dll --memory-dll runtime/build/Memory.dll \
+  --a-label retail --a-no-dlls \
+  --b-label opti --b-qol-dll runtime/build/pr_qol.dll \
+  --repeats 3 --label ab_reichswald
+
+# Print A/B delta table with clock/focus parity & taint warnings (or add --json)
 python3 bench/prbench.py compare \
   bench/results/ab_base/prbench_summary.json \
   bench/results/ab_opti/prbench_summary.json
@@ -76,6 +85,8 @@ python3 bench/prbench.py kill
 - **`--opt-dll <path>`** (`PRBENCH_OPT_DLL`): Stages a 32-bit runtime optimization DLL (e.g. `runtime/build/pr_opti.dll`) into `bench/runtime/` and instructs `d3d9.dll` to load it cleanly for A/B benchmarking under identical measurement hooks.
 - **`--memory-dll <path>`**: Stages a drop-in replacement `Memory.dll` (e.g. `runtime/build/Memory.dll`) into `bench/runtime/` without modifying retail files.
 - **`--opt-flags <str>`** (`PR_OPTI_FLAGS`): Passes feature toggle flags (e.g. `cull=1,mt_cull=1`) to `pr_opti.dll` so individual passes can be A/B isolated from one build.
+- **Hardware Telemetry, Focus & Taint Checks (always on):** Every `run`/`timedemo`/`ab` execution runs a 4 Hz background `HardwareMonitor` capturing CPU governor/EPP, per-core CPU MHz, NVIDIA GPU clock/mem/temp/power (`nvidia-smi`), and DXVK swapchain health (`recreating swapchain` / `Surface does not allow swapchain creation`), filtered strictly to the hook's `[record_start_epoch_ms, record_end_epoch_ms]` window and saved under `"environment"` in `prbench_summary.json`. Runs are automatically flagged `tainted: true` if focus was lost (`unfocused_frames > 0`), DXVK swapchain creation failed during recording, `Present()` returned errors, CPU governor/EPP shifted mid-run, or CPU/GPU clocks swung excessively; `prbench.py compare` surfaces per-run taint, governor/EPP mismatches, and `> 3%` CPU/GPU clock drift.
+- **`ab` Interleaved A/B Runner & Isolation Flags:** `prbench.py ab` alternates `A/B` and `B/A` across `--repeats N` (default `3`, with `--cooldown 3.0` and `--retry-tainted 1`), reports medians and `[min..max]` spreads across clean repeats, and writes `<label>_ab_summary.json`. Launch isolation flags `--power-profile {none,performance,balanced}` (wraps via `powerprofilesctl launch -p <profile>` when `power-profiles-daemon` is active; default `performance` for `ab`) and `--gamescope` (nested compositor for unobstructed focus when `gamescope` is installed) work across `run`, `timedemo`, and `ab`.
 
 ## Verified OpenBF2 & Wine 11.23 Invariants
 

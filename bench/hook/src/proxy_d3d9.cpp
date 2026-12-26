@@ -39,6 +39,7 @@ ProxyDirect3DDevice9::ProxyDirect3DDevice9(
     hwnd_ = (pp && pp->hDeviceWindow) ? pp->hDeviceWindow : focusHwnd;
 
     metrics_.loadConfigFromEnv();
+    metrics_.setGameWindow(hwnd_);
     metrics_.initQueries(dev_);
     refreshBackBufferCache();
     bool ovOk = overlay_.init(dev_, hwnd_, &metrics_);
@@ -120,6 +121,10 @@ HRESULT STDMETHODCALLTYPE ProxyDirect3DDevice9::Reset(D3DPRESENT_PARAMETERS* pp)
 
     HRESULT hr = dev_->Reset(pp);
     if (SUCCEEDED(hr)) {
+        if (pp && pp->hDeviceWindow) {
+            hwnd_ = pp->hDeviceWindow;
+            metrics_.setGameWindow(hwnd_);
+        }
         refreshBackBufferCache();
         metrics_.initQueries(dev_);
         overlay_.onAfterReset(dev_);
@@ -165,6 +170,8 @@ HRESULT ProxyDirect3DDevice9::runPresentHook(
             if (hwnd_) PostMessageA(hwnd_, WM_QUIT, 0, 0);
             ExitProcess(0);
         }
+    } else {
+        metrics_.onPresentError();
     }
     return hr;
 }
