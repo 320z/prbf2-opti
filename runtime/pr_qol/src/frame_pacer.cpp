@@ -164,6 +164,7 @@ std::atomic<uint64_t> g_pacedFrames{0};
 std::atomic<uint64_t> g_timerWaits{0};
 std::atomic<uint64_t> g_fenceWaits{0};
 std::atomic<uint64_t> g_fenceYields{0};
+std::atomic<uint64_t> g_fenceSleeps{0};
 std::atomic<uint64_t> g_interpPrecisionFrames{0};
 std::atomic<uint64_t> g_interpParentSoldierSnaps{0};
 std::atomic<uint64_t> g_interpTeleportsBlocked{0};
@@ -456,7 +457,9 @@ uint8_t __fastcall hookSuppressBusySpin(void* /*demoPtr*/, void* /*edx*/) {
 }
 
 // RendDX9.dll queryWaitDone (0x100040C0): flushes once, spins briefly for ~50us, then yields
-// progressively (SwitchToThread -> Sleep(1)) with a 2s safety escape, tracking GPU fence wait time.
+// via SwitchToThread() while focused up to ~8ms (avoiding +1ms Sleep(1) quantization cliffs on
+// high-FPS GPU-bound scenes) before falling back to sub-ms hi-res timer waits / Sleep(1), with
+// a 2s TDR safety escape.
 void __fastcall hookQueryWaitDone(void* query, void* /*edx*/) {
     if (g_cfg.renderAheadLimit > 0 && g_rendBase && g_fnSetRenderAhead) {
         void* renderer = *reinterpret_cast<void**>(g_rendBase + proffsets::renddx9::kGlobal_Renderer);
@@ -481,13 +484,21 @@ void __fastcall hookQueryWaitDone(void* query, void* /*edx*/) {
         auto fnGetData = reinterpret_cast<FnGetData>(vt[0x1C / 4]);
 
         const int64_t waitStartQpc = qpcNow();
+        const bool focused = isAppFocused();
         const int64_t spinBudgetTicks = g_qpcFreq / 20000;        // ~50 us
-        const int64_t sleepAfterTicks = (g_qpcFreq * 3) / 2000;   // ~1.5 ms
+        // Keep high-FPS GPU-bound waits in SwitchToThread() so we never hit a +1ms Sleep(1)
+        // quantization cliff mid-frame; only sleep on prolonged (>8ms focused / >1.5ms unfocused)
+        // GPU stalls (VSync, heavy sub-100 FPS scenes, loading, or unfocused throttling).
+        const int64_t sleepAfterTicks = focused
+            ? ((g_qpcFreq * 8) / 1000)                            // ~8.0 ms while focused
+            : ((g_qpcFreq * 3) / 2000);                           // ~1.5 ms while unfocused
         const int64_t maxWaitTicks = g_qpcFreq * 2;               // 2.0 s TDR safety escape
 
         uint32_t spins = 0;
+        uint32_t localYields = 0;
+        uint32_t localSleeps = 0;
         for (;;) {
-            const DWORD flags = (spins == 0 || (spins & 63u) == 0) ? kD3dGetDataFlush : 0u;
+            const DWORD flags = (spins == 0 || (spins & 1023u) == 0) ? kD3dGetDataFlush : 0u;
             const HRESULT hr = fnGetData(d3dQuery, nullptr, 0, flags);
             if (hr != S_FALSE) break;
 
@@ -503,13 +514,26 @@ void __fastcall hookQueryWaitDone(void* query, void* /*edx*/) {
                 _mm_pause();
             } else if (elapsed < sleepAfterTicks) {
                 SwitchToThread();
-                g_fenceYields.fetch_add(1, std::memory_order_relaxed);
+                ++localYields;
             } else {
-                Sleep(1);
-                g_fenceYields.fetch_add(1, std::memory_order_relaxed);
+                if (focused && g_hiResTimer && g_waitTimer) {
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -5000LL; // 500 us relative (100ns units)
+                    if (SetWaitableTimer(g_waitTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                        WaitForSingleObject(g_waitTimer, 5);
+                    } else {
+                        Sleep(1);
+                    }
+                } else {
+                    Sleep(1);
+                }
+                ++localSleeps;
             }
             ++spins;
         }
+
+        if (localYields) g_fenceYields.fetch_add(localYields, std::memory_order_relaxed);
+        if (localSleeps) g_fenceSleeps.fetch_add(localSleeps, std::memory_order_relaxed);
 
         const int64_t waitEndQpc = qpcNow();
         g_lastFenceDoneQpc = waitEndQpc;
@@ -980,13 +1004,14 @@ void shutdownFramePacer(bool underLoaderLock) {
 
 void logFramePacerStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("frame_pacer_stats: paced_frames=%llu timer_waits=%llu reflex_sleeps=%llu latent_vsync_frames=%llu fence_waits=%llu fence_yields=%llu interp_precision_frames=%llu interp_parent_soldier_snaps=%llu interp_3d_teleports=%llu interp_fast_vert_kept=%llu",
+    logFn("frame_pacer_stats: paced_frames=%llu timer_waits=%llu reflex_sleeps=%llu latent_vsync_frames=%llu fence_waits=%llu fence_yields=%llu fence_sleeps=%llu interp_precision_frames=%llu interp_parent_soldier_snaps=%llu interp_3d_teleports=%llu interp_fast_vert_kept=%llu",
           static_cast<unsigned long long>(g_pacedFrames.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_timerWaits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_reflexSleeps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_latentVsyncFrames.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_fenceWaits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_fenceYields.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_fenceSleeps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_interpPrecisionFrames.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_interpParentSoldierSnaps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_interpTeleportsBlocked.load(std::memory_order_relaxed)),
