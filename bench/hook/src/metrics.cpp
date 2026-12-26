@@ -747,7 +747,7 @@ bool MetricsTracker::onPostPresent(IDirect3DDevice9* /*realDev*/) {
             if (lastRecordedFocused_ == 0) {
                 recordedUnfocusedFrames_++;
             }
-            cpuProf_.onFrameEnd(true);
+            cpuProf_.onFrameEnd(true, cur_.frameIndex, cur_.frameMs);
             recorded_.push_back(cur_);
             for (const auto& kv : shaderMap_) {
                 const ShaderStats& st = kv.second;
@@ -885,6 +885,9 @@ void MetricsTracker::stopAndFlush() {
     std::string csvPath = cfg_.outDir + "\\prbench_frames.csv";
     std::string jsonPath = cfg_.outDir + "\\prbench_summary.json";
     writeCsv(csvPath, recorded_);
+    if (cpuProf_.isEnabled()) {
+        cpuProf_.writePerFrameCsv(cfg_.outDir + "\\prbench_cpu_frames.csv");
+    }
     SummaryStats summary = computeSummary(recorded_);
     writeSummaryJson(jsonPath, summary);
 }

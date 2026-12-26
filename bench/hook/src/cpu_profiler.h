@@ -114,15 +114,22 @@ public:
     void resetRecorded();
 
     // Called at frame boundary (onPostPresent) to commit frame totals or clear them.
-    void onFrameEnd(bool recordThisFrame);
+    void onFrameEnd(bool recordThisFrame, int frameIndex = 0, double frameMs = 0.0);
 
     // Direct C++ scoped timer (e.g. for Present inside proxy_d3d9.cpp).
     static void enterDirect(int scopeId);
     static void exitDirect();
 
     std::vector<CpuScopeReport> buildReport(int recordedFrames) const;
+    void writePerFrameCsv(const std::string& path) const;
 
 private:
+    struct FrameCpuSample {
+        int frameIndex = 0;
+        double frameMs = 0.0;
+        uint32_t simCalls = 0;
+        float selfMs[kCpuScopeCount] = {};
+    };
     struct CodePatch {
         uint8_t* addr = nullptr;
         uint8_t orig[5] = {};
@@ -146,6 +153,7 @@ private:
     size_t stubUsed_ = 0;
     std::vector<CodePatch> codePatches_;
     std::vector<VtablePatch> vtablePatches_;
+    std::vector<FrameCpuSample> frameSamples_;
     bool hookDone_[96] = {};
 };
 

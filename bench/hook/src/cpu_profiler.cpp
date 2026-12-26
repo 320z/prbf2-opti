@@ -981,12 +981,22 @@ void CpuProfiler::resetRecorded() {
     g_simStats = SimDiagStats{};
     g_simRecFrameIdx = 0;
     g_simSpikeLogs = 0;
+    frameSamples_.clear();
+    if (enabled_) frameSamples_.reserve(2048);
 }
 
-void CpuProfiler::onFrameEnd(bool recordThisFrame) {
+void CpuProfiler::onFrameEnd(bool recordThisFrame, int frameIndex, double frameMs) {
     if (!enabled_) return;
     if (recordThisFrame) {
+        const double ticksToMs = (g_qpcFreq > 0) ? (1000.0 / static_cast<double>(g_qpcFreq)) : 0.0;
         int64_t frameSumTicks = 0;
+        FrameCpuSample sample{};
+        const bool storeSample = (frameSamples_.size() < 20000);
+        if (storeSample) {
+            sample.frameIndex = frameIndex;
+            sample.frameMs = frameMs;
+            sample.simCalls = static_cast<uint32_t>(g_curCalls[kCpuGameUpdate]);
+        }
         for (int i = 0; i < kCpuScopeCount; ++i) {
             g_recSelfTicks[i] += g_curSelfTicks[i];
             g_recInclTicks[i] += g_curInclTicks[i];
@@ -994,6 +1004,12 @@ void CpuProfiler::onFrameEnd(bool recordThisFrame) {
             if (g_curInclTicks[i] > g_recMaxInclTicks[i]) g_recMaxInclTicks[i] = g_curInclTicks[i];
             g_recCalls[i] += g_curCalls[i];
             frameSumTicks += g_curSelfTicks[i];
+            if (storeSample) {
+                sample.selfMs[i] = static_cast<float>(static_cast<double>(g_curSelfTicks[i]) * ticksToMs);
+            }
+        }
+        if (storeSample) {
+            frameSamples_.push_back(sample);
         }
         if (g_simDiagEnabled) {
             const double ticksToMs = 1000.0 / static_cast<double>(g_qpcFreq);
@@ -1116,6 +1132,32 @@ std::vector<CpuScopeReport> CpuProfiler::buildReport(int recordedFrames) const {
     }
 
     return out;
+}
+
+void CpuProfiler::writePerFrameCsv(const std::string& path) const {
+    if (!enabled_ || frameSamples_.empty()) return;
+    std::FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return;
+    std::fprintf(fp, "frame,frame_ms,sim_calls,sum_cpu_ms,unattrib_ms");
+    for (int i = 0; i < kCpuScopeCount; ++i) {
+        std::fprintf(fp, ",%s", kScopeMeta[i].name);
+    }
+    std::fprintf(fp, "\n");
+    for (const auto& s : frameSamples_) {
+        double sumMs = 0.0;
+        for (int i = 0; i < kCpuScopeCount; ++i) sumMs += static_cast<double>(s.selfMs[i]);
+        double unattrib = s.frameMs - sumMs;
+        std::fprintf(fp, "%d,%.4f,%u,%.4f,%.4f", s.frameIndex, s.frameMs, s.simCalls, sumMs, unattrib);
+        for (int i = 0; i < kCpuScopeCount; ++i) {
+            if (s.selfMs[i] == 0.0f) {
+                std::fprintf(fp, ",0");
+            } else {
+                std::fprintf(fp, ",%.4f", static_cast<double>(s.selfMs[i]));
+            }
+        }
+        std::fprintf(fp, "\n");
+    }
+    std::fclose(fp);
 }
 
 } // namespace prbench

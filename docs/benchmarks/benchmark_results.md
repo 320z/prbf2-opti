@@ -429,3 +429,30 @@ All runs executed via `bench/prbench.py timedemo` with `--width 1920 --height 10
    - `soundAsync` tail spikes: `maxW`/`maxWait` reaches **19–22 ms** on `albasrah_2`, `yamalia`, `vung_ro`, and `13–15 ms` on `assault_on_grozny`.
    - `OverGrowth` shadow check fallbacks: `yamalia` `skip=30,625 / call=183,293` (**85.7%** retail fallback) and `saaremaa` `skip=581,593 / call=427,610` (**42.4%**); `saaremaa` also shows `acq=0.107 ms`.
    - Occluders: `assault_on_grozny` (`5,048` occluders, `4.87M` tests) and `vung_ro` (`2,740` occluders, `2.84M` tests) both reported **`hidden=0`**.
+
+---
+
+## 15. 5-Map Scene-Aware Cam (`d0a907a`) Retail vs Opti Frametime Jitter & Spike-Attribution Profile (`1920×1080` High, Locked Clocks)
+
+Measured on the regenerated `d0a907a` scene-aware hotzone cams (`--fps 60 --warmup-frames 300 --max-frames 1800 --no-overlay --cpu-profile --power-profile performance --lock-clocks`, Wine 11.23 Staging + DXVK 3.2.1, RTX 2060 locked at `1875 MHz`, `tainted=False`, `unfocused_frames=0` across all 10 runs), using per-frame CPU scope logging (`prbench_cpu_frames.csv`, 67 scopes + `unattrib_ms` per frame).
+
+### 15.1 Headline Performance & Clean In-Game Jitter (`Retail → Opti`)
+
+*(Opti `0.1% Low` / `Max` / `Std` shown excluding the single cold-prefix `wineserver` 30s `.reg` flush artifact at `elapsed_s = 27.51–27.54s`; raw values with that one-shot Wine boot flush in parentheses.)*
+
+| Map (Hotzone) | Avg FPS (Ret → Opt) | 1% Low (Ret → Opt) | 0.1% Low (Ret → Opt) | Frame Std (ms) | `\|d1\|` Med / p99 (ms) | `\|d2\|` Med (ms) | 30Hz Sim Step (ms) | `>6.94ms` / `>8.33ms` / `>16.67ms` (of 1,800) | CPU / GPU (ms) | DCs (Ret → Opt) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`omaha_beach`** *(CQ 64)* | 62.6 → **221.9** (+254%) | 46.2 → **140.5** (+204%) | 43.3 → **97.3** *(95.0)* | 2.19 → **0.86** | 3.47/7.37 → **1.27/3.71** | 0.35 → **0.22** | +3.67 → **+1.18** | 1800/1800/637 → **19/7/0** | 2.56 / 1.93 | 2,686 → **1,080** (-60%) |
+| **`fallujah_west`** *(INS 64)* | 73.4 → **227.5** (+210%) | 58.8 → **162.4** (+176%) | 54.7 → **114.6** *(105.4)* | 1.61 → **0.74** | 2.86/5.14 → **1.18/2.60** | 0.27 → **0.22** | +2.98 → **+1.15** | 1800/1800/34 → **4/4/0** | 2.73 / 2.19 | 3,011 → **1,057** (-65%) |
+| **`assault_on_grozny`** *(CQ 128)* | 66.8 → **184.1** (+176%) | 51.9 → **117.5** (+126%) | 48.3 → **99.5** *(95.8)* | 2.04 → **1.05** | 3.66/6.59 → **1.51/4.35** | 0.31 → **0.33** | +3.82 → **+1.70** | 1800/1800/493 → **153/22/0** | 3.71 / 2.81 | 3,078 → **1,338** (-57%) |
+| **`muttrah_city_2`** *(CQ 64)* | 80.8 → **251.6** (+211%) | 57.7 → **168.2** (+192%) | 52.1 → **131.9** *(123.9)* | 2.13 → **0.82** | 3.69/7.30 → **1.31/2.80** | 0.27 → **0.22** | +3.91 → **+1.21** | 1800/1800/34 → **4/1/0** | 2.30 / 1.96 | 2,431 → **1,279** (-47%) |
+| **`donbas`** *(CQ 64)* | 70.5 → **237.9** (+237%) | 57.2 → **168.5** (+195%) | 52.4 → **136.0** *(102.6)* | 1.74 → **0.80** | 3.28/5.32 → **1.36/2.62** | 0.27 → **0.18** | +3.28 → **+1.38** | 1800/1800/118 → **4/2/0** | 2.62 / 2.18 | 3,724 → **1,344** (-64%) |
+
+### 15.2 Per-Frame Jitter & Spike Root Causes (Exact Covariance & Spike Attribution)
+1. **Cold-prefix Wine `wineserver` 30s registry flush (benchmark artifact, NOT gameplay):** Every single Opti run recorded one `16.97–21.20 ms` spike (`11.5–16.2 ms` inside `unattrib_ms`/`Present`) at **`elapsed_s = 27.51–27.54s`**, matching `system.reg`/`userdef.reg`/`user.reg` `mtime` to within `3 ms`. Retail hides this flush inside its `80s` map load; Opti loads in `16–20s`, placing the one-shot flush mid-recording. Does not recur in warm sessions or occur on native Windows.
+2. **`#1` Real In-Game Jitter Source — `BF2Sound::update` tail spikes leaking onto the main thread (`8–11.2 ms` frames):**
+   - **`ObjectManager+0x60` barrier (`omJoin`) inside `OverGrowth::render` / `Undergrowth::render`:** Whenever any dynamic light is active (`2,101/2,122` frames on Grozny; `4–12` frames on the other 4 maps), `LightManager::gatherLightsForSphere` touches `ObjectManager+0x60` and stalls `2.0–5.15 ms` on `g_soundLane`. Exact 1:1 count match: `omJoin[snd]` = `430` Grozny (`Undergrowth::render` = `57.4%` of sim-frame variance, `0.498 → 0.847 ms` avg, `4.07 ms` max), `11` Omaha (`OverGrowth` max `5.15 ms`), `7` Fallujah (`3.74 ms`), `5` Muttrah (`2.30 ms`), `4` Donbas (`3.51 ms`).
+   - **End-of-frame `geomStreamTick` sound join (`51–72%` of all `NoSim` frame variance on Omaha/Fallujah/Muttrah):** When stock Creative software `BF2OpenAL.dll` (`128` voices) + occlusion raycasts exceed the `~2.2 ms` render overlap window (`3–7 ms` retail bursts, `7–19 ms` async), the remainder blocks `onRenderFrameEndOverlapHook()` (`max 5.62 ms` Omaha, `3.16 ms` Muttrah, `2.28 ms` Fallujah).
+3. **`#2` Steady Cadence Jitter — 30Hz Simulation Tick (`+1.15–1.70 ms` every 33.3 ms):** Cut ~65% vs Retail (`+2.98–3.91 ms`); breaks down to `~1.0–1.16 ms/tick` (`updateObjects` `0.35–0.42 ms`, `predictRemote` `0.16–0.27 ms`, `PhysicsNodeMgr` `0.10–0.17 ms`, `stepWorld` `0.09–0.16 ms`, `receive` `0.10–0.13 ms`, `worldCollision` `0.03–0.15 ms`).
+4. **`#3` Secondary Micro-Spikes:** `RenderQueues::flushWithArg` (`+0.5–1.8 ms`, max `2.0–3.2 ms`), `RagDoll::update` (`11–27%` of `NoSim` variance on Grozny/Muttrah/Donbas, max `0.87–1.55 ms`), `ParticleMgr::draw` (`max 0.50–1.26 ms`), `ObjectMgr::updateObjects` (`max 1.5–2.0 ms`).
+
