@@ -1,5 +1,6 @@
 #include "light_mgr_opt.h"
 
+#include <atomic>
 #include <cstdint>
 
 #include "pr_offsets.h"
@@ -38,10 +39,11 @@ FnGatherLightsForGeometry g_origGather = nullptr;
 FnSampleShadowMap g_origSampleShadow = nullptr;
 FnSampleShadowMap g_origSampleShadowIO = nullptr;
 
+bool g_logEnabled = false;
 uint64_t g_statFastSkips = 0;
 uint64_t g_statFullCalls = 0;
-uint64_t g_statSampleShadowCalls = 0;
-uint64_t g_statSampleShadowIOCalls = 0;
+std::atomic<uint32_t> g_statSampleShadowCalls{0};
+std::atomic<uint32_t> g_statSampleShadowIOCalls{0};
 
 static_assert(
     proffsets::renddx9::kSlot_LightMgr_SampleShadowIO ==
@@ -94,7 +96,7 @@ inline float bilinearLerp(float a, float b, float c, float d, float fx, float fz
 // Fast inline bilinear sampler for LightManager::sampleSimpleShadowMap (+0x2C4)
 // Eliminates 8x CRT std::floor() + 4x virtual texel calls per query.
 float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* self, float x, float z) {
-    ++g_statSampleShadowCalls;
+    if (g_logEnabled) g_statSampleShadowCalls.fetch_add(1u, std::memory_order_relaxed);
     const auto* lm = static_cast<const uint8_t*>(self);
     const uint8_t* map = *reinterpret_cast<const uint8_t* const*>(lm + 0x190);
     if (!map) return g_origSampleShadow ? g_origSampleShadow(self, x, z) : 1.0f;
@@ -107,21 +109,30 @@ float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* self, float x, f
 
     const int bx0 = g.ix0 >> 2;
     const int bx1 = g.ix1 >> 2;
+    // Guard against signed underflow before indexing map[].
+    const int32_t idxA = static_cast<int32_t>(g.row0) + bx0;
+    const int32_t idxB = static_cast<int32_t>(g.row0) + bx1;
+    const int32_t idxC = static_cast<int32_t>(g.row1) + bx0;
+    const int32_t idxD = static_cast<int32_t>(g.row1) + bx1;
+    if (idxA < 0 || idxB < 0 || idxC < 0 || idxD < 0) {
+        return g_origSampleShadow ? g_origSampleShadow(self, x, z) : 1.0f;
+    }
+
     const unsigned sh0 = static_cast<unsigned>((g.ix0 & 3) << 1);
     const unsigned sh1 = static_cast<unsigned>((g.ix1 & 3) << 1);
 
     constexpr float kScale = 0.3333333432674408f;
-    const float a = static_cast<float>((map[static_cast<int>(g.row0) + bx0] >> sh0) & 3u) * kScale;
-    const float b = static_cast<float>((map[static_cast<int>(g.row0) + bx1] >> sh1) & 3u) * kScale;
-    const float c = static_cast<float>((map[static_cast<int>(g.row1) + bx0] >> sh0) & 3u) * kScale;
-    const float d = static_cast<float>((map[static_cast<int>(g.row1) + bx1] >> sh1) & 3u) * kScale;
+    const float a = static_cast<float>((map[idxA] >> sh0) & 3u) * kScale;
+    const float b = static_cast<float>((map[idxB] >> sh1) & 3u) * kScale;
+    const float c = static_cast<float>((map[idxC] >> sh0) & 3u) * kScale;
+    const float d = static_cast<float>((map[idxD] >> sh1) & 3u) * kScale;
 
     return bilinearLerp(a, b, c, d, g.fx, g.fz);
 }
 
 // Fast inline bilinear sampler for LightManager::sampleSimpleShadowMapIO (+0x2C8)
 float __attribute__((thiscall)) hookSampleSimpleShadowMapIO(void* self, float x, float z) {
-    ++g_statSampleShadowIOCalls;
+    if (g_logEnabled) g_statSampleShadowIOCalls.fetch_add(1u, std::memory_order_relaxed);
     const auto* lm = static_cast<const uint8_t*>(self);
     const uint32_t* words = *reinterpret_cast<const uint32_t* const*>(lm + 0x184);
     if (!words) return g_origSampleShadowIO ? g_origSampleShadowIO(self, x, z) : 1.0f;
@@ -195,6 +206,7 @@ bool patchVtblSlotExpected(void** vtbl, int slot, void* expected, void* replacem
 void initLightManagerOpt(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_enabled = cfg.optLightFast && (rendMod != nullptr);
+    g_logEnabled = cfg.logEnabled;
     g_attached = false;
     g_lightMgrAttached = false;
     g_vtblMismatchLogged = false;
@@ -277,15 +289,17 @@ void tryAttachLightManagerHook() {
 
 void logLightManagerStats(LogFn logFn) {
     if (!logFn) return;
+    const uint32_t sampleShadow = g_statSampleShadowCalls.load(std::memory_order_relaxed);
+    const uint32_t sampleShadowIO = g_statSampleShadowIOCalls.load(std::memory_order_relaxed);
     if (g_statFastSkips == 0 && g_statFullCalls == 0 &&
-        g_statSampleShadowCalls == 0 && g_statSampleShadowIOCalls == 0) {
+        sampleShadow == 0u && sampleShadowIO == 0u) {
         return;
     }
-    logFn("LightManager stats: fastSkips=%llu fullCalls=%llu sampleShadow=%llu sampleShadowIO=%llu",
+    logFn("LightManager stats: fastSkips=%llu fullCalls=%llu sampleShadow=%u sampleShadowIO=%u",
           static_cast<unsigned long long>(g_statFastSkips),
           static_cast<unsigned long long>(g_statFullCalls),
-          static_cast<unsigned long long>(g_statSampleShadowCalls),
-          static_cast<unsigned long long>(g_statSampleShadowIOCalls));
+          sampleShadow,
+          sampleShadowIO);
 }
 
 } // namespace propti

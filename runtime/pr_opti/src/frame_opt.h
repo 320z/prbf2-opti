@@ -15,6 +15,7 @@ using LogFn = void (*)(const char* fmt, ...);
 //     (every 60 ms or immediately on camera move >4m / turn >10 deg, well within the 10-frame
 //     hysteresis window and 25m expanded frustum margin).
 bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, LogFn logFn);
+void shutdownFrameOpt();
 void setFrameOptInterpGuards(bool enabled);
 void resetFrameCaches();
 void logFrameOptStats(LogFn logFn);

@@ -129,7 +129,9 @@ struct EbMeta {
 
 void* g_trackedObjMgr = nullptr;
 std::vector<HotUpdateEntry> g_flatUpdate;
+std::vector<HotUpdateEntry> g_mergeUpdateBuf;
 std::vector<EbMeta> g_ebMeta;
+std::vector<EbMeta> g_compactMetaBuf;
 std::vector<uint32_t> g_nonEbIndices;
 std::vector<std::pair<uint32_t, void*>> g_pendingMidAdds;
 bool g_flatDirty = true;
@@ -285,10 +287,9 @@ void rebuildFlatUpdate(void* objMgr) {
 }
 
 void compactFlatUpdate() {
-    static std::vector<EbMeta> newMeta;
-    newMeta.clear();
-    if (newMeta.capacity() < g_ebMeta.size()) {
-        newMeta.reserve(g_ebMeta.size());
+    g_compactMetaBuf.clear();
+    if (g_compactMetaBuf.capacity() < g_ebMeta.size()) {
+        g_compactMetaBuf.reserve(g_ebMeta.size());
     }
     g_nonEbIndices.clear();
     size_t dst = 0;
@@ -297,8 +298,8 @@ void compactFlatUpdate() {
         HotUpdateEntry& src = g_flatUpdate[i];
         if (src.obj != nullptr) {
             if (src.metaIdx != 0xFFFFFFFFu && src.metaIdx < g_ebMeta.size()) {
-                const uint32_t newIdx = static_cast<uint32_t>(newMeta.size());
-                newMeta.push_back(g_ebMeta[src.metaIdx]);
+                const uint32_t newIdx = static_cast<uint32_t>(g_compactMetaBuf.size());
+                g_compactMetaBuf.push_back(g_ebMeta[src.metaIdx]);
                 src.metaIdx = newIdx;
             }
             if (!src.isEb) {
@@ -309,7 +310,7 @@ void compactFlatUpdate() {
         }
     }
     g_flatUpdate.resize(dst);
-    g_ebMeta.swap(newMeta);
+    g_ebMeta.swap(g_compactMetaBuf);
     g_flatLiveCount = static_cast<uint32_t>(dst);
     g_flatTombstones = 0;
 }
@@ -667,10 +668,9 @@ void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, float dt, uint32_
                 }
                 g_pendingMidAdds.resize(uniq);
 
-                static std::vector<HotUpdateEntry> mergeBuf;
-                mergeBuf.clear();
-                if (mergeBuf.capacity() < g_flatUpdate.size() + uniq) {
-                    mergeBuf.reserve(g_flatUpdate.size() + uniq + 64u);
+                g_mergeUpdateBuf.clear();
+                if (g_mergeUpdateBuf.capacity() < g_flatUpdate.size() + uniq) {
+                    g_mergeUpdateBuf.reserve(g_flatUpdate.size() + uniq + 64u);
                 }
 
                 size_t fi = 0, pi = 0;
@@ -679,32 +679,32 @@ void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, float dt, uint32_
                     const uint32_t fid = g_flatUpdate[fi].id;
                     const uint32_t pid = g_pendingMidAdds[pi].first;
                     if (fid < pid) {
-                        mergeBuf.push_back(g_flatUpdate[fi++]);
+                        g_mergeUpdateBuf.push_back(g_flatUpdate[fi++]);
                     } else if (fid == pid) {
                         const uint32_t reuseMetaIdx = g_flatUpdate[fi].metaIdx;
                         if (g_flatUpdate[fi].obj == nullptr) {
                             ++g_flatLiveCount;
                             if (g_flatTombstones > 0) --g_flatTombstones;
                         }
-                        mergeBuf.push_back(buildFlatEntry(pid, g_pendingMidAdds[pi].second, reuseMetaIdx));
+                        g_mergeUpdateBuf.push_back(buildFlatEntry(pid, g_pendingMidAdds[pi].second, reuseMetaIdx));
                         ++g_statUpdIncAdd;
                         ++fi;
                         ++pi;
                     } else {
-                        mergeBuf.push_back(buildFlatEntry(pid, g_pendingMidAdds[pi].second));
+                        g_mergeUpdateBuf.push_back(buildFlatEntry(pid, g_pendingMidAdds[pi].second));
                         ++g_flatLiveCount;
                         ++g_statUpdIncAdd;
                         ++pi;
                     }
                 }
-                while (fi < fn) mergeBuf.push_back(g_flatUpdate[fi++]);
+                while (fi < fn) g_mergeUpdateBuf.push_back(g_flatUpdate[fi++]);
                 while (pi < uniq) {
-                    mergeBuf.push_back(buildFlatEntry(g_pendingMidAdds[pi].first, g_pendingMidAdds[pi].second));
+                    g_mergeUpdateBuf.push_back(buildFlatEntry(g_pendingMidAdds[pi].first, g_pendingMidAdds[pi].second));
                     ++g_flatLiveCount;
                     ++g_statUpdIncAdd;
                     ++pi;
                 }
-                g_flatUpdate.swap(mergeBuf);
+                g_flatUpdate.swap(g_mergeUpdateBuf);
                 rebuildNonEbIndices();
             }
         }
@@ -1073,6 +1073,10 @@ void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRaw* self, int t
 bool installFrameInterpUpdateDetour(uint8_t* exeBase, SimOptLogFn logFn) {
     static const uint8_t kExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x04, 0x01, 0x00, 0x00};
     uint8_t* site = exeBase + proffsets::exe::kFn_FrameInterpUpdate;
+    if (!isReadable(site, sizeof(kExpected))) {
+        if (logFn) logFn("sim_opt skip FrameInterp::update unreadable at %p", site);
+        return false;
+    }
     if (std::memcmp(site, kExpected, sizeof(kExpected)) != 0) {
         if (logFn) logFn("sim_opt skip FrameInterp::update prologue mismatch at %p", site);
         return false;
@@ -1194,6 +1198,8 @@ void setSimFrameInterpGuards(bool enabled) {
 
 void resetSimCaches() {
     std::fill(std::begin(g_rotCache), std::end(g_rotCache), TmplRotCacheEntry{});
+    g_compactMetaBuf.clear();
+    g_mergeUpdateBuf.clear();
 }
 
 void logSimOptStats(SimOptLogFn logFn) {

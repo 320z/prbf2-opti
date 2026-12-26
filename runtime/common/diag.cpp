@@ -202,7 +202,7 @@ bool equalsIgnoreCase(const std::string& a, const char* b) {
 }
 
 // ---------------------------------------------------------------------------
-// Crash handler state (shared via named mutex across pr_opti.dll / pr_qol.dll)
+// Crash handler state (shared via named event across pr_opti.dll / pr_qol.dll)
 // ---------------------------------------------------------------------------
 std::atomic<uint32_t> g_levelResets{0};
 std::atomic<uint32_t> g_deviceResets{0};
@@ -593,29 +593,178 @@ ModuleFingerprint inspectModule(HMODULE mod, bool computeHash) {
     return fp;
 }
 
-bool verifyRetailBinaries(HMODULE exeMod, HMODULE rendMod, bool allowUnverified, LogFn logFn) {
-    const auto exeFp = inspectModule(exeMod, true);
-    const auto rendFp = inspectModule(rendMod, true);
+namespace {
 
-    const bool exeKnown = !exeFp.sha256.empty();
-    const bool rendKnown = !rendFp.sha256.empty();
-    const bool exeOk = !exeKnown || equalsIgnoreCase(exeFp.sha256, kRetailPrbf2ExeSha256);
-    const bool rendOk = !rendKnown || equalsIgnoreCase(rendFp.sha256, kRetailRendDx9Sha256);
+constexpr uint32_t kSharedBinVerifyMagic = 0x50524256u; // "PRBV"
+constexpr uint32_t kBinVerifyBitExe = 1u << 0;
+constexpr uint32_t kBinVerifyBitRend = 1u << 1;
+
+struct SharedBinVerify {
+    uint32_t magic;
+    uint32_t pid;
+    uint64_t exeSize;
+    uint64_t exeWriteTime;
+    uint64_t rendSize;
+    uint64_t rendWriteTime;
+    uint32_t verifiedMask;
+    uint32_t okMask;
+};
+
+struct BinVerifyMapping {
+    HANDLE handle = nullptr;
+    SharedBinVerify* view = nullptr;
+    uint32_t pid = 0;
+};
+
+BinVerifyMapping g_binVerifyMapping{};
+INIT_ONCE g_binVerifyOnce = INIT_ONCE_STATIC_INIT;
+
+BOOL CALLBACK initSharedBinVerifyOnce(PINIT_ONCE, PVOID, PVOID*) {
+    BinVerifyMapping m{};
+    const DWORD pid = GetCurrentProcessId();
+    char mapName[64];
+    std::snprintf(mapName, sizeof(mapName), "Local\\PROptiBinVerify_%lu",
+                  static_cast<unsigned long>(pid));
+    HANDLE hMap = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                     0, sizeof(SharedBinVerify), mapName);
+    if (!hMap) return TRUE;
+    const bool created = (GetLastError() != ERROR_ALREADY_EXISTS);
+    void* ptr = MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedBinVerify));
+    if (!ptr) {
+        CloseHandle(hMap);
+        return TRUE;
+    }
+    auto* sbv = static_cast<SharedBinVerify*>(ptr);
+    if (created) {
+        sbv->pid = pid;
+        sbv->exeSize = 0;
+        sbv->exeWriteTime = 0;
+        sbv->rendSize = 0;
+        sbv->rendWriteTime = 0;
+        sbv->verifiedMask = 0;
+        sbv->okMask = 0;
+        std::atomic_thread_fence(std::memory_order_release);
+        sbv->magic = kSharedBinVerifyMagic;
+    }
+    m.handle = hMap;
+    m.view = sbv;
+    m.pid = pid;
+    g_binVerifyMapping = m;
+    return TRUE;
+}
+
+// Keep a process-lifetime handle open (intentionally leaked at exit) so the second
+// DLL (pr_opti.dll / pr_qol.dll) always finds the same mapping within this process.
+const BinVerifyMapping& getSharedBinVerifyMapping() {
+    InitOnceExecuteOnce(&g_binVerifyOnce, &initSharedBinVerifyOnce, nullptr, nullptr);
+    return g_binVerifyMapping;
+}
+
+bool queryFileStamp(const std::string& path, uint64_t& outSize, uint64_t& outWriteTime) {
+    if (path.empty()) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    outSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+              static_cast<uint64_t>(fad.nFileSizeLow);
+    outWriteTime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                   static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+    return true;
+}
+
+} // namespace
+
+bool verifyRetailBinaries(HMODULE exeMod, HMODULE rendMod, bool allowUnverified, LogFn logFn) {
+    auto exeFp = inspectModule(exeMod, false);
+    auto rendFp = inspectModule(rendMod, false);
+
+    const BinVerifyMapping& shared = getSharedBinVerifyMapping();
+    SharedBinVerify* sbv = shared.view;
+    const bool sbvReady = (sbv != nullptr &&
+                           sbv->magic == kSharedBinVerifyMagic &&
+                           sbv->pid == shared.pid);
+    if (sbvReady) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+    }
+
+    auto verifyOne = [&](ModuleFingerprint& fp, uint32_t bit, const char* expectedSha256,
+                         uint64_t& cachedSize, uint64_t& cachedWriteTime,
+                         bool& outKnown, bool& outOk, bool& outCached) {
+        outKnown = false;
+        outOk = true;
+        outCached = false;
+        if (fp.path.empty()) return;
+
+        uint64_t fileSize = 0;
+        uint64_t writeTime = 0;
+        const bool haveStamp = queryFileStamp(fp.path, fileSize, writeTime);
+
+        if (sbvReady && haveStamp &&
+            (sbv->verifiedMask & bit) != 0 &&
+            cachedSize == fileSize &&
+            cachedWriteTime == writeTime) {
+            outKnown = true;
+            outOk = (sbv->okMask & bit) != 0;
+            outCached = true;
+            return;
+        }
+
+        fp.sha256 = sha256File(fp.path.c_str());
+        outKnown = !fp.sha256.empty();
+        outOk = !outKnown || equalsIgnoreCase(fp.sha256, expectedSha256);
+
+        if (sbvReady && haveStamp && outKnown) {
+            cachedSize = fileSize;
+            cachedWriteTime = writeTime;
+            if (outOk) {
+                sbv->okMask |= bit;
+            } else {
+                sbv->okMask &= ~bit;
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            sbv->verifiedMask |= bit;
+        }
+    };
+
+    static uint64_t dummySize = 0;
+    static uint64_t dummyWriteTime = 0;
+    bool exeKnown = false, exeOk = true, exeCached = false;
+    bool rendKnown = false, rendOk = true, rendCached = false;
+
+    verifyOne(exeFp, kBinVerifyBitExe, kRetailPrbf2ExeSha256,
+              sbv ? sbv->exeSize : dummySize,
+              sbv ? sbv->exeWriteTime : dummyWriteTime,
+              exeKnown, exeOk, exeCached);
+    if (rendMod) {
+        verifyOne(rendFp, kBinVerifyBitRend, kRetailRendDx9Sha256,
+                  sbv ? sbv->rendSize : dummySize,
+                  sbv ? sbv->rendWriteTime : dummyWriteTime,
+                  rendKnown, rendOk, rendCached);
+    }
 
     if (logFn) {
+        const char* exeHashStr = exeCached ? (exeOk ? kRetailPrbf2ExeSha256 : "mismatch")
+                                           : (exeKnown ? exeFp.sha256.c_str() : "unreadable");
+        const char* exeStatus = !exeKnown ? "unknown"
+                              : exeCached ? (exeOk ? "verified v1.9.0.1, cached" : "MISMATCH, cached")
+                                          : (exeOk ? "verified v1.9.0.1" : "MISMATCH");
         logFn("target PRBF2.exe:   base=0x%08lX img=0x%08lX ts=0x%08lX sha256=%.16s (%s)",
               static_cast<unsigned long>(exeFp.base),
               static_cast<unsigned long>(exeFp.sizeOfImage),
               static_cast<unsigned long>(exeFp.timeDateStamp),
-              exeKnown ? exeFp.sha256.c_str() : "unreadable",
-              !exeKnown ? "unknown" : (exeOk ? "verified v1.9.0.1" : "MISMATCH"));
+              exeHashStr,
+              exeStatus);
         if (rendMod) {
+            const char* rendHashStr = rendCached ? (rendOk ? kRetailRendDx9Sha256 : "mismatch")
+                                                 : (rendKnown ? rendFp.sha256.c_str() : "unreadable");
+            const char* rendStatus = !rendKnown ? "unknown"
+                                   : rendCached ? (rendOk ? "verified v1.9.0.1, cached" : "MISMATCH, cached")
+                                                : (rendOk ? "verified v1.9.0.1" : "MISMATCH");
             logFn("target RendDX9.dll: base=0x%08lX img=0x%08lX ts=0x%08lX sha256=%.16s (%s)",
                   static_cast<unsigned long>(rendFp.base),
                   static_cast<unsigned long>(rendFp.sizeOfImage),
                   static_cast<unsigned long>(rendFp.timeDateStamp),
-                  rendKnown ? rendFp.sha256.c_str() : "unreadable",
-                  !rendKnown ? "unknown" : (rendOk ? "verified v1.9.0.1" : "MISMATCH"));
+                  rendHashStr,
+                  rendStatus);
         }
     }
 

@@ -2,10 +2,12 @@
 #include "overlap_opt.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <emmintrin.h>
 #include <iterator>
@@ -22,6 +24,7 @@ namespace propti {
 namespace {
 
 bool g_logEnabled = false;
+bool g_geomStreamCadenceEnabled = false;
 
 bool patchRel32CallRva(uint8_t* base, uintptr_t callSiteRva, uintptr_t expectedTargetRva,
                        void* replacement, const char* label, LogFn logFn) {
@@ -192,6 +195,10 @@ void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) {
     // (after ParticleMgr::draw + PostProduction + HudMgr::render + EndScene + Present).
     onRenderFrameEndOverlapHook();
     if (!renderer) return;
+    if (!g_geomStreamCadenceEnabled) {
+        g_origGeomStreamTick(renderer);
+        return;
+    }
 
     const int64_t nowQpc = qpcNow();
     const int64_t minIntervalTicks = (qpcFreq() * 60) / 1000;
@@ -550,17 +557,49 @@ struct BoneStagingSlot {
     int count;
 };
 
-thread_local BoneStagingSlot tl_boneStaging[kSkelMaxBones];
-thread_local PreppedStage tl_preppedStages[128];
+struct SkelTlsScratch {
+    BoneStagingSlot boneStaging[kSkelMaxBones];
+    PreppedStage preppedStages[128];
+};
+
+using FnSkelExecAnims = void (__attribute__((thiscall)) *)(SkeletonRaw*);
+FnSkelExecAnims g_origSkelExecAnims = nullptr;
+
+DWORD g_skelTlsIndex = TLS_OUT_OF_INDEXES;
+INIT_ONCE g_skelTlsOnce = INIT_ONCE_STATIC_INIT;
+SRWLOCK g_skelTlsListLock = SRWLOCK_INIT;
+std::vector<SkelTlsScratch*> g_skelTlsAllocs;
+
+BOOL CALLBACK initSkelTlsOnce(PINIT_ONCE, PVOID, PVOID*) {
+    g_skelTlsIndex = TlsAlloc();
+    return TRUE;
+}
+
+SkelTlsScratch* acquireSkelTlsScratch() {
+    InitOnceExecuteOnce(&g_skelTlsOnce, initSkelTlsOnce, nullptr, nullptr);
+    if (g_skelTlsIndex == TLS_OUT_OF_INDEXES) return nullptr;
+    auto* scratch = static_cast<SkelTlsScratch*>(TlsGetValue(g_skelTlsIndex));
+    if (scratch) return scratch;
+    scratch = static_cast<SkelTlsScratch*>(std::calloc(1, sizeof(SkelTlsScratch)));
+    if (!scratch) return nullptr;
+    if (!TlsSetValue(g_skelTlsIndex, scratch)) {
+        std::free(scratch);
+        return nullptr;
+    }
+    AcquireSRWLockExclusive(&g_skelTlsListLock);
+    g_skelTlsAllocs.push_back(scratch);
+    ReleaseSRWLockExclusive(&g_skelTlsListLock);
+    return scratch;
+}
 
 using FnCrtRand = int (__cdecl *)();
 FnCrtRand* g_iatRandPtr = nullptr;
 
-uint64_t g_statSkelExecCalls = 0;
-uint64_t g_statSkelBones = 0;
-uint64_t g_statSkelConstSkip = 0;
-uint64_t g_statSkelNlerp = 0;
-uint64_t g_statSkelFullSlerp = 0;
+std::atomic<uint32_t> g_statSkelExecCalls{0};
+std::atomic<uint32_t> g_statSkelBones{0};
+std::atomic<uint32_t> g_statSkelConstSkip{0};
+std::atomic<uint32_t> g_statSkelNlerp{0};
+std::atomic<uint32_t> g_statSkelFullSlerp{0};
 
 inline void computeAnimFrame(const BoneAnimationRaw* anim, float time, DecodedAnimFrame& out) {
     out.anim = anim;
@@ -758,7 +797,14 @@ inline bool decodeChannelPair(const BoneDataRaw& bd, int ch, int frameA, int fra
     return sA == sB;
 }
 
-inline void quatSlerpFast(Quat& out, const Quat& a, const Quat& b, float t) {
+struct SkelLocalStats {
+    uint32_t bones = 0;
+    uint32_t constSkip = 0;
+    uint32_t nlerp = 0;
+    uint32_t fullSlerp = 0;
+};
+
+inline void quatSlerpFast(Quat& out, const Quat& a, const Quat& b, float t, SkelLocalStats* ls = nullptr) {
     float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
     float sign = 1.0f;
     if (dot < 0.0f) {
@@ -778,7 +824,7 @@ inline void quatSlerpFast(Quat& out, const Quat& a, const Quat& b, float t) {
             const float invLen = 1.0f / std::sqrt(rx * rx + ry * ry + rz * rz + rw * rw);
             out = {rx * invLen, ry * invLen, rz * invLen, rw * invLen};
         }
-        ++g_statSkelNlerp;
+        if (ls) ++ls->nlerp;
         return;
     }
     if (dot > 1.0f) dot = 1.0f;
@@ -790,7 +836,7 @@ inline void quatSlerpFast(Quat& out, const Quat& a, const Quat& b, float t) {
     out.y = a.y * s0 + b.y * s1;
     out.z = a.z * s0 + b.z * s1;
     out.w = a.w * s0 + b.w * s1;
-    ++g_statSkelFullSlerp;
+    if (ls) ++ls->fullSlerp;
 }
 
 inline void quatToMatFast(const Quat& q, Mat4& out) {
@@ -863,7 +909,8 @@ inline void quatFromMatFast(Quat& out, const Mat4& m) {
 }
 
 inline void sampleBoneAnimFast(const DecodedAnimFrame& df, int boneIndex,
-                               Quat& outRot, Vec3& outPos, float jitter) {
+                               Quat& outRot, Vec3& outPos, float jitter,
+                               SkelLocalStats* ls) {
     const BoneAnimationRaw* anim = df.anim;
     if (!anim || !anim->loaded) return;
 
@@ -888,9 +935,9 @@ inline void sampleBoneAnimFast(const DecodedAnimFrame& df, int boneIndex,
 
     if (rxSame && rySame && rzSame && rwSame) {
         outRot = qa;
-        ++g_statSkelConstSkip;
+        if (ls) ++ls->constSkip;
     } else {
-        quatSlerpFast(outRot, qa, qb, df.frac);
+        quatSlerpFast(outRot, qa, qb, df.frac, ls);
     }
 
     Vec3 ta, tb;
@@ -935,7 +982,7 @@ inline void mat3RotMult(Mat4& out, const Mat4& a, const Mat4& b) {
 }
 
 void calculateTransformedFast(SkeletonRaw* skel, int boneIndex, const DecodedAnimFrame& df,
-                              Quat& outRot, Vec3& outPos) {
+                              Quat& outRot, Vec3& outPos, SkelLocalStats* ls) {
     Quat accum{0.0f, 0.0f, 0.0f, 1.0f};
     Mat4 hierarchy{};
     hierarchy.m[0] = hierarchy.m[5] = hierarchy.m[10] = hierarchy.m[15] = 1.0f;
@@ -945,7 +992,7 @@ void calculateTransformedFast(SkeletonRaw* skel, int boneIndex, const DecodedAni
         do {
             Quat sample{0.0f, 0.0f, 0.0f, 1.0f};
             Vec3 pos{0.0f, 0.0f, 0.0f};
-            sampleBoneAnimFast(df, bone, sample, pos, 1.0f);
+            sampleBoneAnimFast(df, bone, sample, pos, 1.0f, ls);
 
             const float ax = accum.x, ay = accum.y, az = accum.z, aw = accum.w;
             accum.w = sample.w * aw - (az * sample.z + ay * sample.y + ax * sample.x);
@@ -1001,7 +1048,7 @@ inline void pushBoneStageIdx(BoneStagingSlot& slot, float weight, int stageIdx) 
 
 void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) {
     if (!skel) return;
-    ++g_statSkelExecCalls;
+    if (g_logEnabled) g_statSkelExecCalls.fetch_add(1u, std::memory_order_relaxed);
 
     const int boneCount = skel->boneCount;
     const size_t pendingCount = (skel->pending.first && skel->pending.last > skel->pending.first)
@@ -1013,7 +1060,13 @@ void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) 
         return;
     }
 
-    BoneStagingSlot* const stagingBase = tl_boneStaging;
+    SkelTlsScratch* const scratch = acquireSkelTlsScratch();
+    if (!scratch) {
+        if (g_origSkelExecAnims) g_origSkelExecAnims(skel);
+        return;
+    }
+    BoneStagingSlot* const stagingBase = scratch->boneStaging;
+    PreppedStage* const preppedStages = scratch->preppedStages;
     const int clampedBones = (boneCount < kSkelMaxBones) ? boneCount : kSkelMaxBones;
     for (int i = 0; i < clampedBones; ++i) {
         stagingBase[i].count = 0;
@@ -1023,7 +1076,7 @@ void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) 
     const size_t stageLimit = (pendingCount < 128u) ? pendingCount : 128u;
     const ApplyStageRaw* pending = skel->pending.first;
     for (size_t s = 0; s < stageLimit; ++s) {
-        PreppedStage& ps = tl_preppedStages[s];
+        PreppedStage& ps = preppedStages[s];
         ps.raw = pending[s];
         computeAnimFrame(ps.raw.animA, ps.raw.timeA, ps.frameA);
         if (ps.raw.animB) {
@@ -1054,6 +1107,10 @@ void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) 
     SkeletonBoneRaw* bones = skel->bones;
     const float baseWeight = skel->baseWeight;
 
+    const bool logStats = g_logEnabled;
+    SkelLocalStats ls{};
+    SkelLocalStats* const lsPtr = logStats ? &ls : nullptr;
+
     for (int boneIndex = 0; boneIndex < clampedBones; ++boneIndex) {
         SkeletonBoneRaw& bone = bones[boneIndex];
         BoneStagingSlot& staging = stagingBase[boneIndex];
@@ -1064,14 +1121,14 @@ void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) 
         }
         const int stageCount = staging.count;
         if (stageCount == 0) continue;
-        ++g_statSkelBones;
+        ++ls.bones;
 
         Quat accRot{0.0f, 0.0f, 0.0f, 1.0f};
         Vec3 accPos{0.0f, 0.0f, 0.0f};
         float runningWeight = baseWeight;
 
         for (int si = 0; si < stageCount; ++si) {
-            const PreppedStage& ps = tl_preppedStages[staging.stageIdx[si]];
+            const PreppedStage& ps = preppedStages[staging.stageIdx[si]];
             const float stageWeight = ps.raw.weight;
             runningWeight *= ps.raw.weightFactor;
 
@@ -1081,24 +1138,24 @@ void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) 
             if (ps.raw.animB) {
                 Quat rotA{0.0f, 0.0f, 0.0f, 1.0f}, rotB{0.0f, 0.0f, 0.0f, 1.0f};
                 Vec3 posA{0.0f, 0.0f, 0.0f}, posB{0.0f, 0.0f, 0.0f};
-                sampleBoneAnimFast(ps.frameA, boneIndex, rotA, posA, stageWeight);
-                sampleBoneAnimFast(ps.frameB, boneIndex, rotB, posB, stageWeight);
+                sampleBoneAnimFast(ps.frameA, boneIndex, rotA, posA, stageWeight, lsPtr);
+                sampleBoneAnimFast(ps.frameB, boneIndex, rotB, posB, stageWeight, lsPtr);
                 const float blend = ps.raw.blend;
-                quatSlerpFast(stageRot, rotA, rotB, blend);
+                quatSlerpFast(stageRot, rotA, rotB, blend, lsPtr);
                 stagePos.x = posA.x + (posB.x - posA.x) * blend;
                 stagePos.y = posA.y + (posB.y - posA.y) * blend;
                 stagePos.z = posA.z + (posB.z - posA.z) * blend;
             } else {
                 if (ps.raw.animA->baseBone == boneIndex) {
-                    calculateTransformedFast(skel, boneIndex, ps.frameA, stageRot, stagePos);
+                    calculateTransformedFast(skel, boneIndex, ps.frameA, stageRot, stagePos, lsPtr);
                 } else {
-                    sampleBoneAnimFast(ps.frameA, boneIndex, stageRot, stagePos, stageWeight);
+                    sampleBoneAnimFast(ps.frameA, boneIndex, stageRot, stagePos, stageWeight, lsPtr);
                 }
             }
 
             if (si > 0 && stageWeight < 1.0f) {
                 const Quat prev = accRot;
-                quatSlerpFast(accRot, prev, stageRot, stageWeight);
+                quatSlerpFast(accRot, prev, stageRot, stageWeight, lsPtr);
                 accPos.x += (stagePos.x - accPos.x) * stageWeight;
                 accPos.y += (stagePos.y - accPos.y) * stageWeight;
                 accPos.z += (stagePos.z - accPos.z) * stageWeight;
@@ -1115,7 +1172,7 @@ void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) 
             if (std::fabs(current.y) < 0.001f) current.y = 0.0f;
             if (std::fabs(current.z) < 0.001f) current.z = 0.0f;
             const Quat animated = accRot;
-            quatSlerpFast(accRot, current, animated, runningWeight);
+            quatSlerpFast(accRot, current, animated, runningWeight, lsPtr);
             const float bx = bone.transform.m[12];
             const float by = bone.transform.m[13];
             const float bz = bone.transform.m[14];
@@ -1129,6 +1186,13 @@ void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) 
         bone.transform.m[13] = accPos.y;
         bone.transform.m[14] = accPos.z;
         staging.count = 0;
+    }
+
+    if (logStats) {
+        if (ls.bones) g_statSkelBones.fetch_add(ls.bones, std::memory_order_relaxed);
+        if (ls.constSkip) g_statSkelConstSkip.fetch_add(ls.constSkip, std::memory_order_relaxed);
+        if (ls.nlerp) g_statSkelNlerp.fetch_add(ls.nlerp, std::memory_order_relaxed);
+        if (ls.fullSlerp) g_statSkelFullSlerp.fetch_add(ls.fullSlerp, std::memory_order_relaxed);
     }
 }
 
@@ -2024,12 +2088,32 @@ void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t s
 } // namespace
 
 bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, LogFn logFn) {
-    if (!cfg.optCullPrep || !exeMod || !rendMod) return false;
+    if ((!cfg.optCullPrep && !cfg.mtOverlap) || !exeMod || !rendMod) return false;
 
     g_logEnabled = cfg.logEnabled;
+    g_geomStreamCadenceEnabled = cfg.optCullPrep;
 
     uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
     uint8_t* rendBase = reinterpret_cast<uint8_t*>(rendMod);
+    g_origGeomStreamTick = reinterpret_cast<FnGeomStreamTick>(rendBase + proffsets::renddx9::kFn_GeomStreamTick);
+
+    const int geomStreamOk = patchRel32CallRva(rendBase,
+                            proffsets::renddx9::kCallSite_GeomStreamTick,
+                            proffsets::renddx9::kFn_GeomStreamTick,
+                            reinterpret_cast<void*>(&hookGeomStreamTick),
+                            "Renderer::geomStreamTick",
+                            logFn);
+    if (geomStreamOk) {
+        setRenderEndBarrierActive(true);
+    }
+
+    if (!cfg.optCullPrep) {
+        if (logFn) {
+            logFn("frame_opt geomStreamTick barrier hook installed: %d/1 (cull=0)", geomStreamOk);
+        }
+        return geomStreamOk > 0;
+    }
+
     g_iatRandPtr = reinterpret_cast<FnCrtRand*>(exeBase + proffsets::exe::kIat_Msvcr71_Rand);
 
     g_psmGlobalPtr = reinterpret_cast<void**>(rendBase + proffsets::renddx9::kGlobal_ParticleManager);
@@ -2038,7 +2122,6 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
     g_origHandleGasClouds = reinterpret_cast<FnPlayerFloat>(exeBase + proffsets::exe::kFn_Player_HandleGasClouds);
     g_fnHandleBlurryVision = reinterpret_cast<FnPlayerFloat>(exeBase + proffsets::exe::kFn_Player_HandleBlurryVis);
     g_fnHasGasCloudImmunity = reinterpret_cast<FnPlayerBool>(exeBase + proffsets::exe::kFn_Player_HasGasImmunity);
-    g_origGeomStreamTick = reinterpret_cast<FnGeomStreamTick>(rendBase + proffsets::renddx9::kFn_GeomStreamTick);
     g_gasClouds.reserve(16);
 
     g_fnPushInterpEntry     = reinterpret_cast<FnPushInterpEntry>(exeBase + proffsets::exe::kFn_FrameInterp_PushEntry);
@@ -2050,23 +2133,13 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
     g_cidSoldierTemplate    = *reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_SoldierTemplate);
     g_cidRotBundleTemplate  = *reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_RotBundleTmpl);
 
-    int ok = 0;
+    int ok = geomStreamOk;
     ok += patchRel32CallRva(exeBase,
                             proffsets::exe::kCallSite_PlayerGasClouds,
                             proffsets::exe::kFn_Player_HandleGasClouds,
                             reinterpret_cast<void*>(&hookPlayerHandleGasClouds),
                             "Player::handleGasClouds",
                             logFn);
-    const int geomStreamOk = patchRel32CallRva(rendBase,
-                            proffsets::renddx9::kCallSite_GeomStreamTick,
-                            proffsets::renddx9::kFn_GeomStreamTick,
-                            reinterpret_cast<void*>(&hookGeomStreamTick),
-                            "Renderer::geomStreamTick",
-                            logFn);
-    ok += geomStreamOk;
-    if (geomStreamOk) {
-        setRenderEndBarrierActive(true);
-    }
 
     int okInterp = 0;
     const uintptr_t interpSites[4] = {
@@ -2084,6 +2157,7 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
                                       logFn);
     }
 
+    g_origSkelExecAnims = reinterpret_cast<FnSkelExecAnims>(exeBase + proffsets::exe::kFn_Skel_ExecuteAnimations);
     int okSkel = patchRel32CallRva(exeBase,
                                    proffsets::exe::kCallSite_Skel_ExecAnims,
                                    proffsets::exe::kFn_Skel_ExecuteAnimations,
@@ -2138,7 +2212,8 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
     int okRag = 0;
     {
         uint8_t* fnSite = exeBase + proffsets::exe::kFn_RagDollUpdate;
-        if (fnSite[0] == 0x55 && fnSite[1] == 0x8B && fnSite[2] == 0xEC &&
+        if (isReadable(fnSite, 6) &&
+            fnSite[0] == 0x55 && fnSite[1] == 0x8B && fnSite[2] == 0xEC &&
             fnSite[3] == 0x83 && fnSite[4] == 0xEC && fnSite[5] == 0x40) {
             DWORD oldProt = 0;
             if (VirtualProtect(fnSite, 6, PAGE_EXECUTE_READWRITE, &oldProt)) {
@@ -2162,6 +2237,19 @@ bool installFrameOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Lo
     return (ok + okInterp + okSkel + okSprite + okSoldAnim + okRag) > 0;
 }
 
+void shutdownFrameOpt() {
+    AcquireSRWLockExclusive(&g_skelTlsListLock);
+    if (g_skelTlsIndex != TLS_OUT_OF_INDEXES) {
+        TlsFree(g_skelTlsIndex);
+        g_skelTlsIndex = TLS_OUT_OF_INDEXES;
+    }
+    for (SkelTlsScratch* p : g_skelTlsAllocs) {
+        std::free(p);
+    }
+    g_skelTlsAllocs.clear();
+    ReleaseSRWLockExclusive(&g_skelTlsListLock);
+}
+
 void setFrameOptInterpGuards(bool enabled) {
     g_frameOptInterpGuards.store(enabled, std::memory_order_release);
 }
@@ -2180,7 +2268,7 @@ void logFrameOptStats(LogFn logFn) {
     const double origGsMax = g_maxTicksOrigGeomStream * origGsMs;
     logFn("frame_opt stats: gasClouds(calls=%llu scans=%llu empty=%llu cached=%llu blurs=%llu) "
           "geomStream(run=%llu skip=%llu origAvg=%.3fms origMax=%.3fms) interpObj(vis=%llu skipSame=%llu transOnly=%llu slerp=%llu tp3d=%llu fastVert=%llu) "
-          "skelExec(calls=%llu bones=%llu cSkip=%llu nlerp=%llu slerp=%llu)",
+          "skelExec(calls=%u bones=%u cSkip=%u nlerp=%u slerp=%u)",
           static_cast<unsigned long long>(g_statGasCalls),
           static_cast<unsigned long long>(g_statGasScans),
           static_cast<unsigned long long>(g_statGasEmptySkips),
@@ -2195,11 +2283,11 @@ void logFrameOptStats(LogFn logFn) {
           static_cast<unsigned long long>(g_statInterpFullSlerp),
           static_cast<unsigned long long>(g_statInterp3dTeleports),
           static_cast<unsigned long long>(g_statInterpFastVertSaved),
-          static_cast<unsigned long long>(g_statSkelExecCalls),
-          static_cast<unsigned long long>(g_statSkelBones),
-          static_cast<unsigned long long>(g_statSkelConstSkip),
-          static_cast<unsigned long long>(g_statSkelNlerp),
-          static_cast<unsigned long long>(g_statSkelFullSlerp));
+          g_statSkelExecCalls.load(std::memory_order_relaxed),
+          g_statSkelBones.load(std::memory_order_relaxed),
+          g_statSkelConstSkip.load(std::memory_order_relaxed),
+          g_statSkelNlerp.load(std::memory_order_relaxed),
+          g_statSkelFullSlerp.load(std::memory_order_relaxed));
     const double spriteTotalMs = static_cast<double>(g_ticksSpritePrep) * 1000.0 / static_cast<double>(qpcFreq());
     logFn("frame_opt wave3/4 stats: spritePrep(calls=%llu totalMs=%.1f visEmits=%llu particles=%llu) soldAnim(run=%llu skip=%llu ragSkip=%llu) ragDoll(calls=%llu runA=%llu runS=%llu skipA=%llu skipS=%llu)",
           static_cast<unsigned long long>(g_statSpritePrepCalls),

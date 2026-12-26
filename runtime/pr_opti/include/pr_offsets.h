@@ -647,6 +647,9 @@ constexpr uintptr_t kGlobal_OgFrustumCull             = 0x23A040;
 constexpr uintptr_t kGlobal_OgDistanceCull            = 0x23A041;
 constexpr uintptr_t kGlobal_OgForceAllVisible         = 0x260610;
 constexpr uintptr_t kGlobal_SkmLightDebugMode         = 0x264C48;
+constexpr uintptr_t kFn_OverGrowth_AtlasLookup        = 0x015910; // 0x10015910
+constexpr uintptr_t kIat_Vc71Str_CtorCStr             = 0x1DB19C; // MSVCP71!basic_string(const char*)
+constexpr uintptr_t kIat_Vc71Str_Dtor                 = 0x1DB190; // MSVCP71!~basic_string()
 
 // Load-time optimization RVAs (RendDX9.dll)
 constexpr uintptr_t kGlobal_FirstLevelShaderReload    = 0x238248; // uint8_t, init 1 -> set 0 (L2a)

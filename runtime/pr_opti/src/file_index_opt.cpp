@@ -301,6 +301,10 @@ void* __fastcall hookOpen(void* self, void* /*edx*/, const VC71String* name, int
         return g_origOpen(self, name, mode, access, a6);
     }
 
+    if (!isReadable(name, sizeof(VC71String))) {
+        g_openFallbacks.fetch_add(1, std::memory_order_relaxed);
+        return g_origOpen(self, name, mode, access, a6);
+    }
     const char* raw = (name->size <= 4096u && name->capacity <= 65536u) ? name->c_str() : nullptr;
     std::string norm;
     bool canArc = false;
@@ -374,6 +378,10 @@ bool __fastcall hookFileExists(void* self, void* /*edx*/, const VC71String* name
         g_existsFallbacks.fetch_add(1, std::memory_order_relaxed);
         return g_origFileExists(self, name);
     }
+    if (!isReadable(name, sizeof(VC71String))) {
+        g_existsFallbacks.fetch_add(1, std::memory_order_relaxed);
+        return g_origFileExists(self, name);
+    }
     const char* raw = (name->size <= 4096u && name->capacity <= 65536u) ? name->c_str() : nullptr;
     std::string norm;
     bool canArc = false;
@@ -431,6 +439,10 @@ VC71String* __fastcall hookGetFilePath(
         return g_origGetFilePath(self, outRet, inPath, ignoreArchives);
     }
 
+    if (!isReadable(inPath, sizeof(VC71String))) {
+        g_pathFallbacks.fetch_add(1, std::memory_order_relaxed);
+        return g_origGetFilePath(self, outRet, inPath, ignoreArchives);
+    }
     const char* raw = (inPath->size <= 4096u && inPath->capacity <= 65536u) ? inPath->c_str() : nullptr;
     std::string norm;
     bool canArc = false;

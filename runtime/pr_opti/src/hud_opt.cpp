@@ -1,6 +1,5 @@
 #include "hud_opt.h"
 
-#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -102,11 +101,11 @@ bool g_hInstalled = false;
 std::unordered_map<void*, ContainerIndex> g_containers;
 std::unordered_map<void*, std::unordered_map<std::string, uint32_t>> g_texCache;
 
-std::atomic<uint64_t> g_inserts{0};
-std::atomic<uint64_t> g_findHits{0};
-std::atomic<uint64_t> g_findMisses{0};
-std::atomic<uint64_t> g_texHits{0};
-std::atomic<uint64_t> g_texMisses{0};
+uint64_t g_inserts = 0;
+uint64_t g_findHits = 0;
+uint64_t g_findMisses = 0;
+uint64_t g_texHits = 0;
+uint64_t g_texMisses = 0;
 
 uint64_t g_hudQuadCacheHit = 0;
 uint64_t g_hudBoolSkip = 0;
@@ -200,7 +199,7 @@ bool __fastcall hookInsert(NameTreeContainer* self, void* /*edx*/, void* sys, vo
     }
 
     idx.objects[std::string(name)] = obj;
-    g_inserts.fetch_add(1, std::memory_order_relaxed);
+    ++g_inserts;
     return true;
 }
 
@@ -210,10 +209,10 @@ void* searchChildren(NameTreeContainer* self, void* sys, const char* path) {
         ContainerIndex& idx = getOrBuildIndex(self);
         auto it = idx.objects.find(path);
         if (it != idx.objects.end()) {
-            g_findHits.fetch_add(1, std::memory_order_relaxed);
+            ++g_findHits;
             return it->second;
         }
-        g_findMisses.fetch_add(1, std::memory_order_relaxed);
+        ++g_findMisses;
         return nullptr;
     }
 
@@ -225,7 +224,7 @@ void* searchChildren(NameTreeContainer* self, void* sys, const char* path) {
             if (found) return found;
         }
     }
-    g_findMisses.fetch_add(1, std::memory_order_relaxed);
+    ++g_findMisses;
     return nullptr;
 }
 
@@ -310,11 +309,11 @@ uint32_t __fastcall hookLoadTexture(void* self, void* /*edx*/, const char* name,
         auto& map = g_texCache[self];
         auto it = map.find(key);
         if (it != map.end()) {
-            g_texHits.fetch_add(1, std::memory_order_relaxed);
+            ++g_texHits;
             return it->second;
         }
         uint32_t h = g_origLoadTex(self, name, menuPath);
-        g_texMisses.fetch_add(1, std::memory_order_relaxed);
+        ++g_texMisses;
         if (h != 0) map.emplace(std::move(key), h);
         return h;
     }
@@ -693,11 +692,11 @@ void logHudOptStats(HudOptLogFn logFn) {
     if (!logFn || !g_installed) return;
     if (g_l8Installed) {
         logFn("L8 fast_hud_init stats: inserts=%llu find(hits=%llu misses=%llu) ref2Tex(hits=%llu misses=%llu)",
-              static_cast<unsigned long long>(g_inserts.load()),
-              static_cast<unsigned long long>(g_findHits.load()),
-              static_cast<unsigned long long>(g_findMisses.load()),
-              static_cast<unsigned long long>(g_texHits.load()),
-              static_cast<unsigned long long>(g_texMisses.load()));
+              static_cast<unsigned long long>(g_inserts),
+              static_cast<unsigned long long>(g_findHits),
+              static_cast<unsigned long long>(g_findMisses),
+              static_cast<unsigned long long>(g_texHits),
+              static_cast<unsigned long long>(g_texMisses));
     }
     if (g_hInstalled) {
         logFn("hud_render: quadHit=%llu boolSkip=%llu updCullSkip=%llu rndCullSkip=%llu",

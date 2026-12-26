@@ -203,6 +203,8 @@ BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         installStateMgrResetVtableHook(rendMod);
         if (g_cfg.optCullPrep) {
             propti::installObjectDrawerHooks(exeMod, rendMod, g_cfg, &g_pool, &logLine);
+        }
+        if (g_cfg.optCullPrep || g_cfg.mtOverlap) {
             propti::installFrameOptHooks(exeMod, rendMod, g_cfg, &logLine);
         }
         if (g_cfg.optSimOpt) {
@@ -277,6 +279,7 @@ void shutdownOnce() {
     if (g_shutdownDone.exchange(true, std::memory_order_acq_rel)) return;
     propti::shutdownOverlapHooks();
     g_pool.stop();
+    propti::shutdownFrameOpt();
     logAllStatsOnce();
 }
 

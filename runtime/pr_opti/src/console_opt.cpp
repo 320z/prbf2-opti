@@ -1,6 +1,5 @@
 #include "console_opt.h"
 
-#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -137,30 +136,30 @@ inline bool ieqLit(const char* p, size_t n, const char* lit, size_t litLen) {
     return true;
 }
 
-std::atomic<uint64_t> g_fastBlankRem{0};
-std::atomic<uint64_t> g_fastCtrl{0};
-std::atomic<uint64_t> g_fastUnknownCo{0};
-std::atomic<uint64_t> g_fastExec{0};
-std::atomic<uint64_t> g_cacheHits{0};
-std::atomic<uint64_t> g_cacheMisses{0};
-std::atomic<uint64_t> g_fallbacks{0};
-std::atomic<uint64_t> g_fbDirectCmd{0};
-std::atomic<uint64_t> g_fbFlag{0};
-std::atomic<uint64_t> g_fbComp{0};
-std::atomic<uint64_t> g_fbHook{0};
-std::atomic<uint64_t> g_fbLevel{0};
-std::atomic<uint64_t> g_fbLvlNull{0};
-std::atomic<uint64_t> g_fbLvlWhile{0};
-std::atomic<uint64_t> g_fbLvlIf{0};
-std::atomic<uint64_t> g_fbNoDot{0};
-std::atomic<uint64_t> g_fbNoDotIf{0};
-std::atomic<uint64_t> g_fbNoDotRun{0};
-std::atomic<uint64_t> g_fbNoDotVar{0};
-std::atomic<uint64_t> g_fbVar{0};
-std::atomic<uint64_t> g_fbCo{0};
-std::atomic<uint64_t> g_fbOther{0};
-std::atomic<int64_t> g_fastTicks{0};
-std::atomic<int64_t> g_fbTicks{0};
+uint64_t g_fastBlankRem = 0;
+uint64_t g_fastCtrl = 0;
+uint64_t g_fastUnknownCo = 0;
+uint64_t g_fastExec = 0;
+uint64_t g_cacheHits = 0;
+uint64_t g_cacheMisses = 0;
+uint64_t g_fallbacks = 0;
+uint64_t g_fbDirectCmd = 0;
+uint64_t g_fbFlag = 0;
+uint64_t g_fbComp = 0;
+uint64_t g_fbHook = 0;
+uint64_t g_fbLevel = 0;
+uint64_t g_fbLvlNull = 0;
+uint64_t g_fbLvlWhile = 0;
+uint64_t g_fbLvlIf = 0;
+uint64_t g_fbNoDot = 0;
+uint64_t g_fbNoDotIf = 0;
+uint64_t g_fbNoDotRun = 0;
+uint64_t g_fbNoDotVar = 0;
+uint64_t g_fbVar = 0;
+uint64_t g_fbCo = 0;
+uint64_t g_fbOther = 0;
+int64_t g_fastTicks = 0;
+int64_t g_fbTicks = 0;
 
 void ensureFrameInit(ScratchFrame& f) {
     if (f.inited) return;
@@ -438,7 +437,7 @@ bool tryFastDispatchLine(
                 if (*remDepth < 10) {
                     ++(*remDepth);
                     if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                    g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                    ++g_fastCtrl;
                     return true;
                 }
             }
@@ -448,7 +447,7 @@ bool tryFastDispatchLine(
                 if (*noExec < 10) {
                     ++(*noExec);
                     if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                    g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                    ++g_fastCtrl;
                     return true;
                 }
             }
@@ -456,14 +455,14 @@ bool tryFastDispatchLine(
             if (levelDepth > 0) {
                 lvl[proffsets::exe::kConsoleLevel_ReturningOff] = 1;
                 if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                ++g_fastCtrl;
                 return true;
             }
         } else if (ieqLit(line, tokLen, "endif", 5)) {
             if (lvl[proffsets::exe::kConsoleLevel_IfOpenOff] != 0 && countSimpleArgs(line, len, i) == 0) {
                 g_fnPopLevel(self);
                 if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                ++g_fastCtrl;
                 return true;
             }
         } else if (ieqLit(line, tokLen, "else", 4)) {
@@ -473,7 +472,7 @@ bool tryFastDispatchLine(
                 lvl[proffsets::exe::kConsoleLevel_ExecutingOff] = (lvl[proffsets::exe::kConsoleLevel_HadTrueOff] == 0) ? 1 : 0;
                 lvl[proffsets::exe::kConsoleLevel_HadElseOff] = 1;
                 if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                ++g_fastCtrl;
                 return true;
             }
         } else if (ieqLit(line, tokLen, "if", 2)) {
@@ -487,7 +486,7 @@ bool tryFastDispatchLine(
                         newLvl[proffsets::exe::kConsoleLevel_IfOpenOff] = 1;
                         newLvl[proffsets::exe::kConsoleLevel_HadTrueOff] = condVal ? 1 : 0;
                         if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                        g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                        ++g_fastCtrl;
                         return true;
                     }
                 }
@@ -500,7 +499,7 @@ bool tryFastDispatchLine(
                     if (argc >= 1 && argc <= 3) {
                         lvl[proffsets::exe::kConsoleLevel_ExecutingOff] = 0;
                         if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                        g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                        ++g_fastCtrl;
                         return true;
                     }
                 } else {
@@ -509,7 +508,7 @@ bool tryFastDispatchLine(
                         lvl[proffsets::exe::kConsoleLevel_ExecutingOff] = condVal ? 1 : 0;
                         lvl[proffsets::exe::kConsoleLevel_HadTrueOff] = condVal ? 1 : 0;
                         if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                        g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                        ++g_fastCtrl;
                         return true;
                     }
                 }
@@ -518,21 +517,21 @@ bool tryFastDispatchLine(
 
         // Categorize remaining dot-less fallbacks for profiling visibility
         if (ieqLit(line, tokLen, "if", 2) || ieqLit(line, tokLen, "elseif", 6)) {
-            g_fbNoDotIf.fetch_add(1, std::memory_order_relaxed);
+            ++g_fbNoDotIf;
         } else if (ieqLit(line, tokLen, "run", 3) || ieqLit(line, tokLen, "include", 7)) {
-            g_fbNoDotRun.fetch_add(1, std::memory_order_relaxed);
+            ++g_fbNoDotRun;
         } else if (ieqLit(line, tokLen, "var", 3) || ieqLit(line, tokLen, "const", 5) ||
                    (tokLen >= 2 && line[1] == '_' && ((line[0] | 0x20) == 'v' || (line[0] | 0x20) == 'c'))) {
-            g_fbNoDotVar.fetch_add(1, std::memory_order_relaxed);
+            ++g_fbNoDotVar;
         }
-        g_fbNoDot.fetch_add(1, std::memory_order_relaxed);
+        ++g_fbNoDot;
         return false;
     }
 
     size_t objLen = static_cast<size_t>(dot - line);
     size_t methLen = tokLen - objLen - 1;
     if (std::memchr(line, '>', len) != nullptr) {
-        g_fbOther.fetch_add(1, std::memory_order_relaxed);
+        ++g_fbOther;
         return false;
     }
 
@@ -565,7 +564,7 @@ bool tryFastDispatchLine(
             }
             size_t n = static_cast<size_t>((line + i) - start);
             if (n >= 2 && start[1] == '_' && ((start[0] | 0x20) == 'v' || (start[0] | 0x20) == 'c')) {
-                g_fbVar.fetch_add(1, std::memory_order_relaxed);
+                ++g_fbVar;
                 return false;
             }
             argSpans[argCount++] = Span{start, n};
@@ -576,13 +575,13 @@ bool tryFastDispatchLine(
 
     // O(1) multi-entry ConsoleObjects hash index lookup (exact mirror of 0x4C3D60)
     if (!ensureConsoleObjIndex()) {
-        g_cacheMisses.fetch_add(1, std::memory_order_relaxed);
-        g_fbCo.fetch_add(1, std::memory_order_relaxed);
+        ++g_cacheMisses;
+        ++g_fbCo;
         return false;
     }
 
     void* co = lookupConsoleObjFast(line, objLen, dot + 1, methLen);
-    g_cacheHits.fetch_add(1, std::memory_order_relaxed);
+    ++g_cacheHits;
 
     if (!co) {
         // Retail handleCommand (0x69FCC5..0x69FD33) assigns "Unknown object or method!" and returns
@@ -590,10 +589,10 @@ bool tryFastDispatchLine(
         // (it does NOT check m_echo). OldConsole::run always passes outputError=false and discards `out`.
         if (!outputError) {
             if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-            g_fastUnknownCo.fetch_add(1, std::memory_order_relaxed);
+            ++g_fastUnknownCo;
             return true;
         }
-        g_fbCo.fetch_add(1, std::memory_order_relaxed);
+        ++g_fbCo;
         return false;
     }
 
@@ -604,19 +603,19 @@ bool tryFastDispatchLine(
     auto fnGetAccess = reinterpret_cast<FnCoGetInt>(coVt[0x14 / 4]);
     int objAccess = fnGetAccess(co);
     if (objAccess & 4) {
-        if (selfBytes[proffsets::exe::kOldConsole_FromArchiveOff] == 0) { g_fbOther.fetch_add(1, std::memory_order_relaxed); return false; }
-        if ((callerAccess & 2) == 0) { g_fbOther.fetch_add(1, std::memory_order_relaxed); return false; }
+        if (selfBytes[proffsets::exe::kOldConsole_FromArchiveOff] == 0) { ++g_fbOther; return false; }
+        if ((callerAccess & 2) == 0) { ++g_fbOther; return false; }
     } else if ((callerAccess & objAccess) == 0) {
-        g_fbOther.fetch_add(1, std::memory_order_relaxed);
+        ++g_fbOther;
         return false;
     }
 
     // Type & arg-count validation
     auto fnGetType = reinterpret_cast<FnCoGetInt>(coVt[0x10 / 4]);
-    if (fnGetType(co) == 2 && argCount > 0) { g_fbOther.fetch_add(1, std::memory_order_relaxed); return false; }
+    if (fnGetType(co) == 2 && argCount > 0) { ++g_fbOther; return false; }
     auto fnMinArgs = reinterpret_cast<FnCoGetInt>(coVt[0x24 / 4]);
     auto fnMaxArgs = reinterpret_cast<FnCoGetInt>(coVt[0x28 / 4]);
-    if (argCount < fnMinArgs(co) || argCount > fnMaxArgs(co)) { g_fbOther.fetch_add(1, std::memory_order_relaxed); return false; }
+    if (argCount < fnMinArgs(co) || argCount > fnMaxArgs(co)) { ++g_fbOther; return false; }
 
     // Populate reusable VC7.1 argument strings & capture .wav/.ogg hints for L7v2 sound prefetch
     for (int a = 0; a < argCount; ++a) {
@@ -662,7 +661,7 @@ bool tryFastDispatchLine(
         g_fnStrDtor(&retBuf);
     }
 
-    g_fastExec.fetch_add(1, std::memory_order_relaxed);
+    ++g_fastExec;
     return true;
 }
 
@@ -677,21 +676,21 @@ void __fastcall hookExecuteLine(
     bool outputToConsole, bool outputError, bool addToHistory,
     bool suppressEcho, bool fullAccess) {
     if (!cmd || outputToConsole || addToHistory || g_recDepth >= kMaxRecDepth) {
-        g_fbFlag.fetch_add(1, std::memory_order_relaxed);
-        g_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        ++g_fbFlag;
+        ++g_fallbacks;
         const int64_t t0 = g_logEnabled ? qpcNow() : 0;
         g_origExecLine(self, cmd, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
-        if (g_logEnabled) g_fbTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
+        if (g_logEnabled) g_fbTicks += qpcNow() - t0;
         return;
     }
 
     auto* selfBytes = reinterpret_cast<uint8_t*>(self);
     if (*reinterpret_cast<void**>(selfBytes + proffsets::exe::kOldConsole_CompilerOff) != nullptr) {
-        g_fbComp.fetch_add(1, std::memory_order_relaxed);
-        g_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        ++g_fbComp;
+        ++g_fallbacks;
         const int64_t t0 = g_logEnabled ? qpcNow() : 0;
         g_origExecLine(self, cmd, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
-        if (g_logEnabled) g_fbTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
+        if (g_logEnabled) g_fbTicks += qpcNow() - t0;
         return;
     }
     auto cmdHook = reinterpret_cast<FnCmdHook>(
@@ -727,7 +726,7 @@ void __fastcall hookExecuteLine(
 
         size_t len = lineEnd - lineStart;
         if (len == 0) {
-            g_fastBlankRem.fetch_add(1, std::memory_order_relaxed);
+            ++g_fastBlankRem;
             continue;
         }
 
@@ -739,7 +738,7 @@ void __fastcall hookExecuteLine(
             std::memcpy(hookBuf, lp, len);
             hookBuf[len] = '\0';
             if (cmdHook(hookBuf, len)) {
-                g_fbHook.fetch_add(1, std::memory_order_relaxed);
+                ++g_fbHook;
                 continue;
             }
         }
@@ -747,7 +746,7 @@ void __fastcall hookExecuteLine(
         // Retail handleCommand (0x69EE91) ALWAYS skips `rem ...` first, regardless of level state!
         if (ieqRem(lp, len)) {
             if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-            g_fastBlankRem.fetch_add(1, std::memory_order_relaxed);
+            ++g_fastBlankRem;
             continue;
         }
 
@@ -756,7 +755,7 @@ void __fastcall hookExecuteLine(
             auto* lb = reinterpret_cast<uint8_t*>(lvl);
             if (lb[proffsets::exe::kConsoleLevel_ReturningOff] != 0) {
                 if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                g_fastBlankRem.fetch_add(1, std::memory_order_relaxed);
+                ++g_fastBlankRem;
                 continue;
             }
 
@@ -769,7 +768,7 @@ void __fastcall hookExecuteLine(
             if (*remDepth == 0 && *noExec == 0 && !whileRec && !ifSkipping) {
                 const int64_t t0 = g_logEnabled ? qpcNow() : 0;
                 if (tryFastDispatchLine(self, lp, len, out, outputError, fullAccess, frame)) {
-                    if (g_logEnabled) g_fastTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
+                    if (g_logEnabled) g_fastTicks += qpcNow() - t0;
                     continue;
                 }
             } else {
@@ -782,45 +781,45 @@ void __fastcall hookExecuteLine(
                     if (ieqLit(lp, kwLen, "endrem", 6)) {
                         --(*remDepth);
                         if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                        g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                        ++g_fastCtrl;
                         continue;
                     }
                     if (ieqLit(lp, kwLen, "beginrem", 8)) {
                         if (levelDepth > 0 && *remDepth < 10) {
                             ++(*remDepth);
                             if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                            g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                            ++g_fastCtrl;
                             continue;
                         }
                     } else {
                         if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                        g_fastBlankRem.fetch_add(1, std::memory_order_relaxed);
+                        ++g_fastBlankRem;
                         continue;
                     }
                 } else if (*noExec > 0) {
                     if (ieqLit(lp, kwLen, "endnoexecution", 14)) {
                         --(*noExec);
                         if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                        g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                        ++g_fastCtrl;
                         continue;
                     }
                     if (ieqLit(lp, kwLen, "beginnoexecution", 16)) {
                         if (levelDepth > 0 && *noExec < 10) {
                             ++(*noExec);
                             if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                            g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                            ++g_fastCtrl;
                             continue;
                         }
                     } else if (ieqLit(lp, kwLen, "beginrem", 8)) {
                         if (levelDepth > 0 && *remDepth < 10) {
                             ++(*remDepth);
                             if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                            g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                            ++g_fastCtrl;
                             continue;
                         }
                     } else if (!ieqLit(lp, kwLen, "endrem", 6)) {
                         if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                        g_fastBlankRem.fetch_add(1, std::memory_order_relaxed);
+                        ++g_fastBlankRem;
                         continue;
                     }
                 } else if (ifSkipping) {
@@ -829,32 +828,32 @@ void __fastcall hookExecuteLine(
                     if (ieqLit(lp, kwLen, "beginrem", 8) && levelDepth > 0 && *remDepth < 10) {
                         ++(*remDepth);
                         if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                        g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                        ++g_fastCtrl;
                         continue;
                     }
                     if (ieqLit(lp, kwLen, "beginnoexecution", 16) && levelDepth > 0 && *noExec < 10) {
                         ++(*noExec);
                         if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                        g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                        ++g_fastCtrl;
                         continue;
                     }
                     if (ieqLit(lp, kwLen, "if", 2)) {
                         ++(*nestedIf);
                         if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                        g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                        ++g_fastCtrl;
                         continue;
                     }
                     if (ieqLit(lp, kwLen, "endif", 5)) {
                         if (*nestedIf > 0) {
                             --(*nestedIf);
                             if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                            g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                            ++g_fastCtrl;
                             continue;
                         }
                         if (countSimpleArgs(lp, len, kwLen) == 0) {
                             g_fnPopLevel(self);
                             if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                            g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                            ++g_fastCtrl;
                             continue;
                         }
                     }
@@ -865,7 +864,7 @@ void __fastcall hookExecuteLine(
                                 (lb[proffsets::exe::kConsoleLevel_HadTrueOff] == 0) ? 1 : 0;
                             lb[proffsets::exe::kConsoleLevel_HadElseOff] = 1;
                             if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                            g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                            ++g_fastCtrl;
                             continue;
                         }
                     }
@@ -876,7 +875,7 @@ void __fastcall hookExecuteLine(
                                 if (argc >= 1 && argc <= 3) {
                                     lb[proffsets::exe::kConsoleLevel_ExecutingOff] = 0;
                                     if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                                    g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                                    ++g_fastCtrl;
                                     continue;
                                 }
                             } else {
@@ -885,7 +884,7 @@ void __fastcall hookExecuteLine(
                                     lb[proffsets::exe::kConsoleLevel_ExecutingOff] = condVal ? 1 : 0;
                                     lb[proffsets::exe::kConsoleLevel_HadTrueOff] = condVal ? 1 : 0;
                                     if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                                    g_fastCtrl.fetch_add(1, std::memory_order_relaxed);
+                                    ++g_fastCtrl;
                                     continue;
                                 }
                             }
@@ -895,23 +894,23 @@ void __fastcall hookExecuteLine(
                         !ieqLit(lp, kwLen, "endif", 5) && !ieqLit(lp, kwLen, "endrem", 6) &&
                         !ieqLit(lp, kwLen, "endnoexecution", 14)) {
                         if (fullAccess) ++(*reinterpret_cast<uint32_t*>(selfBytes + proffsets::exe::kOldConsole_LineCountOff));
-                        g_fastBlankRem.fetch_add(1, std::memory_order_relaxed);
+                        ++g_fastBlankRem;
                         continue;
                     }
-                    g_fbLvlIf.fetch_add(1, std::memory_order_relaxed);
+                    ++g_fbLvlIf;
                 } else if (whileRec) {
-                    g_fbLvlWhile.fetch_add(1, std::memory_order_relaxed);
+                    ++g_fbLvlWhile;
                 }
-                g_fbLevel.fetch_add(1, std::memory_order_relaxed);
+                ++g_fbLevel;
             }
         } else {
-            g_fbLvlNull.fetch_add(1, std::memory_order_relaxed);
-            g_fbLevel.fetch_add(1, std::memory_order_relaxed);
+            ++g_fbLvlNull;
+            ++g_fbLevel;
         }
 
         // Fall back to retail for this single line.
         // Fast fallback: invoke OldConsole::handleCommand directly (skips executeLine's 2 istringstreams!).
-        g_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        ++g_fallbacks;
         const int64_t t0 = g_logEnabled ? qpcNow() : 0;
         if (canDirectHandleCmd && g_fnHandleCmd &&
             std::memchr(lp, '>', len) == nullptr && !startsWithRcon(lp, len)) {
@@ -930,7 +929,7 @@ void __fastcall hookExecuteLine(
             if (frame.resStr.size > 0 && out) {
                 g_fnStrAppendStr(out, &frame.resStr);
             }
-            g_fbDirectCmd.fetch_add(1, std::memory_order_relaxed);
+            ++g_fbDirectCmd;
         } else {
             // Retail executeLine tests ios_base::eofbit after getline('\n'), so a trailing '\n' is mandatory!
             if (len + 1 < 1024u) {
@@ -946,7 +945,7 @@ void __fastcall hookExecuteLine(
             }
             g_origExecLine(self, &frame.singleLine, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
         }
-        if (g_logEnabled) g_fbTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
+        if (g_logEnabled) g_fbTicks += qpcNow() - t0;
     }
 }
 
@@ -1024,33 +1023,33 @@ void logConsoleOptStats(ConsoleOptLogFn logFn) {
     const int64_t freq = qpcFreq();
     const double toMs = freq > 0 ? (1000.0 / static_cast<double>(freq)) : 0.0;
     logFn("L6 fast_console stats: fastExec=%llu (%.1fms) ctrl=%llu unkCo=%llu blankRem=%llu fallbacks=%llu (direct=%llu, %.1fms) | idx(hits=%llu misses=%llu keys=%u reb=%u)",
-          static_cast<unsigned long long>(g_fastExec.load(std::memory_order_relaxed)),
-          static_cast<double>(g_fastTicks.load(std::memory_order_relaxed)) * toMs,
-          static_cast<unsigned long long>(g_fastCtrl.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fastUnknownCo.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fastBlankRem.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fallbacks.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbDirectCmd.load(std::memory_order_relaxed)),
-          static_cast<double>(g_fbTicks.load(std::memory_order_relaxed)) * toMs,
-          static_cast<unsigned long long>(g_cacheHits.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_cacheMisses.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_fastExec),
+          static_cast<double>(g_fastTicks) * toMs,
+          static_cast<unsigned long long>(g_fastCtrl),
+          static_cast<unsigned long long>(g_fastUnknownCo),
+          static_cast<unsigned long long>(g_fastBlankRem),
+          static_cast<unsigned long long>(g_fallbacks),
+          static_cast<unsigned long long>(g_fbDirectCmd),
+          static_cast<double>(g_fbTicks) * toMs,
+          static_cast<unsigned long long>(g_cacheHits),
+          static_cast<unsigned long long>(g_cacheMisses),
           static_cast<unsigned>(g_coIndex.size()),
           g_indexRebuilds);
     logFn("L6 fallback reasons: flag=%llu comp=%llu hook=%llu level=%llu(null=%llu,while=%llu,if=%llu) noDot=%llu(if=%llu,run=%llu,var=%llu) var=%llu co=%llu other=%llu",
-          static_cast<unsigned long long>(g_fbFlag.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbComp.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbHook.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbLevel.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbLvlNull.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbLvlWhile.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbLvlIf.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbNoDot.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbNoDotIf.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbNoDotRun.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbNoDotVar.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbVar.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbCo.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_fbOther.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_fbFlag),
+          static_cast<unsigned long long>(g_fbComp),
+          static_cast<unsigned long long>(g_fbHook),
+          static_cast<unsigned long long>(g_fbLevel),
+          static_cast<unsigned long long>(g_fbLvlNull),
+          static_cast<unsigned long long>(g_fbLvlWhile),
+          static_cast<unsigned long long>(g_fbLvlIf),
+          static_cast<unsigned long long>(g_fbNoDot),
+          static_cast<unsigned long long>(g_fbNoDotIf),
+          static_cast<unsigned long long>(g_fbNoDotRun),
+          static_cast<unsigned long long>(g_fbNoDotVar),
+          static_cast<unsigned long long>(g_fbVar),
+          static_cast<unsigned long long>(g_fbCo),
+          static_cast<unsigned long long>(g_fbOther));
 }
 
 } // namespace propti

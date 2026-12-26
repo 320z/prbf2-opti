@@ -226,7 +226,7 @@ struct OgCachedLodGeom {
 
 struct LowLodJob;
 
-struct OgFastRebuildJob {
+struct alignas(64) OgFastRebuildJob {
     LowLodJob* job = nullptr;
     Vec3 origin{};
     uint8_t useRetail = 0;
@@ -844,6 +844,10 @@ void packFastRebuildJob(OgFastRebuildJob& rj, const OgCachedLodGeom* lodGeoms, u
             }
 
             if (sm.idxCount > 0) {
+                if (baseV > 65535u) {
+                    rj.overflowed = 1u;
+                    return;
+                }
                 outI.resize(baseI + static_cast<size_t>(sm.idxCount));
                 uint16_t* dstI = outI.data() + baseI;
                 const uint16_t* srcI = sm.indices;
@@ -1733,10 +1737,10 @@ bool installOverGrowthHooks(HMODULE rendMod, const Config& cfg, ThreadPool* pool
     g_ogSetDistFade     = reinterpret_cast<FnOgSetDistFade>(g_rendBase + kFn_OverGrowth_SetDistanceFade);
     g_attachShadowRecv  = reinterpret_cast<FnAttachShadowRecv>(g_rendBase + kFn_LightMgr_AttachShadowReceiver);
     g_isMultisample     = reinterpret_cast<FnIsMultisample>(g_rendBase + kFn_RendBase_IsMultisampleActive);
-    // Verified RendDX9.dll RVAs for one-time low-LOD atlas lookup (0x10015910) & MSVCP71 string IAT
-    g_atlasLookup       = reinterpret_cast<FnAtlasLookup>(g_rendBase + 0x015910);
-    g_iatStrCtorCstr    = reinterpret_cast<FnStrCtorCstr*>(g_rendBase + 0x1DB19C);
-    g_iatStrDtor        = reinterpret_cast<FnStrDtor*>(g_rendBase + 0x1DB190);
+    // Verified RendDX9.dll RVAs for one-time low-LOD atlas lookup & MSVCP71 string IAT
+    g_atlasLookup       = reinterpret_cast<FnAtlasLookup>(g_rendBase + kFn_OverGrowth_AtlasLookup);
+    g_iatStrCtorCstr    = reinterpret_cast<FnStrCtorCstr*>(g_rendBase + kIat_Vc71Str_CtorCStr);
+    g_iatStrDtor        = reinterpret_cast<FnStrDtor*>(g_rendBase + kIat_Vc71Str_Dtor);
 
     g_rendererBasePtr   = reinterpret_cast<void**>(g_rendBase + kGlobal_RendererBase);
     g_lightManagerPtr   = reinterpret_cast<void**>(g_rendBase + kGlobal_LightManager);

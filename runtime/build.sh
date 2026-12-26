@@ -100,6 +100,8 @@ split_and_strip() {
 
 CXXFLAGS=(
   -O2 -g -msse2 -mfpmath=sse -mstackrealign -fno-math-errno -flto -std=c++17
+  -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables
+  -ffunction-sections -fdata-sections -fvisibility=hidden
   -Wall -Wextra -Wno-unused-parameter
   -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX
   "-DPR_OPTI_VERSION_STR=\"${RUNTIME_VERSION}\""
@@ -140,13 +142,13 @@ ZLIB_SRCS=(
 )
 OBJS=()
 newest_hdr=0
-for h in "$RT/VERSION" "$OUT/git_sha.txt" "$RT/common/"*.h "$RT/pr_opti/include/"*.h "$RT/pr_opti/src/"*.h "$RT/pr_opti/third_party/zlib/"*.h "$RT/pr_opti/pr_opti.def"; do
+for h in "$RT/build.sh" "$RT/VERSION" "$OUT/git_sha.txt" "$RT/common/"*.h "$RT/pr_opti/include/"*.h "$RT/pr_opti/src/"*.h "$RT/pr_opti/third_party/zlib/"*.h "$RT/pr_opti/pr_opti.def"; do
   [ -f "$h" ] || continue
   hm="$(stat -c %Y "$h")"
   if [ "$hm" -gt "$newest_hdr" ]; then newest_hdr="$hm"; fi
 done
 zlib_newest_hdr=0
-for h in "$RT/pr_opti/third_party/zlib/"*.h; do
+for h in "$RT/build.sh" "$RT/pr_opti/third_party/zlib/"*.h; do
   [ -f "$h" ] || continue
   hm="$(stat -c %Y "$h")"
   if [ "$hm" -gt "$zlib_newest_hdr" ]; then zlib_newest_hdr="$hm"; fi
@@ -180,7 +182,7 @@ for s in "${ZLIB_SRCS[@]}"; do
     if [ "$zlib_newest_hdr" -gt "$om" ]; then need=1; fi
   fi
   if [ "$need" -eq 1 ]; then
-    i686-w64-mingw32-gcc -O2 -msse2 -mfpmath=sse -w "-I${RT}/pr_opti/third_party/zlib" -c "$s" -o "$obj" &
+    i686-w64-mingw32-gcc -O2 -msse2 -mfpmath=sse -fno-asynchronous-unwind-tables -w "-I${RT}/pr_opti/third_party/zlib" -c "$s" -o "$obj" &
     PIDS+=($!)
   fi
 done
@@ -194,7 +196,7 @@ OPTI_LINK_EXTRA=()
 
 i686-w64-mingw32-g++ -shared -m32 -g -flto \
   -static -static-libgcc -static-libstdc++ \
-  -Wl,--enable-stdcall-fixup -Wl,--kill-at \
+  -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--gc-sections \
   "-Wl,-Map=$OUT/symbols/pr_opti.dll.map" \
   "${OBJS[@]}" "${OPTI_LINK_EXTRA[@]}" "$RT/pr_opti/pr_opti.def" \
   -o "$OUT/pr_opti.dll" \
@@ -251,6 +253,8 @@ ls -lh "$OUT/d3d9.dll"
 # Build sibling pr_qol.dll (client-side QoL & verified retail PR bugfixes)
 QOL_CXXFLAGS=(
   -O2 -g -msse2 -mfpmath=sse -mstackrealign -fno-math-errno -flto -std=c++17
+  -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables
+  -ffunction-sections -fdata-sections -fvisibility=hidden
   -Wall -Wextra -Wno-unused-parameter
   -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOMINMAX
   "-DPR_QOL_VERSION_STR=\"${QOL_VERSION}\""
@@ -275,7 +279,7 @@ QOL_SRCS=(
 )
 QOL_OBJS=()
 qol_newest_hdr=0
-for h in "$RT/pr_qol/VERSION" "$OUT/git_sha.txt" "$RT/common/"*.h "$RT/pr_opti/include/"*.h "$RT/pr_qol/src/"*.h "$RT/pr_qol/pr_qol.def"; do
+for h in "$RT/build.sh" "$RT/pr_qol/VERSION" "$OUT/git_sha.txt" "$RT/common/"*.h "$RT/pr_opti/include/"*.h "$RT/pr_qol/src/"*.h "$RT/pr_qol/pr_qol.def"; do
   [ -f "$h" ] || continue
   hm="$(stat -c %Y "$h")"
   if [ "$hm" -gt "$qol_newest_hdr" ]; then qol_newest_hdr="$hm"; fi
@@ -307,7 +311,7 @@ QOL_LINK_EXTRA=()
 
 i686-w64-mingw32-g++ -shared -m32 -g -flto \
   -static -static-libgcc -static-libstdc++ \
-  -Wl,--enable-stdcall-fixup -Wl,--kill-at \
+  -Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--gc-sections \
   "-Wl,-Map=$OUT/symbols/pr_qol.dll.map" \
   "${QOL_OBJS[@]}" "${QOL_LINK_EXTRA[@]}" "$RT/pr_qol/pr_qol.def" \
   -o "$OUT/pr_qol.dll" \

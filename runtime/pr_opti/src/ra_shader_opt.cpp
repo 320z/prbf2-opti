@@ -1222,8 +1222,6 @@ bool ensureInstancedProgram(const PassPlan* plan,
     return true;
 }
 
-inline uint64_t fnvMixBytes(uint64_t h, const void* ptr, size_t n);
-inline uint64_t fnvMixU64(uint64_t h, uint64_t v);
 inline void transpose4x4(const float src[16], float dst[16]);
 inline void transpose4x3(const float src[16], float dst[12]);
 void executeDirectOps(IDirect3DDevice9* dev,
@@ -1430,7 +1428,21 @@ inline void packInstancesToVb(float* dstBase,
             uint8_t* blk = blocks[st.blockIdx];
             float* dst = out + st.dstFloats;
             if (!blk) {
-                std::memset(dst, 0, 16);
+                size_t zeroBytes = 16;
+                switch (st.kind) {
+                case InstPackKind::Mat4T4:
+                case InstPackKind::Mat4Raw4:
+                    zeroBytes = 64;
+                    break;
+                case InstPackKind::Mat4T3:
+                case InstPackKind::Mat4Raw3:
+                    zeroBytes = 48;
+                    break;
+                default:
+                    zeroBytes = 16;
+                    break;
+                }
+                std::memset(dst, 0, zeroBytes);
                 continue;
             }
             const uint8_t* payload = blk + st.byteOffset + 4;
@@ -2688,7 +2700,8 @@ inline void applyClipPlanes(IDirect3DDevice9* dev, const RenderQueueEntryRaw* e)
     }
 }
 
-inline void flushPreDrawApply(void* sm, ID3DXEffect* eff) {
+inline bool flushPreDrawApply(void* sm, ID3DXEffect* eff) {
+    bool committed = false;
     if (!g_effectDirty && g_effectManagerPtr && *g_effectManagerPtr) {
         auto* effMgr = static_cast<uint8_t*>(*g_effectManagerPtr);
         void*& activeEff = *reinterpret_cast<void**>(effMgr + 0xA0);
@@ -2701,14 +2714,17 @@ inline void flushPreDrawApply(void* sm, ID3DXEffect* eff) {
             g_stateMgrPreDraw(sm);
             resetDirectCachesAfterPreDraw();
             ++g_statCommitRun;
+            committed = true;
         }
     } else {
         g_stateMgrPreDraw(sm);
         g_effectDirty = false;
         resetDirectCachesAfterPreDraw();
         ++g_statCommitRun;
+        committed = true;
     }
     g_materialStateDirty = false;
+    return committed;
 }
 
 // ---------------------------------------------------------------------------
@@ -3141,7 +3157,6 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
         bool stmWorldPsUploaded = false;
         bool stmLightsPsUploaded = false;
         uint32_t lastSunColor[4] = {};
-        bool clipCleared = false;
 
         auto restoreInstState = [&]() {
             if (!instVsBound) return;
@@ -3194,10 +3209,6 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
                     : nullptr;
 
                 if (instDecl) {
-                    if (!clipCleared) {
-                        applyClipPlanes(dev, g_instBucketBuf[range.start].e);
-                        clipCleared = true;
-                    }
                     // If instStream changed, clear old stream freq & source BEFORE preDrawApply binds new streams.
                     if (activeInstStream != 0xFF && activeInstStream != instStream) {
                         dev->SetStreamSourceFreq(activeInstStream, 1u);
@@ -3212,7 +3223,10 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
                     // Suppress redundant StateManager::SetVertexDeclaration(origDecl) and SetVertexShader(origVs).
                     *reinterpret_cast<uint32_t*>(smBase + 0x1E7C) = 0u;
                     *reinterpret_cast<uint32_t*>(smBase + 0x1E84) = 0u;
-                    flushPreDrawApply(*g_stateManagerPtr, eff);
+                    if (flushPreDrawApply(*g_stateManagerPtr, eff)) {
+                        stmWorldPsUploaded = false;
+                        stmLightsPsUploaded = false;
+                    }
 
                     if (g_templateDirectDirty) {
                         if (!callPlan->directTemplateOps.empty()) {
@@ -3248,7 +3262,10 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
                             executeDirectOps(dev, eff, rep, callPlan->instanceFallbackOps);
                             if (g_materialStateDirty) {
                                 *reinterpret_cast<uint32_t*>(smBase + 0x1E7C) = 0u;
-                                flushPreDrawApply(*g_stateManagerPtr, eff);
+                                if (flushPreDrawApply(*g_stateManagerPtr, eff)) {
+                                    stmWorldPsUploaded = false;
+                                    stmLightsPsUploaded = false;
+                                }
                             }
                         }
 
@@ -3285,7 +3302,6 @@ void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
             restoreInstState();
             stmWorldPsUploaded = false;
             stmLightsPsUploaded = false;
-            clipCleared = false;
             uint32_t idx = bucket.head;
             uint64_t bucketCount = 0;
             const PassPlan* plan = g_activePlan;

@@ -146,8 +146,9 @@ SRWLOCK               g_shaderLookupLock = SRWLOCK_INIT;
 
 struct BmShaderCacheSlot {
     void* tmpl = nullptr;
-    uint32_t mask = 0xFFFFFFFFu;
+    uint32_t mask = 0u;
     void* shader = nullptr;
+    uint8_t valid = 0u;
 };
 constexpr uint32_t kBmShaderCacheSize = 256u;
 BmShaderCacheSlot g_bmShaderCache[kBmShaderCacheSize];
@@ -156,11 +157,12 @@ inline void* lookupBmShaderCached(void* tmpl, uint32_t mask) {
     const uint32_t h = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tmpl) * 2654435761u) ^
                         (mask * 2246822519u)) & (kBmShaderCacheSize - 1u);
     BmShaderCacheSlot& s = g_bmShaderCache[h];
-    if (s.tmpl == tmpl && s.mask == mask) return s.shader;
+    if (s.valid && s.tmpl == tmpl && s.mask == mask) return s.shader;
     void* sh = g_bmTmplGetShader(tmpl, mask);
     s.tmpl = tmpl;
     s.mask = mask;
     s.shader = sh;
+    s.valid = 1u;
     return sh;
 }
 
@@ -461,7 +463,7 @@ uint64_t g_statDynLightHitFb = 0;
 struct HeightProbeSlot {
     void* ptr = nullptr;
     uint32_t lastSeenFrame = 0;
-    double lastTime = -10.0;
+    double lastTime = 0.0;
     float x = 0.0f;
     float y = 0.0f;
     float z = 0.0f;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef _WIN32_WINNT
@@ -27,7 +28,7 @@ struct ThreadPool::Impl {
         void* currentCtx = nullptr;
         uint32_t totalCount = 0;
         uint32_t grain = 64;
-        std::atomic<uint64_t> jobGen{0};
+        std::atomic<uint32_t> jobGen{0};
         std::atomic<bool> stopFlag{false};
     } dispatch;
 
@@ -91,9 +92,9 @@ void ThreadPool::Impl::runWorker(uint32_t workerIdx) {
         ~InWorkerGuard() { g_inWorker = prev; }
     } inWorkerGuard;
 
-    uint64_t seenGen = 0;
+    uint32_t seenGen = 0;
     for (;;) {
-        uint64_t curGen = dispatch.jobGen.load(std::memory_order_acquire);
+        uint32_t curGen = dispatch.jobGen.load(std::memory_order_acquire);
         if (curGen == seenGen && !dispatch.stopFlag.load(std::memory_order_acquire)) {
             const uint64_t start = useTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
             const uint64_t limit = useTsc ? tscWorkerSpin : static_cast<uint64_t>(workerSpinTicks);
@@ -117,7 +118,7 @@ void ThreadPool::Impl::runWorker(uint32_t workerIdx) {
                    !dispatch.stopFlag.load(std::memory_order_seq_cst)) {
                 SleepConditionVariableSRW(&work.cvWork, &work.workLock, INFINITE, 0);
             }
-            work.sleepingWorkers.fetch_sub(1, std::memory_order_seq_cst);
+            work.sleepingWorkers.fetch_sub(1, std::memory_order_relaxed);
             ReleaseSRWLockExclusive(&work.workLock);
         }
         const bool stopping = dispatch.stopFlag.load(std::memory_order_acquire);
@@ -203,7 +204,7 @@ void ThreadPool::stop() {
     bool allExited = true;
 #ifdef _WIN32
     AcquireSRWLockExclusive(&impl_->work.workLock);
-    impl_->dispatch.stopFlag.store(true, std::memory_order_seq_cst);
+    impl_->dispatch.stopFlag.store(true, std::memory_order_release);
     ReleaseSRWLockExclusive(&impl_->work.workLock);
     WakeAllConditionVariable(&impl_->work.cvWork);
 

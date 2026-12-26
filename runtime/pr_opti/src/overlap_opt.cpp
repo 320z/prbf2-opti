@@ -457,9 +457,10 @@ void __attribute__((thiscall)) hookSoundUpdateDemo(void* self, int steps, const 
         flushPendingSoundSync();
     }
 
-    // Only defer when renderFrame is actively running every frame (not during skip_render/loading/menus).
-    if (g_soundLane.active() && listener && velocity && g_renderFrameSeq > 0 &&
-        g_renderFrameSeq != g_lastSoundFrameSeq) {
+    // Only defer when renderFrame is actively running every frame (not during skip_render/loading/menus)
+    // and the render-frame-end join barrier (geomStreamTick) is installed.
+    if (g_soundLane.active() && g_renderEndBarrierActive && listener && velocity &&
+        g_renderFrameSeq > 0 && g_renderFrameSeq != g_lastSoundFrameSeq) {
         g_lastSoundFrameSeq = g_renderFrameSeq;
         g_pendingSound.valid = true;
         g_pendingSound.isDemo = true;
@@ -482,7 +483,8 @@ void __attribute__((thiscall)) hookSoundUpdateLive(void* self, int steps) {
         flushPendingSoundSync();
     }
 
-    if (g_soundLane.active() && g_renderFrameSeq > 0 && g_renderFrameSeq != g_lastSoundFrameSeq) {
+    if (g_soundLane.active() && g_renderEndBarrierActive && g_renderFrameSeq > 0 &&
+        g_renderFrameSeq != g_lastSoundFrameSeq) {
         g_lastSoundFrameSeq = g_renderFrameSeq;
         g_pendingSound.valid = true;
         g_pendingSound.isDemo = false;
