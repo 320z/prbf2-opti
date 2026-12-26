@@ -280,6 +280,7 @@ void shutdownOnce() {
     propti::shutdownOverlapHooks();
     g_pool.stop();
     propti::shutdownFrameOpt();
+    propti::shutdownTexPrefetch();
     logAllStatsOnce();
 }
 

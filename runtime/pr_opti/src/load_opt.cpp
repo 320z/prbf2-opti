@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -326,6 +327,29 @@ struct FxCacheEntry {
     std::vector<uint8_t> blob;
 };
 
+struct SessionIncEntry {
+    int32_t includeType = 0;
+    std::string name;
+    bool ok = false;
+    uint64_t contentHash = 0;
+};
+
+inline uint64_t hashIncludeKey(int32_t includeType, std::string_view name) {
+    uint64_t h = 14695981039346656037ULL;
+    const uint32_t t = static_cast<uint32_t>(includeType);
+    for (size_t i = 0; i < sizeof(t); ++i) {
+        h ^= (t >> (i * 8)) & 0xFFu;
+        h *= 1099511628211ULL;
+    }
+    h ^= 0x3Au;
+    h *= 1099511628211ULL;
+    for (unsigned char c : name) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 constexpr uint32_t kFxCacheMagic = 0x58465250u; // 'PRFX'
 constexpr uint32_t kFxCacheVersion = 1u;
 constexpr uint32_t kFxCacheMaxEntries = 4096u;
@@ -336,10 +360,39 @@ bool g_fxCacheCsInit = false;
 std::string g_fxCachePath;
 uint32_t g_d3dxTimestamp = 0;
 uint32_t g_d3dxSizeOfImage = 0;
+// Entries are strictly insert-once (never erased or overwritten), so const FxCacheEntry*
+// pointers obtained under g_fxCacheCs remain immutable and valid across rehash/insert.
 std::unordered_map<Hash128, FxCacheEntry, Hash128Hasher> g_fxCache;
-std::unordered_map<std::string, std::pair<bool, uint64_t>> g_sessionIncHashes;
+std::unordered_map<uint64_t, std::vector<SessionIncEntry>> g_sessionIncHashes;
 size_t g_fxCacheTotalBlobBytes = 0;
 bool g_fxCacheDirty = false;
+
+void setSessionIncHashLocked(int32_t includeType, std::string_view name, bool ok, uint64_t hash) {
+    const uint64_t keyHash = hashIncludeKey(includeType, name);
+    auto& bucket = g_sessionIncHashes[keyHash];
+    for (auto& e : bucket) {
+        if (e.includeType == includeType && e.name == name) {
+            e.ok = ok;
+            e.contentHash = hash;
+            return;
+        }
+    }
+    bucket.push_back(SessionIncEntry{includeType, std::string(name), ok, hash});
+}
+
+bool getSessionIncHashLocked(int32_t includeType, std::string_view name, bool& outOk, uint64_t& outHash) {
+    const uint64_t keyHash = hashIncludeKey(includeType, name);
+    auto it = g_sessionIncHashes.find(keyHash);
+    if (it == g_sessionIncHashes.end()) return false;
+    for (const auto& e : it->second) {
+        if (e.includeType == includeType && e.name == name) {
+            outOk = e.ok;
+            outHash = e.contentHash;
+            return true;
+        }
+    }
+    return false;
+}
 
 std::atomic<uint32_t> g_l10LoadedEntries{0};
 std::atomic<uint32_t> g_l10DiceHits{0};
@@ -553,22 +606,22 @@ struct TrackingInclude {
         HRESULT hr = t->inner->lpVtbl->Open(t->inner, includeType, pFileName, pParentData, ppData, pBytes);
         if (SUCCEEDED(hr) && pFileName && ppData && *ppData && pBytes && *pBytes > 0) {
             uint64_t h = fnv1a64(*ppData, *pBytes);
-            std::string key = std::to_string(includeType) + ":" + pFileName;
+            const std::string_view nameView(pFileName);
             if (t->deps) {
                 bool found = false;
                 for (const auto& d : *t->deps) {
-                    if (d.includeType == includeType && d.name == pFileName) {
+                    if (d.includeType == includeType && d.name == nameView) {
                         found = true;
                         break;
                     }
                 }
                 if (!found && t->deps->size() < 64u) {
-                    t->deps->push_back(IncludeDep{includeType, std::string(pFileName), h});
+                    t->deps->push_back(IncludeDep{includeType, std::string(nameView), h});
                 }
             }
             if (g_fxCacheCsInit) {
                 EnterCriticalSection(&g_fxCacheCs);
-                g_sessionIncHashes[key] = {true, h};
+                setSessionIncHashLocked(includeType, nameView, true, h);
                 LeaveCriticalSection(&g_fxCacheCs);
             }
         }
@@ -593,18 +646,11 @@ bool verifyIncludeDeps(void* pInclude, const std::vector<IncludeDep>& deps) {
     if (!inc || !inc->lpVtbl || !inc->lpVtbl->Open || !inc->lpVtbl->Close) return false;
 
     for (const auto& dep : deps) {
-        std::string cacheKey = std::to_string(dep.includeType) + ":" + dep.name;
-        bool known = false;
         bool knownOk = false;
         uint64_t knownHash = 0;
 
         EnterCriticalSection(&g_fxCacheCs);
-        auto it = g_sessionIncHashes.find(cacheKey);
-        if (it != g_sessionIncHashes.end()) {
-            known = true;
-            knownOk = it->second.first;
-            knownHash = it->second.second;
-        }
+        const bool known = getSessionIncHashLocked(dep.includeType, dep.name, knownOk, knownHash);
         LeaveCriticalSection(&g_fxCacheCs);
 
         if (!known) {
@@ -620,7 +666,7 @@ bool verifyIncludeDeps(void* pInclude, const std::vector<IncludeDep>& deps) {
                 knownHash = 0;
             }
             EnterCriticalSection(&g_fxCacheCs);
-            g_sessionIncHashes[cacheKey] = {knownOk, knownHash};
+            setSessionIncHashLocked(dep.includeType, dep.name, knownOk, knownHash);
             LeaveCriticalSection(&g_fxCacheCs);
         }
 
@@ -733,24 +779,22 @@ struct DeferredEffectCompilerShim {
         }
         Hash128 key = sh.finish();
 
-        // Check binary FX cache first
-        std::vector<uint8_t> cachedBlob;
-        bool hit = false;
+        // Check binary FX cache first (entries are immutable & insert-once; pointer stays valid after unlock)
+        const FxCacheEntry* cachedEntry = nullptr;
         EnterCriticalSection(&g_fxCacheCs);
         auto it = g_fxCache.find(key);
         if (it != g_fxCache.end() && !it->second.blob.empty()) {
-            cachedBlob = it->second.blob;
-            hit = true;
+            cachedEntry = &it->second;
         }
         LeaveCriticalSection(&g_fxCacheCs);
 
-        if (hit && g_fnD3DXCreateBuffer && ppEffect) {
+        if (cachedEntry && g_fnD3DXCreateBuffer && ppEffect) {
             void* bufObj = nullptr;
-            if (SUCCEEDED(g_fnD3DXCreateBuffer(static_cast<DWORD>(cachedBlob.size()), &bufObj)) && bufObj) {
+            if (SUCCEEDED(g_fnD3DXCreateBuffer(static_cast<DWORD>(cachedEntry->blob.size()), &bufObj)) && bufObj) {
                 auto* b = reinterpret_cast<ID3DXBufferMin*>(bufObj);
                 void* ptr = b->lpVtbl->GetBufferPointer(b);
                 if (ptr) {
-                    std::memcpy(ptr, cachedBlob.data(), cachedBlob.size());
+                    std::memcpy(ptr, cachedEntry->blob.data(), cachedEntry->blob.size());
                     *ppEffect = bufObj;
                     g_l10DiceHits.fetch_add(1, std::memory_order_relaxed);
                     g_l10HitTicks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
@@ -804,12 +848,13 @@ struct DeferredEffectCompilerShim {
             if (ptr && sz >= 8u && sz <= 16u * 1024u * 1024u) {
                 EnterCriticalSection(&g_fxCacheCs);
                 if (g_fxCache.size() < kFxCacheMaxEntries &&
-                    g_fxCacheTotalBlobBytes + sz <= kFxCacheMaxTotalBytes) {
+                    g_fxCacheTotalBlobBytes + sz <= kFxCacheMaxTotalBytes &&
+                    g_fxCache.find(key) == g_fxCache.end()) {
                     FxCacheEntry ent;
                     ent.blob.assign(static_cast<const uint8_t*>(ptr),
                                     static_cast<const uint8_t*>(ptr) + sz);
                     g_fxCacheTotalBlobBytes += sz;
-                    g_fxCache[key] = std::move(ent);
+                    g_fxCache.emplace(key, std::move(ent));
                     g_fxCacheDirty = true;
                 }
                 LeaveCriticalSection(&g_fxCacheCs);
@@ -903,21 +948,18 @@ PR_HOOK_ALIGN HRESULT __stdcall hookShaderMgrCreateEffect(
     sh.updateU32(Flags);
     Hash128 key = sh.finish();
 
-    std::vector<IncludeDep> cachedDeps;
-    std::vector<uint8_t> cachedBlob;
-    bool found = false;
+    // Entries are immutable & insert-once; pointer stays valid across rehash/insert after unlock
+    const FxCacheEntry* cachedEntry = nullptr;
     EnterCriticalSection(&g_fxCacheCs);
     auto it = g_fxCache.find(key);
     if (it != g_fxCache.end() && !it->second.blob.empty()) {
-        cachedDeps = it->second.deps;
-        cachedBlob = it->second.blob;
-        found = true;
+        cachedEntry = &it->second;
     }
     LeaveCriticalSection(&g_fxCacheCs);
 
-    if (found && verifyIncludeDeps(pInclude, cachedDeps)) {
+    if (cachedEntry && verifyIncludeDeps(pInclude, cachedEntry->deps)) {
         HRESULT hr = g_origD3DXCreateEffect(
-            pDevice, cachedBlob.data(), static_cast<UINT>(cachedBlob.size()),
+            pDevice, cachedEntry->blob.data(), static_cast<UINT>(cachedEntry->blob.size()),
             nullptr, nullptr, Flags, pPool, ppEffect, ppCompilationErrors);
         if (SUCCEEDED(hr) && *ppEffect) {
             g_l10MgrHits.fetch_add(1, std::memory_order_relaxed);
@@ -982,13 +1024,14 @@ PR_HOOK_ALIGN HRESULT __stdcall hookShaderMgrCreateEffect(
                     if (SUCCEEDED(hrE) && *ppEffect) {
                         EnterCriticalSection(&g_fxCacheCs);
                         if (g_fxCache.size() < kFxCacheMaxEntries &&
-                            g_fxCacheTotalBlobBytes + sz <= kFxCacheMaxTotalBytes) {
+                            g_fxCacheTotalBlobBytes + sz <= kFxCacheMaxTotalBytes &&
+                            g_fxCache.find(key) == g_fxCache.end()) {
                             FxCacheEntry ent;
                             ent.deps = std::move(deps);
                             ent.blob.assign(static_cast<const uint8_t*>(ptr),
                                             static_cast<const uint8_t*>(ptr) + sz);
                             g_fxCacheTotalBlobBytes += sz;
-                            g_fxCache[key] = std::move(ent);
+                            g_fxCache.emplace(key, std::move(ent));
                             g_fxCacheDirty = true;
                         }
                         LeaveCriticalSection(&g_fxCacheCs);

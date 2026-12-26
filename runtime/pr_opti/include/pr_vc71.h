@@ -2,9 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
-#include <string>
-#include <vector>
+#include <string_view>
 
 #include "pr_patch.h"
 
@@ -55,16 +55,96 @@ struct Vc71MapHead {
     uint32_t size;       // +0x08
 };
 
-inline bool readVc71String(const VC71String* s, char* out, size_t outCap) noexcept {
-    if (!s || !out || outCap == 0u) return false;
-    if (!isReadable(s, sizeof(VC71String))) return false;
-    if (s->capacity > 65536u || s->size > s->capacity || s->size >= outCap) return false;
-    if (s->size > 0u) {
-        const char* p = s->c_str();
-        if (!p || !isReadable(p, s->size)) return false;
-        std::memcpy(out, p, s->size);
+inline unsigned char toLowerAscii(unsigned char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + 32u) : c;
+}
+
+inline uint64_t fnv1a64(const char* data, size_t len) noexcept {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(static_cast<unsigned char>(data[i]));
+        h *= 1099511628211ull;
     }
-    out[s->size] = '\0';
+    return h;
+}
+
+inline bool readVc71StringView(const VC71String* s, const char*& outPtr, size_t& outLen) noexcept {
+    outPtr = nullptr;
+    outLen = 0u;
+    if (!s || !isReadable(s, sizeof(VC71String))) return false;
+    const uint32_t sz = s->size;
+    const uint32_t cap = s->capacity;
+    if (cap > 65536u || sz > cap) return false;
+    if (sz == 0u) return true;
+    const char* p = s->c_str();
+    if (!p || !isReadable(p, sz)) return false;
+    outPtr = p;
+    outLen = sz;
+    return true;
+}
+
+inline bool readVc71String(const VC71String* s, char* out, size_t outCap) noexcept {
+    if (!out || outCap == 0u) return false;
+    const char* p = nullptr;
+    size_t sz = 0u;
+    if (!readVc71StringView(s, p, sz) || sz >= outCap) return false;
+    if (sz > 0u) {
+        std::memcpy(out, p, sz);
+    }
+    out[sz] = '\0';
+    return true;
+}
+
+// Normalizes a virtual path into dst: backslashes -> '/', ASCII lowercase,
+// collapses duplicate '/', strips leading '/' and "./" prefixes. Always null-terminates on success.
+inline bool normalizeSlashLower(const char* src, size_t len, char* dst, size_t dstCap, size_t& outLen) noexcept {
+    outLen = 0u;
+    if (!dst || dstCap == 0u) return false;
+    if (!src || len == 0u) {
+        dst[0] = '\0';
+        return true;
+    }
+    size_t i = 0u;
+    while (i < len) {
+        const char c = src[i];
+        if (c == '/' || c == '\\') {
+            ++i;
+            continue;
+        }
+        if (c == '.' && i + 1u < len && (src[i + 1u] == '/' || src[i + 1u] == '\\')) {
+            i += 2u;
+            continue;
+        }
+        break;
+    }
+    size_t w = 0u;
+    for (; i < len; ++i) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        if (c == '\\') c = '/';
+        else c = toLowerAscii(c);
+        if (c == '/' && w > 0u && dst[w - 1u] == '/') continue;
+        if (w + 1u >= dstCap) return false;
+        dst[w++] = static_cast<char>(c);
+    }
+    dst[w] = '\0';
+    outLen = w;
+    return true;
+}
+
+// Appends a normalized archive entry name (backslashes -> '/', ASCII lowercase, collapses duplicate '/')
+// onto dst[0..ioLen). Ensures both rebuildIndexLocked and ZIP CD matching use identical keys.
+inline bool appendNormalizedArchiveEntry(char* dst, size_t dstCap, size_t& ioLen,
+                                         const char* src, size_t srcLen) noexcept {
+    if (!dst || dstCap == 0u || ioLen >= dstCap) return false;
+    for (size_t i = 0u; i < srcLen; ++i) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        if (c == '\\') c = '/';
+        else c = toLowerAscii(c);
+        if (c == '/' && ioLen > 0u && dst[ioLen - 1u] == '/') continue;
+        if (ioLen + 1u >= dstCap) return false;
+        dst[ioLen++] = static_cast<char>(c);
+    }
+    dst[ioLen] = '\0';
     return true;
 }
 
@@ -77,21 +157,41 @@ inline void walkVc71Tree(const Vc71MapHead* mapHead, uint32_t maxNodes, Fn&& cb)
     Vc71TreeNode* root = head->parent;
     if (!root || root == head) return;
 
-    std::vector<Vc71TreeNode*> stack;
-    stack.reserve(64);
+    constexpr size_t kInlineCap = 64u;
+    Vc71TreeNode* inlineStack[kInlineCap];
+    struct HeapStackGuard {
+        Vc71TreeNode** ptr = nullptr;
+        ~HeapStackGuard() {
+            if (ptr) std::free(ptr);
+        }
+    } heapGuard;
+    Vc71TreeNode** stack = inlineStack;
+    size_t stackCap = kInlineCap;
+    size_t stackTop = 0u;
+
     Vc71TreeNode* cur = root;
     uint32_t visited = 0u;
 
-    while ((cur && cur != head) || !stack.empty()) {
+    while ((cur && cur != head) || stackTop > 0u) {
         while (cur && cur != head) {
             if (visited >= maxNodes || !isReadable(cur, sizeof(Vc71TreeNode))) return;
             ++visited;
-            stack.push_back(cur);
+            if (stackTop >= stackCap) {
+                const size_t newCap = stackCap * 2u;
+                Vc71TreeNode** next = static_cast<Vc71TreeNode**>(
+                    std::malloc(newCap * sizeof(Vc71TreeNode*)));
+                if (!next) return;
+                std::memcpy(next, stack, stackTop * sizeof(Vc71TreeNode*));
+                if (heapGuard.ptr) std::free(heapGuard.ptr);
+                heapGuard.ptr = next;
+                stack = next;
+                stackCap = newCap;
+            }
+            stack[stackTop++] = cur;
             cur = cur->left;
         }
-        if (stack.empty()) break;
-        cur = stack.back();
-        stack.pop_back();
+        if (stackTop == 0u) break;
+        cur = stack[--stackTop];
         cb(cur);
         cur = cur->right;
     }

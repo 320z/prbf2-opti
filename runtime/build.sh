@@ -137,7 +137,6 @@ SRCS=(
 )
 ZLIB_SRCS=(
   "$RT/pr_opti/third_party/zlib/adler32.c"
-  "$RT/pr_opti/third_party/zlib/crc32.c"
   "$RT/pr_opti/third_party/zlib/inffast.c"
   "$RT/pr_opti/third_party/zlib/inflate.c"
   "$RT/pr_opti/third_party/zlib/inftrees.c"
@@ -185,7 +184,7 @@ for s in "${ZLIB_SRCS[@]}"; do
     if [ "$zlib_newest_hdr" -gt "$om" ]; then need=1; fi
   fi
   if [ "$need" -eq 1 ]; then
-    i686-w64-mingw32-gcc -O2 -msse2 -mfpmath=sse -fno-asynchronous-unwind-tables -w "-I${RT}/pr_opti/third_party/zlib" -c "$s" -o "$obj" &
+    i686-w64-mingw32-gcc -O3 -msse2 -mfpmath=sse -DNO_GZIP -fno-strict-aliasing -fno-asynchronous-unwind-tables -w "-I${RT}/pr_opti/third_party/zlib" -c "$s" -o "$obj" &
     PIDS+=($!)
   fi
 done
