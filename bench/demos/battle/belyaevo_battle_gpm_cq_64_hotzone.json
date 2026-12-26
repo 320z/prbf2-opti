@@ -8,7 +8,10 @@
     "duration_sec": 110.0,
     "height_agl": 24.0,
     "radius": 75.0,
-    "arc_deg": 80.0,
+    "start_azimuth_deg": 260.0,
+    "arc_deg": 70.0,
+    "frustum_combat_score": 195.8,
+    "avg_pitch_deg": -14.7,
     "smoothed_targets": [
       [
         847.1,
@@ -17,35 +20,52 @@
       ],
       [
         854.7,
-        35.4,
+        35.6,
         -266.9
       ],
       [
         856.3,
-        35.0,
+        35.3,
         -250.3
       ],
       [
         858.5,
-        34.6,
+        34.9,
         -227.5
       ],
       [
         860.8,
-        34.6,
+        34.9,
         -228.5
       ],
       [
         868.4,
-        34.6,
+        35.3,
         -217.1
       ],
       [
         869.9,
-        34.7,
+        35.3,
         -222.5
       ]
-    ]
+    ],
+    "frustum_breakdown": {
+      "combined_score": 96.66,
+      "combat_raw": 195.8,
+      "dynamic_raw": 12.7,
+      "static_raw": 128.5,
+      "veg_raw": 193.2,
+      "terrain_quality": 1.0,
+      "vista_openness": 1.0,
+      "avg_pitch_deg": -15.5,
+      "avg_buildings_in_view": 4.0,
+      "avg_props_in_view": 155.0,
+      "avg_veg_in_view": 467.2,
+      "avg_dyn_in_view": 20.2,
+      "los_blocked_probes": 0
+    },
+    "min_terrain_clearance_m": 22.3,
+    "los_blocked_sec": 0
   },
   "demo": {
     "demo_path": "bench/demos/battle/belyaevo_battle_gpm_cq_64.bf2demo",
@@ -56,7 +76,7 @@
   "demo_start_tick": 7200,
   "skip_ticks_to_cam": 10050,
   "zone_rank": 5,
-  "zone_score": 2661.8,
+  "zone_score": 2999.1,
   "zone_counts": {
     "spawn": 32,
     "missile": 31,
@@ -66,7 +86,13 @@
   },
   "zone_centroid": [
     862.7,
-    34.7,
+    35.2,
     -237.5
-  ]
+  ],
+  "zone_scene_nearby": {
+    "buildings_200m": 4,
+    "props_200m": 170,
+    "veg_200m": 338,
+    "dyn_live_220m": 14
+  }
 }

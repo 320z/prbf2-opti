@@ -1,61 +1,79 @@
 {
   "base_name": "bamyan_battle_gpm_insurgency_64",
   "cam": {
-    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/bamyan_battle_gpm_insurgency_64.bf2cam",
+    "cam_path": "bench/demos/battle/bamyan_battle_gpm_insurgency_64.bf2cam",
     "cam_start_tick": 26850,
     "cam_end_tick": 30600,
     "samples": 3751,
     "duration_sec": 125.0,
     "height_agl": 24.0,
-    "radius": 80.0,
+    "radius": 75.0,
     "start_azimuth_deg": 10.0,
-    "arc_deg": 75.0,
-    "frustum_combat_score": 2271.4,
+    "arc_deg": 70.0,
+    "frustum_combat_score": 280.3,
+    "avg_pitch_deg": -14.7,
     "smoothed_targets": [
       [
         -761.6,
-        64.1,
+        60.8,
         -268.8
       ],
       [
         -756.3,
-        64.4,
+        59.7,
         -273.0
       ],
       [
         -765.0,
-        64.7,
+        59.6,
         -284.7
       ],
       [
         -764.0,
-        64.8,
+        60.0,
         -281.6
       ],
       [
         -761.6,
-        64.0,
+        60.0,
         -286.1
       ],
       [
         -751.3,
-        63.6,
+        57.9,
         -289.5
       ],
       [
         -766.4,
-        63.4,
+        59.5,
         -291.5
       ],
       [
         -780.4,
-        63.6,
+        60.5,
         -290.0
       ]
-    ]
+    ],
+    "frustum_breakdown": {
+      "combined_score": 94.72,
+      "combat_raw": 280.3,
+      "dynamic_raw": 26.5,
+      "static_raw": 686.0,
+      "veg_raw": 81.5,
+      "terrain_quality": 1.0,
+      "vista_openness": 1.0,
+      "avg_pitch_deg": -15.5,
+      "avg_buildings_in_view": 39.5,
+      "avg_props_in_view": 1036.4,
+      "avg_veg_in_view": 200.2,
+      "avg_dyn_in_view": 32.9,
+      "los_blocked_probes": 0
+    },
+    "min_terrain_clearance_m": 19.9,
+    "los_blocked_sec": 0
   },
   "demo": {
-    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/bamyan_battle_gpm_insurgency_64.bf2demo",
+    "demo_path": "bench/demos/battle/bamyan_battle_gpm_insurgency_64.bf2demo",
     "kept_frames": 23578,
     "cutoff_tick": 30750,
     "compressed_mb": 18.63
@@ -63,7 +81,7 @@
   "demo_start_tick": 7200,
   "skip_ticks_to_cam": 19650,
   "zone_rank": 1,
-  "zone_score": 5549.0,
+  "zone_score": 6781.5,
   "zone_counts": {
     "veh": 12,
     "spawn": 43,
@@ -74,7 +92,13 @@
   },
   "zone_centroid": [
     -763.5,
-    64.1,
+    58.2,
     -281.8
-  ]
+  ],
+  "zone_scene_nearby": {
+    "buildings_200m": 38,
+    "props_200m": 887,
+    "veg_200m": 141,
+    "dyn_live_220m": 39
+  }
 }

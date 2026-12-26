@@ -1,16 +1,17 @@
 {
   "base_name": "ascheberg_battle_gpm_cq_32",
   "cam": {
-    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/ascheberg_battle_gpm_cq_32.bf2cam",
+    "cam_path": "bench/demos/battle/ascheberg_battle_gpm_cq_32.bf2cam",
     "cam_start_tick": 46050,
     "cam_end_tick": 49800,
     "samples": 3751,
     "duration_sec": 125.0,
     "height_agl": 24.0,
-    "radius": 80.0,
-    "start_azimuth_deg": 160.0,
-    "arc_deg": 75.0,
-    "frustum_combat_score": 2165.6,
+    "radius": 75.0,
+    "start_azimuth_deg": 60.0,
+    "arc_deg": 70.0,
+    "frustum_combat_score": 340.4,
+    "avg_pitch_deg": -14.7,
     "smoothed_targets": [
       [
         768.4,
@@ -52,18 +53,35 @@
         11.4,
         -567.3
       ]
-    ]
+    ],
+    "frustum_breakdown": {
+      "combined_score": 97.62,
+      "combat_raw": 340.4,
+      "dynamic_raw": 25.2,
+      "static_raw": 10.9,
+      "veg_raw": 184.0,
+      "terrain_quality": 1.0,
+      "vista_openness": 1.0,
+      "avg_pitch_deg": -15.5,
+      "avg_buildings_in_view": 12.7,
+      "avg_props_in_view": 4.9,
+      "avg_veg_in_view": 249.6,
+      "avg_dyn_in_view": 39.9,
+      "los_blocked_probes": 0
+    },
+    "min_terrain_clearance_m": 21.5,
+    "los_blocked_sec": 0
   },
   "demo": {
-    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/ascheberg_battle_gpm_cq_32.bf2demo",
-    "kept_frames": 0,
+    "demo_path": "bench/demos/battle/ascheberg_battle_gpm_cq_32.bf2demo",
+    "kept_frames": 42773,
     "cutoff_tick": 49950,
     "compressed_mb": 33.42
   },
   "demo_start_tick": 7200,
   "skip_ticks_to_cam": 38850,
   "zone_rank": 0,
-  "zone_score": 4485.1,
+  "zone_score": 4792.2,
   "zone_counts": {
     "spawn": 38,
     "missile": 32,
@@ -76,5 +94,11 @@
     744.3,
     10.6,
     -586.5
-  ]
+  ],
+  "zone_scene_nearby": {
+    "buildings_200m": 0,
+    "props_200m": 4,
+    "veg_200m": 277,
+    "dyn_live_220m": 33
+  }
 }

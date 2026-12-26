@@ -8,16 +8,19 @@
     "duration_sec": 110.0,
     "height_agl": 24.0,
     "radius": 75.0,
-    "arc_deg": 80.0,
+    "start_azimuth_deg": 330.0,
+    "arc_deg": -70.0,
+    "frustum_combat_score": 297.7,
+    "avg_pitch_deg": -14.7,
     "smoothed_targets": [
       [
         -411.1,
-        52.8,
+        48.3,
         -135.1
       ],
       [
         -410.7,
-        50.7,
+        47.6,
         -138.6
       ],
       [
@@ -45,7 +48,24 @@
         46.4,
         -177.3
       ]
-    ]
+    ],
+    "frustum_breakdown": {
+      "combined_score": 94.12,
+      "combat_raw": 297.7,
+      "dynamic_raw": 25.2,
+      "static_raw": 202.9,
+      "veg_raw": 51.8,
+      "terrain_quality": 1.0,
+      "vista_openness": 1.0,
+      "avg_pitch_deg": -15.5,
+      "avg_buildings_in_view": 94.8,
+      "avg_props_in_view": 189.8,
+      "avg_veg_in_view": 140.1,
+      "avg_dyn_in_view": 33.2,
+      "los_blocked_probes": 0
+    },
+    "min_terrain_clearance_m": 22.0,
+    "los_blocked_sec": 0
   },
   "demo": {
     "demo_path": "bench/demos/battle/masirah_battle_gpm_cq_64.bf2demo",
@@ -56,7 +76,7 @@
   "demo_start_tick": 7200,
   "skip_ticks_to_cam": 10050,
   "zone_rank": 0,
-  "zone_score": 4651.4,
+  "zone_score": 5261.0,
   "zone_counts": {
     "spawn": 38,
     "missile": 35,
@@ -67,7 +87,13 @@
   },
   "zone_centroid": [
     -411.8,
-    46.4,
+    46.3,
     -157.4
-  ]
+  ],
+  "zone_scene_nearby": {
+    "buildings_200m": 23,
+    "props_200m": 112,
+    "veg_200m": 60,
+    "dyn_live_220m": 30
+  }
 }

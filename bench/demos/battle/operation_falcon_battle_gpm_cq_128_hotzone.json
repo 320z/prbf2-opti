@@ -8,44 +8,64 @@
     "duration_sec": 110.0,
     "height_agl": 24.0,
     "radius": 75.0,
-    "arc_deg": 80.0,
+    "start_azimuth_deg": 290.0,
+    "arc_deg": 70.0,
+    "frustum_combat_score": 138.9,
+    "avg_pitch_deg": -14.7,
     "smoothed_targets": [
       [
         138.8,
-        51.8,
+        52.4,
         656.2
       ],
       [
         121.0,
-        52.7,
+        53.2,
         644.8
       ],
       [
         116.7,
-        53.0,
+        53.1,
         641.2
       ],
       [
         125.4,
-        55.2,
+        55.4,
         613.0
       ],
       [
         131.3,
-        54.7,
+        54.9,
         615.2
       ],
       [
         107.3,
-        53.4,
+        54.2,
         619.0
       ],
       [
         83.5,
-        51.0,
+        53.8,
         638.2
       ]
-    ]
+    ],
+    "frustum_breakdown": {
+      "combined_score": 85.65,
+      "combat_raw": 138.9,
+      "dynamic_raw": 16.0,
+      "static_raw": 37.4,
+      "veg_raw": 195.4,
+      "terrain_quality": 1.0,
+      "vista_openness": 1.0,
+      "avg_pitch_deg": -15.5,
+      "avg_buildings_in_view": 35.1,
+      "avg_props_in_view": 44.1,
+      "avg_veg_in_view": 437.3,
+      "avg_dyn_in_view": 28.5,
+      "los_blocked_probes": 0
+    },
+    "min_terrain_clearance_m": 28.0,
+    "los_blocked_sec": 0
   },
   "demo": {
     "demo_path": "bench/demos/battle/operation_falcon_battle_gpm_cq_128.bf2demo",
@@ -56,7 +76,7 @@
   "demo_start_tick": 7200,
   "skip_ticks_to_cam": 38250,
   "zone_rank": 5,
-  "zone_score": 3715.0,
+  "zone_score": 3999.5,
   "zone_counts": {
     "death": 10,
     "spawn": 36,
@@ -69,5 +89,11 @@
     114.4,
     52.9,
     636.9
-  ]
+  ],
+  "zone_scene_nearby": {
+    "buildings_200m": 0,
+    "props_200m": 7,
+    "veg_200m": 380,
+    "dyn_live_220m": 40
+  }
 }

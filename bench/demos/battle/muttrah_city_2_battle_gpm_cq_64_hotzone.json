@@ -1,16 +1,17 @@
 {
   "base_name": "muttrah_city_2_battle_gpm_cq_64",
   "cam": {
-    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/muttrah_city_2_battle_gpm_cq_64.bf2cam",
+    "cam_path": "bench/demos/battle/muttrah_city_2_battle_gpm_cq_64.bf2cam",
     "cam_start_tick": 52050,
     "cam_end_tick": 55800,
     "samples": 3751,
     "duration_sec": 125.0,
     "height_agl": 24.0,
-    "radius": 80.0,
-    "start_azimuth_deg": 320.0,
-    "arc_deg": 55.0,
-    "frustum_combat_score": 0.0,
+    "radius": 75.0,
+    "start_azimuth_deg": 290.0,
+    "arc_deg": 70.0,
+    "frustum_combat_score": 454.0,
+    "avg_pitch_deg": -14.8,
     "smoothed_targets": [
       [
         -821.3,
@@ -52,10 +53,27 @@
         32.2,
         -192.1
       ]
-    ]
+    ],
+    "frustum_breakdown": {
+      "combined_score": 93.23,
+      "combat_raw": 454.0,
+      "dynamic_raw": 36.8,
+      "static_raw": 452.3,
+      "veg_raw": 42.2,
+      "terrain_quality": 0.983,
+      "vista_openness": 1.0,
+      "avg_pitch_deg": -15.5,
+      "avg_buildings_in_view": 171.7,
+      "avg_props_in_view": 487.4,
+      "avg_veg_in_view": 88.6,
+      "avg_dyn_in_view": 56.4,
+      "los_blocked_probes": 0
+    },
+    "min_terrain_clearance_m": 22.4,
+    "los_blocked_sec": 0
   },
   "demo": {
-    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/muttrah_city_2_battle_gpm_cq_64.bf2demo",
+    "demo_path": "bench/demos/battle/muttrah_city_2_battle_gpm_cq_64.bf2demo",
     "kept_frames": 48771,
     "cutoff_tick": 55950,
     "compressed_mb": 36.3
@@ -63,7 +81,7 @@
   "demo_start_tick": 7200,
   "skip_ticks_to_cam": 44850,
   "zone_rank": 0,
-  "zone_score": 9459.8,
+  "zone_score": 11928.2,
   "zone_counts": {
     "spawn": 73,
     "missile": 59,
@@ -76,5 +94,11 @@
     -805.0,
     31.5,
     -197.4
-  ]
+  ],
+  "zone_scene_nearby": {
+    "buildings_200m": 105,
+    "props_200m": 424,
+    "veg_200m": 129,
+    "dyn_live_220m": 54
+  }
 }

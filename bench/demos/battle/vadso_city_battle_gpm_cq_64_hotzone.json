@@ -1,16 +1,17 @@
 {
   "base_name": "vadso_city_battle_gpm_cq_64",
   "cam": {
-    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/vadso_city_battle_gpm_cq_64.bf2cam",
+    "cam_path": "bench/demos/battle/vadso_city_battle_gpm_cq_64.bf2cam",
     "cam_start_tick": 74550,
     "cam_end_tick": 78300,
     "samples": 3751,
     "duration_sec": 125.0,
     "height_agl": 24.0,
-    "radius": 80.0,
-    "start_azimuth_deg": 60.0,
-    "arc_deg": -75.0,
-    "frustum_combat_score": 2005.7,
+    "radius": 75.0,
+    "start_azimuth_deg": 350.0,
+    "arc_deg": 70.0,
+    "frustum_combat_score": 248.3,
+    "avg_pitch_deg": -14.7,
     "smoothed_targets": [
       [
         314.7,
@@ -52,18 +53,35 @@
         29.9,
         -79.7
       ]
-    ]
+    ],
+    "frustum_breakdown": {
+      "combined_score": 95.65,
+      "combat_raw": 248.3,
+      "dynamic_raw": 19.4,
+      "static_raw": 1196.5,
+      "veg_raw": 190.4,
+      "terrain_quality": 1.0,
+      "vista_openness": 1.0,
+      "avg_pitch_deg": -15.5,
+      "avg_buildings_in_view": 410.0,
+      "avg_props_in_view": 932.6,
+      "avg_veg_in_view": 474.3,
+      "avg_dyn_in_view": 32.5,
+      "los_blocked_probes": 0
+    },
+    "min_terrain_clearance_m": 24.6,
+    "los_blocked_sec": 0
   },
   "demo": {
-    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/vadso_city_battle_gpm_cq_64.bf2demo",
-    "kept_frames": 0,
+    "demo_path": "bench/demos/battle/vadso_city_battle_gpm_cq_64.bf2demo",
+    "kept_frames": 71273,
     "cutoff_tick": 78450,
     "compressed_mb": 58.11
   },
   "demo_start_tick": 7200,
   "skip_ticks_to_cam": 67350,
   "zone_rank": 0,
-  "zone_score": 5088.4,
+  "zone_score": 6567.5,
   "zone_counts": {
     "spawn": 48,
     "veh": 9,
@@ -76,5 +94,11 @@
     326.6,
     30.5,
     -79.6
-  ]
+  ],
+  "zone_scene_nearby": {
+    "buildings_200m": 284,
+    "props_200m": 800,
+    "veg_200m": 217,
+    "dyn_live_220m": 35
+  }
 }

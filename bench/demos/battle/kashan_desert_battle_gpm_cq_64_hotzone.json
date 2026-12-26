@@ -1,20 +1,21 @@
 {
   "base_name": "kashan_desert_battle_gpm_cq_64",
   "cam": {
-    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/kashan_desert_battle_gpm_cq_64.bf2cam",
+    "cam_path": "bench/demos/battle/kashan_desert_battle_gpm_cq_64.bf2cam",
     "cam_start_tick": 17850,
     "cam_end_tick": 21600,
     "samples": 3751,
     "duration_sec": 125.0,
     "height_agl": 24.0,
-    "radius": 80.0,
-    "start_azimuth_deg": 190.0,
-    "arc_deg": 55.0,
-    "frustum_combat_score": 0.0,
+    "radius": 75.0,
+    "start_azimuth_deg": 250.0,
+    "arc_deg": -70.0,
+    "frustum_combat_score": 185.2,
+    "avg_pitch_deg": -14.7,
     "smoothed_targets": [
       [
         -552.0,
-        17.4,
+        17.5,
         40.1
       ],
       [
@@ -52,10 +53,27 @@
         16.9,
         92.3
       ]
-    ]
+    ],
+    "frustum_breakdown": {
+      "combined_score": 86.1,
+      "combat_raw": 185.2,
+      "dynamic_raw": 17.3,
+      "static_raw": 131.1,
+      "veg_raw": 23.0,
+      "terrain_quality": 1.0,
+      "vista_openness": 1.0,
+      "avg_pitch_deg": -15.5,
+      "avg_buildings_in_view": 15.7,
+      "avg_props_in_view": 218.5,
+      "avg_veg_in_view": 34.3,
+      "avg_dyn_in_view": 29.5,
+      "los_blocked_probes": 0
+    },
+    "min_terrain_clearance_m": 22.1,
+    "los_blocked_sec": 0
   },
   "demo": {
-    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/kashan_desert_battle_gpm_cq_64.bf2demo",
+    "demo_path": "bench/demos/battle/kashan_desert_battle_gpm_cq_64.bf2demo",
     "kept_frames": 14581,
     "cutoff_tick": 21750,
     "compressed_mb": 11.61
@@ -63,7 +81,7 @@
   "demo_start_tick": 7200,
   "skip_ticks_to_cam": 10650,
   "zone_rank": 0,
-  "zone_score": 6004.9,
+  "zone_score": 6762.6,
   "zone_counts": {
     "spawn": 71,
     "missile": 57,
@@ -76,5 +94,11 @@
     -535.7,
     17.0,
     72.9
-  ]
+  ],
+  "zone_scene_nearby": {
+    "buildings_200m": 8,
+    "props_200m": 161,
+    "veg_200m": 34,
+    "dyn_live_220m": 45
+  }
 }

@@ -8,7 +8,10 @@
     "duration_sec": 110.0,
     "height_agl": 24.0,
     "radius": 75.0,
-    "arc_deg": 80.0,
+    "start_azimuth_deg": 280.0,
+    "arc_deg": -70.0,
+    "frustum_combat_score": 888.9,
+    "avg_pitch_deg": -14.7,
     "smoothed_targets": [
       [
         -279.9,
@@ -45,7 +48,24 @@
         26.5,
         317.2
       ]
-    ]
+    ],
+    "frustum_breakdown": {
+      "combined_score": 99.08,
+      "combat_raw": 888.9,
+      "dynamic_raw": 40.8,
+      "static_raw": 933.0,
+      "veg_raw": 205.0,
+      "terrain_quality": 1.0,
+      "vista_openness": 1.0,
+      "avg_pitch_deg": -15.5,
+      "avg_buildings_in_view": 217.6,
+      "avg_props_in_view": 1433.6,
+      "avg_veg_in_view": 418.4,
+      "avg_dyn_in_view": 69.0,
+      "los_blocked_probes": 0
+    },
+    "min_terrain_clearance_m": 23.5,
+    "los_blocked_sec": 0
   },
   "demo": {
     "demo_path": "bench/demos/battle/fallujah_west_battle_gpm_insurgency_64.bf2demo",
@@ -56,7 +76,7 @@
   "demo_start_tick": 7200,
   "skip_ticks_to_cam": 43050,
   "zone_rank": 0,
-  "zone_score": 12785.9,
+  "zone_score": 16296.9,
   "zone_counts": {
     "spawn": 152,
     "missile": 146,
@@ -69,5 +89,11 @@
     -281.4,
     26.5,
     311.7
-  ]
+  ],
+  "zone_scene_nearby": {
+    "buildings_200m": 70,
+    "props_200m": 1223,
+    "veg_200m": 359,
+    "dyn_live_220m": 61
+  }
 }

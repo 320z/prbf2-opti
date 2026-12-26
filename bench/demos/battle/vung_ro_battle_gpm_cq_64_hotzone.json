@@ -1,16 +1,17 @@
 {
   "base_name": "vung_ro_battle_gpm_cq_64",
   "cam": {
-    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/vung_ro_battle_gpm_cq_64.bf2cam",
+    "cam_path": "bench/demos/battle/vung_ro_battle_gpm_cq_64.bf2cam",
     "cam_start_tick": 62550,
     "cam_end_tick": 66300,
     "samples": 3751,
     "duration_sec": 125.0,
     "height_agl": 24.0,
-    "radius": 80.0,
-    "start_azimuth_deg": 140.0,
-    "arc_deg": 75.0,
-    "frustum_combat_score": 3022.3,
+    "radius": 75.0,
+    "start_azimuth_deg": 110.0,
+    "arc_deg": -70.0,
+    "frustum_combat_score": 405.4,
+    "avg_pitch_deg": -14.7,
     "smoothed_targets": [
       [
         839.1,
@@ -19,43 +20,60 @@
       ],
       [
         831.6,
-        117.9,
+        118.5,
         1260.8
       ],
       [
         819.6,
-        117.6,
+        118.1,
         1260.2
       ],
       [
         817.4,
-        117.4,
+        118.1,
         1256.0
       ],
       [
         814.8,
-        117.5,
+        117.7,
         1242.0
       ],
       [
         820.1,
-        117.4,
+        117.6,
         1250.7
       ],
       [
         822.6,
-        117.5,
+        117.6,
         1255.9
       ],
       [
         829.4,
-        117.1,
+        117.2,
         1262.9
       ]
-    ]
+    ],
+    "frustum_breakdown": {
+      "combined_score": 96.47,
+      "combat_raw": 405.4,
+      "dynamic_raw": 38.0,
+      "static_raw": 258.0,
+      "veg_raw": 503.4,
+      "terrain_quality": 1.0,
+      "vista_openness": 1.0,
+      "avg_pitch_deg": -15.5,
+      "avg_buildings_in_view": 11.7,
+      "avg_props_in_view": 272.4,
+      "avg_veg_in_view": 1103.5,
+      "avg_dyn_in_view": 51.2,
+      "los_blocked_probes": 0
+    },
+    "min_terrain_clearance_m": 22.4,
+    "los_blocked_sec": 0
   },
   "demo": {
-    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/vung_ro_battle_gpm_cq_64.bf2demo",
+    "demo_path": "bench/demos/battle/vung_ro_battle_gpm_cq_64.bf2demo",
     "kept_frames": 59273,
     "cutoff_tick": 66450,
     "compressed_mb": 47.56
@@ -63,7 +81,7 @@
   "demo_start_tick": 7200,
   "skip_ticks_to_cam": 55350,
   "zone_rank": 4,
-  "zone_score": 6742.8,
+  "zone_score": 8102.5,
   "zone_counts": {
     "kit": 53,
     "spawn": 45,
@@ -76,5 +94,11 @@
     824.6,
     117.4,
     1252.3
-  ]
+  ],
+  "zone_scene_nearby": {
+    "buildings_200m": 16,
+    "props_200m": 381,
+    "veg_200m": 1040,
+    "dyn_live_220m": 39
+  }
 }

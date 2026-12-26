@@ -1,16 +1,17 @@
 {
   "base_name": "albasrah_2_battle_gpm_insurgency_64",
   "cam": {
-    "cam_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/albasrah_2_battle_gpm_insurgency_64.bf2cam",
+    "cam_path": "bench/demos/battle/albasrah_2_battle_gpm_insurgency_64.bf2cam",
     "cam_start_tick": 80550,
     "cam_end_tick": 84300,
     "samples": 3751,
     "duration_sec": 125.0,
     "height_agl": 24.0,
-    "radius": 80.0,
-    "start_azimuth_deg": 130.0,
-    "arc_deg": 75.0,
-    "frustum_combat_score": 3636.6,
+    "radius": 75.0,
+    "start_azimuth_deg": 190.0,
+    "arc_deg": -70.0,
+    "frustum_combat_score": 536.6,
+    "avg_pitch_deg": -14.6,
     "smoothed_targets": [
       [
         -585.8,
@@ -29,17 +30,17 @@
       ],
       [
         -595.9,
-        26.5,
+        26.7,
         -283.6
       ],
       [
         -584.4,
-        27.0,
+        27.2,
         -276.8
       ],
       [
         -569.1,
-        27.2,
+        27.3,
         -270.3
       ],
       [
@@ -52,10 +53,27 @@
         26.5,
         -269.9
       ]
-    ]
+    ],
+    "frustum_breakdown": {
+      "combined_score": 89.58,
+      "combat_raw": 536.6,
+      "dynamic_raw": 39.6,
+      "static_raw": 260.6,
+      "veg_raw": 275.8,
+      "terrain_quality": 1.0,
+      "vista_openness": 1.0,
+      "avg_pitch_deg": -15.5,
+      "avg_buildings_in_view": 128.2,
+      "avg_props_in_view": 31.1,
+      "avg_veg_in_view": 563.8,
+      "avg_dyn_in_view": 55.9,
+      "los_blocked_probes": 0
+    },
+    "min_terrain_clearance_m": 23.3,
+    "los_blocked_sec": 0
   },
   "demo": {
-    "demo_path": "/home/eon/Projects/prbf2-opti-concept/bench/demos/battle/albasrah_2_battle_gpm_insurgency_64.bf2demo",
+    "demo_path": "bench/demos/battle/albasrah_2_battle_gpm_insurgency_64.bf2demo",
     "kept_frames": 77272,
     "cutoff_tick": 84450,
     "compressed_mb": 56.36
@@ -63,7 +81,7 @@
   "demo_start_tick": 7200,
   "skip_ticks_to_cam": 73350,
   "zone_rank": 0,
-  "zone_score": 10155.2,
+  "zone_score": 12740.1,
   "zone_counts": {
     "spawn": 81,
     "missile": 65,
@@ -76,5 +94,11 @@
     -586.0,
     26.5,
     -286.2
-  ]
+  ],
+  "zone_scene_nearby": {
+    "buildings_200m": 155,
+    "props_200m": 44,
+    "veg_200m": 453,
+    "dyn_live_220m": 63
+  }
 }

@@ -8,44 +8,64 @@
     "duration_sec": 110.0,
     "height_agl": 24.0,
     "radius": 75.0,
-    "arc_deg": 80.0,
+    "start_azimuth_deg": 90.0,
+    "arc_deg": -70.0,
+    "frustum_combat_score": 237.5,
+    "avg_pitch_deg": -14.7,
     "smoothed_targets": [
       [
         134.5,
-        25.6,
+        26.8,
         -79.5
       ],
       [
         135.9,
-        26.2,
+        28.0,
         -97.7
       ],
       [
         153.6,
-        26.7,
+        28.0,
         -126.8
       ],
       [
         166.5,
-        26.6,
+        27.6,
         -157.6
       ],
       [
         185.8,
-        26.0,
+        28.0,
         -166.2
       ],
       [
         202.4,
-        25.3,
+        28.0,
         -158.0
       ],
       [
         207.0,
-        25.5,
+        28.0,
         -150.5
       ]
-    ]
+    ],
+    "frustum_breakdown": {
+      "combined_score": 86.29,
+      "combat_raw": 237.5,
+      "dynamic_raw": 16.6,
+      "static_raw": 502.0,
+      "veg_raw": 728.7,
+      "terrain_quality": 1.0,
+      "vista_openness": 1.0,
+      "avg_pitch_deg": -15.5,
+      "avg_buildings_in_view": 145.3,
+      "avg_props_in_view": 931.4,
+      "avg_veg_in_view": 1506.2,
+      "avg_dyn_in_view": 32.1,
+      "los_blocked_probes": 0
+    },
+    "min_terrain_clearance_m": 22.8,
+    "los_blocked_sec": 0
   },
   "demo": {
     "demo_path": "bench/demos/battle/donbas_battle_gpm_cq_64.bf2demo",
@@ -56,7 +76,7 @@
   "demo_start_tick": 7200,
   "skip_ticks_to_cam": 31950,
   "zone_rank": 4,
-  "zone_score": 6414.8,
+  "zone_score": 7939.9,
   "zone_counts": {
     "kit": 43,
     "spawn": 51,
@@ -67,7 +87,13 @@
   },
   "zone_centroid": [
     170.7,
-    25.5,
+    28.0,
     -135.6
-  ]
+  ],
+  "zone_scene_nearby": {
+    "buildings_200m": 23,
+    "props_200m": 446,
+    "veg_200m": 1449,
+    "dyn_live_220m": 50
+  }
 }
