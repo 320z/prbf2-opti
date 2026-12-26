@@ -71,17 +71,7 @@ void snapshotWindManager(FrameSnapshot& snap, void* windMgr) {
             }
         }
         // Standard RB-tree in-order successor
-        if (cur->right && !cur->right->isNil) {
-            cur = cur->right;
-            while (cur->left && !cur->left->isNil) cur = cur->left;
-        } else {
-            const VC71SetNode* p = cur->parent;
-            while (p && !p->isNil && cur == p->right) {
-                cur = p;
-                p = p->parent;
-            }
-            cur = p;
-        }
+        cur = vc71NextNode<VC71SetNode, &VC71SetNode::isNil>(cur);
     }
 }
 

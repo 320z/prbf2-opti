@@ -184,7 +184,7 @@ bool buildFlatBinRec(BinTreeNodeRaw* raw, FlatBinCache& cache, uint32_t depth, u
 PR_HOOK_ALIGN void* __attribute__((thiscall)) hookQuadTreeCreateObject(void* self, const Vec3* pos, float radius, void* obj) {
     void* ret = g_origQuadCreate(self, pos, radius, obj);
     if (ret && self) {
-        AcquireSRWLockExclusive(&g_quadMirrorLock);
+        SrwExclusiveGuard lk(g_quadMirrorLock);
         if (QuadMirror* m = findOrAllocQuadMirrorLocked(self)) {
             if (uint32_t* existing = m->objToIdx.find(ret)) {
                 m->entries[*existing].obj = obj;
@@ -194,7 +194,6 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookQuadTreeCreateObject(void* sel
                 m->objToIdx.insertOrAssign(ret, idx);
             }
         }
-        ReleaseSRWLockExclusive(&g_quadMirrorLock);
     }
     return ret;
 }
@@ -202,7 +201,7 @@ PR_HOOK_ALIGN void* __attribute__((thiscall)) hookQuadTreeCreateObject(void* sel
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadTreeDestroyObject(void* self, void* cullerObj) {
     g_origQuadDestroy(self, cullerObj);
     if (cullerObj && self) {
-        AcquireSRWLockExclusive(&g_quadMirrorLock);
+        SrwExclusiveGuard lk(g_quadMirrorLock);
         if (QuadMirror* m = findQuadMirrorLocked(self)) {
             uint32_t idx = 0;
             if (m->objToIdx.erase(cullerObj, &idx)) {
@@ -215,31 +214,28 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadTreeDestroyObject(void* sel
                 m->entries.pop_back();
             }
         }
-        ReleaseSRWLockExclusive(&g_quadMirrorLock);
     }
 }
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadTreeClear(void* self) {
     g_origQuadClear(self);
     if (self) {
-        AcquireSRWLockExclusive(&g_quadMirrorLock);
+        SrwExclusiveGuard lk(g_quadMirrorLock);
         if (QuadMirror* m = findQuadMirrorLocked(self)) {
             m->entries.clear();
             m->objToIdx.clear();
         }
-        ReleaseSRWLockExclusive(&g_quadMirrorLock);
     }
 }
 
 PR_HOOK_ALIGN void* __attribute__((thiscall)) hookQuadTreeDtor(void* self, uint32_t flags) {
     if (self) {
-        AcquireSRWLockExclusive(&g_quadMirrorLock);
+        SrwExclusiveGuard lk(g_quadMirrorLock);
         if (QuadMirror* m = findQuadMirrorLocked(self)) {
             m->entries.clear();
             m->objToIdx.clear();
             m->culler = nullptr;
         }
-        ReleaseSRWLockExclusive(&g_quadMirrorLock);
     }
     return g_origQuadDtor(self, flags);
 }

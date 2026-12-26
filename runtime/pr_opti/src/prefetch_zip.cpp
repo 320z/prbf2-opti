@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "pr_vc71.h"
+#include "srw_lock.h"
 
 namespace propti {
 
@@ -80,39 +81,32 @@ bool ensureZipCdParsed(ArchiveSnapshot* snap, uint16_t zipId, const std::atomic<
             continue;
         }
 
-        AcquireSRWLockExclusive(&snap->cdLock);
-        ZipArchiveInfo& zinfo = snap->archives[zipId];
-        const uint8_t curState = zinfo.cdState;
-        if (curState == 1u) {
-            ReleaseSRWLockExclusive(&snap->cdLock);
-            return true;
+        {
+            SrwExclusiveGuard lk(snap->cdLock);
+            ZipArchiveInfo& zinfo = snap->archives[zipId];
+            const uint8_t curState = zinfo.cdState;
+            if (curState == 1u) return true;
+            if (curState == 2u) return false;
+            if (curState == 3u) {
+                lk.release();
+                if (cancelFlag.load(std::memory_order_relaxed)) return false;
+                Sleep(1);
+                continue;
+            }
+            if (zinfo.zipPath.empty()) {
+                __atomic_store_n(&zinfo.cdState, static_cast<uint8_t>(2u), __ATOMIC_RELEASE);
+                return false;
+            }
+            zipPath = zinfo.zipPath;
+            mountStr.assign(snap->mountPrefix(zinfo));
+            __atomic_store_n(&zinfo.cdState, static_cast<uint8_t>(3u), __ATOMIC_RELEASE);
         }
-        if (curState == 2u) {
-            ReleaseSRWLockExclusive(&snap->cdLock);
-            return false;
-        }
-        if (curState == 3u) {
-            ReleaseSRWLockExclusive(&snap->cdLock);
-            if (cancelFlag.load(std::memory_order_relaxed)) return false;
-            Sleep(1);
-            continue;
-        }
-        if (zinfo.zipPath.empty()) {
-            __atomic_store_n(&zinfo.cdState, static_cast<uint8_t>(2u), __ATOMIC_RELEASE);
-            ReleaseSRWLockExclusive(&snap->cdLock);
-            return false;
-        }
-        zipPath = zinfo.zipPath;
-        mountStr.assign(snap->mountPrefix(zinfo));
-        __atomic_store_n(&zinfo.cdState, static_cast<uint8_t>(3u), __ATOMIC_RELEASE);
-        ReleaseSRWLockExclusive(&snap->cdLock);
         break;
     }
 
     auto setCdState = [&](uint8_t st) {
-        AcquireSRWLockExclusive(&snap->cdLock);
+        SrwExclusiveGuard lk(snap->cdLock);
         __atomic_store_n(&snap->archives[zipId].cdState, st, __ATOMIC_RELEASE);
-        ReleaseSRWLockExclusive(&snap->cdLock);
     };
 
     // Disk I/O and Central Directory parsing completely outside cdLock.
@@ -238,16 +232,17 @@ bool ensureZipCdParsed(ArchiveSnapshot* snap, uint16_t zipId, const std::atomic<
     }
 
     // Commit parsed offsets under a brief exclusive cdLock.
-    AcquireSRWLockExclusive(&snap->cdLock);
-    for (const ParsedCdEntry& pe : parsed) {
-        ArchiveEntry& e = snap->entries[pe.entryIdx];
-        e.localHeaderOff = pe.localOff;
-        e.compSize = pe.compSize;
-        e.uncompSize = pe.uncompSize;
-        e.method = pe.method;
+    {
+        SrwExclusiveGuard lk(snap->cdLock);
+        for (const ParsedCdEntry& pe : parsed) {
+            ArchiveEntry& e = snap->entries[pe.entryIdx];
+            e.localHeaderOff = pe.localOff;
+            e.compSize = pe.compSize;
+            e.uncompSize = pe.uncompSize;
+            e.method = pe.method;
+        }
+        __atomic_store_n(&snap->archives[zipId].cdState, static_cast<uint8_t>(1u), __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&snap->archives[zipId].cdState, static_cast<uint8_t>(1u), __ATOMIC_RELEASE);
-    ReleaseSRWLockExclusive(&snap->cdLock);
     return true;
 }
 

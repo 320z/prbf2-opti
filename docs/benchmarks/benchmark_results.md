@@ -349,3 +349,45 @@ All runs below share the **same-session `powersave` clock baseline** (`ctrl_e_*`
 - *Note (`p34b_vadso` load `23.34 s`):* Transient host-load burst during `loadAllConFiles`; `p4_vadso` normalized to `21.26 s` (`loadAllConFiles = 5,205.9 ms`).
 - **Key Highlights:** Zero-light `soundLane` gate + `gatherLightsForSphere` short-circuit (Track 2) drove **`ParticleMgr::draw -30% to -42%`** and massive 1%/0.1% low gains across all 3 maps; `L11` `D3DX_DEFAULT_NONPOW2` fast path slashed UI texture loading from **`~844–876 ms → 3.7–4.0 ms`** (`-0.90` to `-1.31 s` total warm load); `OccluderPlaneSoA4` alignment fix eliminated a 32-bit `movaps` fault on maps with occluders (Vadso: `occluders=3,799`, `tested=4.67M`, `hidden=9,601`); `p4_*` confirmed 100% refactor parity vs `p34b_*` with **`vsFail=0`, `fallbacks=0`, `effectFallbackOps=0`**, and `L10 v2` **`42/42`** warm hits on all 3 maps. Visual parity verified on `p34b_fallujah` (`shot_p34b_fallujah_f88157_00.bmp`).
 - **DLL Footprint (`runtime/build/`):** `pr_opti.dll` `817 KB`, `pr_qol.dll` `491 KB`, `d3d9.dll` **`52 KB`** (`-236 KB` vs pre-Track 1 `288 KB`), `Memory.dll` `22 KB`.
+
+---
+
+## 13. `pr_opti` Audit & Phases 1–4 Hardening, Tail-Latency, Hot-Path CPU & Refactor (`de507f8` → `ph4b_*`, 5-Map Hotzones)
+
+All runs below share the **same-session `performance` clock baseline** (`base5_*` built from `de507f8`), measured via `bench/prbench.py timedemo` with `--fps 60 --warmup-frames 300 --max-frames 1800 --no-overlay --cpu-profile --power-profile performance`, `1920×1080`, Wine 11.23 Staging + DXVK 3.2.1 (`unfocused=0`, `present_errors=0`, `bad=0`, `vsFail=0`, `fallbacks=0`, `effectFallbackOps=0`, `commitRun=0` across all final runs).
+
+| Map (Hotzone) | Phase | Avg FPS | 1% Low | 0.1% Low | p99 (ms) | max (ms) | CPU (ms) | GPU (ms) | Avg DC | ΔAvg vs `base5` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`fallujah_west`** *(INS 64)* | `base5` *(de507f8)* | 188.0 | 130.1 | 100.0 | 7.69 | 17.82 | 3.25 | 2.52 | 930 | — |
+| | `ph1b` *(Hardening)* | 187.9 | 125.5 | 103.7 | 7.97 | 19.26 | 3.25 | 2.56 | 930 | -0.1% |
+| | `ph2b` *(Tail-latency)* | 186.1 | 128.8 | 82.3 | 7.76 | 21.05 | 3.30 | 2.52 | 930 | -1.0% |
+| | `ph3` *(Hot-path CPU)* | 189.3 | 132.3 | 109.6 | 7.56 | 23.68 | 3.22 | 2.51 | 930 | +0.7% |
+| | **`ph4b` *(Final)*** | 186.7 | **134.3** | 102.5 | **7.44** | 20.38 | 3.25 | 2.52 | 931 | -0.7% |
+| **`omaha_beach`** *(CQ 64)* | `base5` *(de507f8)* | 150.8 | 109.8 | 85.6 | 9.11 | 18.32 | 4.02 | 3.05 | 1,161 | — |
+| | `ph1b` *(Hardening)* | 149.5 | 104.3 | 85.0 | 9.59 | 25.49 | 4.04 | 3.06 | 1,161 | -0.9% |
+| | `ph2b` *(Tail-latency)* | 150.6 | 108.4 | 92.5 | 9.22 | 20.20 | 4.01 | 3.02 | 1,161 | -0.1% |
+| | `ph3` *(Hot-path CPU)* | 150.3 | 106.9 | 96.8 | 9.36 | 20.68 | 4.01 | 3.02 | 1,160 | -0.4% |
+| | **`ph4b` *(Final)*** | **151.9** | 105.3 | 89.6 | 9.50 | 22.18 | **3.96** | **2.99** | 1,160 | **+0.7%** |
+| **`beirut`** *(CQ 64)* | `base5` *(de507f8)* | 221.3 | 151.0 | 128.0 | 6.62 | 21.95 | 2.53 | 2.07 | 983 | — |
+| | `ph1b` *(Hardening)* | 220.1 | 147.4 | 120.0 | 6.79 | 21.16 | 2.50 | 2.02 | 989 | -0.5% |
+| | `ph2b` *(Tail-latency)* | 217.3 | 143.2 | 110.4 | 6.98 | 22.50 | 2.55 | 2.11 | 986 | -1.8% |
+| | `ph3` *(Hot-path CPU)* | 222.4 | 150.3 | 119.8 | 6.65 | 19.49 | 2.46 | 2.05 | 988 | +0.5% |
+| | **`ph4b` *(Final, r2)*** | 219.9 | 146.9 | 121.7 | 6.81 | 22.09 | **2.51** | 2.07 | 989 | -0.6% |
+| **`vadso_city`** *(CQ 64)* | `base5` *(de507f8)* | 205.3 | 142.1 | 126.8 | 7.04 | 8.30 | 2.69 | 2.13 | 846 | — |
+| | `ph1b` *(Hardening)* | 211.5 | 141.9 | 123.3 | 7.05 | 8.80 | 2.61 | 2.09 | 846 | +3.0% |
+| | `ph2b` *(Tail-latency)* | 210.4 | 146.8 | 131.1 | 6.81 | 8.67 | 2.61 | 2.08 | 847 | +2.5% |
+| | `ph3` *(Hot-path CPU)* | 209.0 | 147.1 | 129.5 | 6.80 | 9.69 | 2.62 | 2.08 | 848 | +1.8% |
+| | **`ph4b` *(Final)*** | **212.6** | **145.7** | **128.0** | **6.87** | **8.17** | **2.58** | **2.07** | 846 | **+3.5%** |
+| **`ascheberg`** *(CQ 32)* | `base5` *(de507f8)* | 213.9 | 111.7 | 90.9 | 8.96 | 11.40 | 2.62 | 2.66 | 492 | — |
+| | `ph1b` *(Hardening)* | 216.5 | 113.0 | 98.0 | 8.85 | 10.51 | 2.57 | 2.59 | 492 | +1.2% |
+| | `ph2b` *(Tail-latency)* | 213.6 | 111.2 | 93.4 | 8.99 | 11.03 | 2.59 | 2.65 | 492 | -0.2% |
+| | `ph3` *(Hot-path CPU)* | 217.2 | 111.8 | 92.8 | 8.95 | 11.10 | 2.54 | 2.63 | 493 | +1.5% |
+| | **`ph4b` *(Final)*** | **218.7** | **114.0** | **93.5** | **8.77** | 12.19 | **2.53** | 2.65 | 493 | **+2.2%** |
+
+- **Phase 1 (`3624c99` — Correctness, Lifecycle & Concurrency):** Fixed `instVsBound`/`lastBoundInstDecl`/`g_lastRsValid` resets, `isRel` register reject & `D3DCAPS9` stream cap, device-reset cache invalidation (`hud_opt`, `overlap_opt`, `sim_phys_nodes`, `od_spatial_cache`, `enqueue_opt`), `light_mgr_opt` publish ordering & NaN guards, main-thread deferral for dirty occluders & `!useQuadMirror` fallback, `overgrowth_lowlod` 16-bit index guard, `sprite_opt` negative wrap, `skel_anim_opt` guards, and `anim_lod_opt` evicted-slot deadline.
+- **Phase 2 (`22a8877` — Tail-Latency):** Expanded `InstanceBufferRing` `4 → 16 MB` (`vbDiscards` `164→40`, `219→54`, `68→17`, `120→30`, `58→14`), raised `kMaxWindAffectors`/`kMaxDynamicLights` `32 → 128` (`ascheberg` wind fallbacks **`59,504 → 5,488`, -90.8%**), added `OverGrowth` budgeted nearest-first rebuilds (`max 4/f`) & `ensureCachedLodGeom` pre-warm, 8-bucket staggered non-EB sweep, deficit-only `ThreadPool` wake (retaining `350/250µs` and `150µs` spin windows after shorter spins regressed Wine tail latency), and `hookGeomStreamTick` anti-stacking.
+- **Phase 3 (`1f5cff6` — Hot-Path CPU):** Added 128-entry 2-way `terrain_opt` `g_techCache` (`omaha` `techMiss` `19,086 → 16,269`, **-14.8%**), exact `minMargin` camera-delta skip for `OverGrowth` `lowLodDiff` (**`-36%` to `-50%`**, e.g. `vadso` `0.016 → 0.008 ms`), specialized 2-step/3-step `stm` instancing VB packers + `!hasBatchKey` skip, `outBucket0Failed` duplicate-call skip, inline `StaticMesh` occluder record count, `isSorted` fast-path, lazy `sprite_opt` init, and `>=90m`/`>=150m` awake ragdoll stride (`visDist -10% to -14%`). Untested `leafog` allowlist entry was reverted prior to commit.
+- **Phase 4 (`ph4b` — Deduplication & Build Hygiene):** Extracted `runtime/common/srw_lock.h` (`SrwSharedGuard`/`SrwExclusiveGuard`), promoted `FlatPtrMap` to `runtime/pr_opti/include/pr_flat_map.h`, added `vc71NextNode` & `kFnv1a64*` to `pr_vc71.h`, gated `ra_inst_probe.cpp` on `PR_OPTI_WITH_INST_PROBE=1`, removed stale `sim_opt.o`/`interp_skel_opt.o`, and removed duplicate `g_sharedTmplRotCache` reset.
+  - **Empirical Codegen Guardrail:** Adding extra LTO link-line flags (`-fno-exceptions ... -Wl,-O1`) and `[[gnu::cold]]` attributes in `ph4` shifted `RenderQueue::drawWalkNear` code layout and regressed `beirut` (`1,978 → 2,108 ms`, `-2.1%` Avg) and `ascheberg` (`1,311 → 1,403 ms`, `-2.5%` Avg). Reverting only those flags/attributes (`ph4b`) immediately recovered `omaha` (`151.9` FPS, CPU `3.96 ms`), `vadso` (`212.6` FPS, `+3.5%` vs `base5`), `ascheberg` (`218.7` FPS, `+2.2%` vs `base5`, 1% Low `114.0`, p99 `8.77 ms`), `fallujah` (1% Low `134.3`, p99 `7.44 ms`), and `beirut` (`219.9` FPS on `r2`).
+- **Tests:** `python3 -m unittest discover -s offline/tests -v` (**49 OK, 18 skipped**), `cargo test --manifest-path manager/Cargo.toml` (**15/15 passed**).
+- **DLL Footprint (`runtime/build/`):** `pr_opti.dll` `834 KB`, `pr_qol.dll` `491 KB`, `d3d9.dll` `52 KB`, `Memory.dll` `22 KB`.

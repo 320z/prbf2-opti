@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "pr_offsets.h"
+#include "srw_lock.h"
 
 namespace propti::frame {
 
@@ -148,9 +149,10 @@ SkelTlsScratch* acquireSkelTlsScratch() {
         std::free(scratch);
         return nullptr;
     }
-    AcquireSRWLockExclusive(&g_skelTlsListLock);
-    g_skelTlsAllocs.push_back(scratch);
-    ReleaseSRWLockExclusive(&g_skelTlsListLock);
+    {
+        SrwExclusiveGuard lk(g_skelTlsListLock);
+        g_skelTlsAllocs.push_back(scratch);
+    }
     return scratch;
 }
 
@@ -681,7 +683,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(Skele
 }
 
 void shutdownInterpSkel() {
-    AcquireSRWLockExclusive(&g_skelTlsListLock);
+    SrwExclusiveGuard lk(g_skelTlsListLock);
     const DWORD tlsIdx = g_skelTlsIndex.exchange(TLS_OUT_OF_INDEXES, std::memory_order_acq_rel);
     if (tlsIdx != TLS_OUT_OF_INDEXES) {
         TlsFree(tlsIdx);
@@ -690,7 +692,6 @@ void shutdownInterpSkel() {
         std::free(p);
     }
     g_skelTlsAllocs.clear();
-    ReleaseSRWLockExclusive(&g_skelTlsListLock);
 }
 
 InterpSkelStats getInterpSkelStats() {

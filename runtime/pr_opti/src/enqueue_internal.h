@@ -14,6 +14,7 @@
 #include "pr_offsets.h"
 #include "pr_patch.h"
 #include "pr_vc71.h"
+#include "srw_lock.h"
 #include "timing.h"
 
 namespace propti::enq {
@@ -278,9 +279,11 @@ struct alignas(64) WorkerScratch {
             std::swap(set[0], set[1]);
             return set[0].shader;
         }
-        AcquireSRWLockExclusive(&g_shaderLookupLock);
-        void* s = g_findShaderBits(key);
-        ReleaseSRWLockExclusive(&g_shaderLookupLock);
+        void* s = nullptr;
+        {
+            SrwExclusiveGuard lk(g_shaderLookupLock);
+            s = g_findShaderBits(key);
+        }
         set[1] = set[0];
         set[0] = ShaderLookupEntry{key, s};
         return s;
@@ -293,9 +296,11 @@ struct alignas(64) WorkerScratch {
             std::swap(set[0], set[1]);
             return set[0].shader;
         }
-        AcquireSRWLockExclusive(&g_shaderLookupLock);
-        void* s = g_skinnedFindShaderBits(key);
-        ReleaseSRWLockExclusive(&g_shaderLookupLock);
+        void* s = nullptr;
+        {
+            SrwExclusiveGuard lk(g_shaderLookupLock);
+            s = g_skinnedFindShaderBits(key);
+        }
         set[1] = set[0];
         set[0] = ShaderLookupEntry{key, s};
         return s;

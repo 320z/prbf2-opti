@@ -330,17 +330,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
             }
         }
         // Standard VC7.1 RB-tree in-order successor
-        if (cur->right && !cur->right->isNil) {
-            cur = cur->right;
-            while (cur->left && !cur->left->isNil) cur = cur->left;
-        } else {
-            VC71RagNode* p = cur->parent;
-            while (p && !p->isNil && cur == p->right) {
-                cur = p;
-                p = p->parent;
-            }
-            cur = p;
-        }
+        cur = vc71NextNode<VC71RagNode, &VC71RagNode::isNil>(cur);
     }
 
     if (g_ragSortBuf.empty()) return;

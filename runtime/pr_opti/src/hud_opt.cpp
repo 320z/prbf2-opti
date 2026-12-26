@@ -25,13 +25,13 @@ inline uint32_t hashString32(std::string_view s) noexcept {
 
 inline uint32_t hashLowerAndCopy(const char* src, char* stackBuf, size_t stackCap,
                                   std::string& heapBuf, std::string_view& outView) {
-    uint64_t h = 14695981039346656037ull;
+    uint64_t h = kFnv1a64Offset;
     size_t len = 0u;
     bool onHeap = false;
     while (src[len] != '\0') {
         const unsigned char lc = toLowerAscii(static_cast<unsigned char>(src[len]));
         h ^= static_cast<uint64_t>(lc);
-        h *= 1099511628211ull;
+        h *= kFnv1a64Prime;
         if (!onHeap) {
             if (len < stackCap) {
                 stackBuf[len] = static_cast<char>(lc);

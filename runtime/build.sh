@@ -111,6 +111,9 @@ CXXFLAGS=(
   "-I${RT}/pr_opti/src"
   "-I${RT}/pr_opti/third_party/zlib"
 )
+if [ "${PR_OPTI_WITH_INST_PROBE:-0}" = "1" ]; then
+  CXXFLAGS+=("-DPR_OPTI_WITH_INST_PROBE=1")
+fi
 SRCS=(
   "$RT/common/config.cpp"
   "$RT/common/diag.cpp"
@@ -141,7 +144,6 @@ SRCS=(
   "$RT/pr_opti/src/prefetch_zip.cpp"
   "$RT/pr_opti/src/ra_ctab_plan.cpp"
   "$RT/pr_opti/src/ra_direct_ops.cpp"
-  "$RT/pr_opti/src/ra_inst_probe.cpp"
   "$RT/pr_opti/src/ra_instancing.cpp"
   "$RT/pr_opti/src/ra_shader_opt.cpp"
   "$RT/pr_opti/src/sim_interp_snap.cpp"
@@ -150,6 +152,9 @@ SRCS=(
   "$RT/pr_opti/src/terrain_opt.cpp"
   "$RT/pr_opti/src/tex_prefetch_opt.cpp"
 )
+if [ "${PR_OPTI_WITH_INST_PROBE:-0}" = "1" ]; then
+  SRCS+=("$RT/pr_opti/src/ra_inst_probe.cpp")
+fi
 ZLIB_SRCS=(
   "$RT/pr_opti/third_party/zlib/adler32.c"
   "$RT/pr_opti/third_party/zlib/inffast.c"

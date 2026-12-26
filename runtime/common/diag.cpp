@@ -1,4 +1,5 @@
 #include "diag.h"
+#include "srw_lock.h"
 #include "timing.h"
 
 #include <cpuid.h>
@@ -514,7 +515,7 @@ void LogSink::writev(const char* fmt, va_list ap, bool forceWrite) {
     SYSTEMTIME st{};
     GetLocalTime(&st);
 
-    AcquireSRWLockExclusive(&lock);
+    propti::SrwExclusiveGuard lk(lock);
     std::FILE* fp = std::fopen(path.c_str(), "ab");
     if (fp) {
         std::fprintf(fp, "%04u-%02u-%02u %02u:%02u:%02u.%03u [%s] ",
@@ -525,7 +526,6 @@ void LogSink::writev(const char* fmt, va_list ap, bool forceWrite) {
         std::fprintf(fp, "\n");
         std::fclose(fp);
     }
-    ReleaseSRWLockExclusive(&lock);
 }
 
 void LogSink::write(const char* fmt, ...) {

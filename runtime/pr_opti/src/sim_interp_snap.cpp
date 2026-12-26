@@ -227,7 +227,6 @@ void setSimFrameInterpGuards(bool enabled) {
 }
 
 void resetSimCaches() {
-    std::fill(std::begin(g_sharedTmplRotCache), std::end(g_sharedTmplRotCache), TmplRotCacheEntry{});
     sim::resetSimPhysNodeCaches();
 }
 

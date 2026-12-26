@@ -116,29 +116,24 @@ uint32_t g_indexedMapSize = 0xFFFFFFFFu;
 uint32_t g_indexRebuilds = 0;
 FlatCoIndex g_coIndex;
 
-inline unsigned char toLowerAscii(char c) {
-    unsigned char u = static_cast<unsigned char>(c);
-    return (u >= 'A' && u <= 'Z') ? static_cast<unsigned char>(u - 'A' + 'a') : u;
-}
-
 inline uint64_t hashLower(const char* p, size_t n) {
-    uint64_t h = 14695981039346656037ULL;
+    uint64_t h = kFnv1a64Offset;
     for (size_t i = 0; i < n; ++i) {
-        h ^= toLowerAscii(p[i]);
-        h *= 1099511628211ULL;
+        h ^= toLowerAscii(static_cast<unsigned char>(p[i]));
+        h *= kFnv1a64Prime;
     }
     return h;
 }
 
 inline uint64_t hashLowerConcat(const char* a, size_t na, const char* b, size_t nb) {
-    uint64_t h = 14695981039346656037ULL;
+    uint64_t h = kFnv1a64Offset;
     for (size_t i = 0; i < na; ++i) {
-        h ^= toLowerAscii(a[i]);
-        h *= 1099511628211ULL;
+        h ^= toLowerAscii(static_cast<unsigned char>(a[i]));
+        h *= kFnv1a64Prime;
     }
     for (size_t i = 0; i < nb; ++i) {
-        h ^= toLowerAscii(b[i]);
-        h *= 1099511628211ULL;
+        h ^= toLowerAscii(static_cast<unsigned char>(b[i]));
+        h *= kFnv1a64Prime;
     }
     return h;
 }
@@ -147,10 +142,10 @@ inline bool ieqConcat(const char* a, size_t na, const char* b, size_t nb,
                       const char* lowerKey, size_t lowerLen) {
     if (na + nb != lowerLen) return false;
     for (size_t i = 0; i < na; ++i) {
-        if (static_cast<char>(toLowerAscii(a[i])) != lowerKey[i]) return false;
+        if (static_cast<char>(toLowerAscii(static_cast<unsigned char>(a[i]))) != lowerKey[i]) return false;
     }
     for (size_t i = 0; i < nb; ++i) {
-        if (static_cast<char>(toLowerAscii(b[i])) != lowerKey[na + i]) return false;
+        if (static_cast<char>(toLowerAscii(static_cast<unsigned char>(b[i]))) != lowerKey[na + i]) return false;
     }
     return true;
 }

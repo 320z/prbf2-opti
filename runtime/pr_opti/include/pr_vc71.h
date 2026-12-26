@@ -73,12 +73,15 @@ inline bool ieqLit(const char* p, size_t n, const char* lit, size_t litLen) noex
     return true;
 }
 
+constexpr uint64_t kFnv1a64Offset = 14695981039346656037ull;
+constexpr uint64_t kFnv1a64Prime  = 1099511628211ull;
+
 inline uint64_t fnv1a64(const void* data, size_t len) noexcept {
     const auto* bytes = static_cast<const uint8_t*>(data);
-    uint64_t h = 14695981039346656037ull;
+    uint64_t h = kFnv1a64Offset;
     for (size_t i = 0; i < len; ++i) {
         h ^= static_cast<uint64_t>(bytes[i]);
-        h *= 1099511628211ull;
+        h *= kFnv1a64Prime;
     }
     return h;
 }
@@ -239,6 +242,37 @@ inline void walkVc71Tree(const Vc71MapHead* mapHead, uint32_t maxNodes, Fn&& cb)
         cb(cur);
         cur = cur->right;
     }
+}
+
+// Standard VC7.1 RB-tree in-order successor (works with const/non-const node types).
+template <typename Node, uint8_t Node::* NilField>
+inline Node* vc71NextNode(Node* cur) noexcept {
+    if (cur->right && !(cur->right->*NilField)) {
+        cur = cur->right;
+        while (cur->left && !(cur->left->*NilField)) cur = cur->left;
+        return cur;
+    }
+    Node* p = cur->parent;
+    while (p && !(p->*NilField) && cur == p->right) {
+        cur = p;
+        p = p->parent;
+    }
+    return p;
+}
+
+template <typename Node, uint8_t Node::* NilField>
+inline const Node* vc71NextNode(const Node* cur) noexcept {
+    if (cur->right && !(cur->right->*NilField)) {
+        cur = cur->right;
+        while (cur->left && !(cur->left->*NilField)) cur = cur->left;
+        return cur;
+    }
+    const Node* p = cur->parent;
+    while (p && !(p->*NilField) && cur == p->right) {
+        cur = p;
+        p = p->parent;
+    }
+    return p;
 }
 
 struct Vec3 {
