@@ -3,10 +3,9 @@
 #include <windows.h>
 
 #include "config.h"
+#include "pr_patch.h"
 
 namespace propti {
-
-using LogFn = void (*)(const char* fmt, ...);
 
 // Configure Phase 1B LightManager::gatherLightsForGeometry empty-visible-lights fast path
 // and Phase 4C inline bilinear SimpleShadowMap samplers.

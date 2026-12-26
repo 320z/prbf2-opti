@@ -74,19 +74,16 @@ bool installFastGameSpyCheck(uintptr_t exeBase, LoadOptLogFn logFn) {
         return false;
     }
 
-    DWORD oldProt = 0;
-    if (!VirtualProtect(fn, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        if (logFn) logFn("L1 fast_gamespy_check: VirtualProtect failed");
+    if (!patchRel32Jump(fn, kExpectedPrologue, 5u,
+                        reinterpret_cast<const void*>(&fastGsiStartAvailableCheck),
+                        logFn, "L1 fast_gamespy_check")) {
         return false;
     }
-    uintptr_t dst = reinterpret_cast<uintptr_t>(&fastGsiStartAvailableCheck);
-    int32_t rel = static_cast<int32_t>(dst - (reinterpret_cast<uintptr_t>(fn) + 5));
-    fn[0] = 0xE9;
-    std::memcpy(fn + 1, &rel, 4);
-    VirtualProtect(fn, 5, oldProt, &oldProt);
-    FlushInstructionCache(GetCurrentProcess(), fn, 5);
     g_gsiPatched = true;
-    if (logFn) logFn("L1 fast_gamespy_check installed at %p -> %p", fn, reinterpret_cast<void*>(dst));
+    if (logFn) {
+        logFn("L1 fast_gamespy_check installed at %p -> %p",
+              fn, reinterpret_cast<void*>(&fastGsiStartAvailableCheck));
+    }
     return true;
 }
 
@@ -159,10 +156,11 @@ bool applyDeferredShaders(uintptr_t rendBase, LoadOptLogFn logFn) {
     struct PatchSite {
         uintptr_t rva;
         uint8_t expected[4];
+        const char* label;
     };
     static const PatchSite kSites[2] = {
-        {proffsets::renddx9::kPatch_DeferredShaderDef1, {0xC6, 0x45, 0x0F, 0x00}},
-        {proffsets::renddx9::kPatch_DeferredShaderDef2, {0xC6, 0x45, 0x0B, 0x00}},
+        {proffsets::renddx9::kPatch_DeferredShaderDef1, {0xC6, 0x45, 0x0F, 0x00}, "L2c deferred_shaders[1]"},
+        {proffsets::renddx9::kPatch_DeferredShaderDef2, {0xC6, 0x45, 0x0B, 0x00}, "L2c deferred_shaders[2]"},
     };
 
     for (const auto& s : kSites) {
@@ -173,15 +171,16 @@ bool applyDeferredShaders(uintptr_t rendBase, LoadOptLogFn logFn) {
         }
     }
 
+    static const uint8_t kExpectedImm = 0x00;
+    static const uint8_t kNewImm = 0x01;
     int patched = 0;
     for (const auto& s : kSites) {
         uint8_t* p = reinterpret_cast<uint8_t*>(rendBase + s.rva);
-        DWORD oldProt = 0;
-        if (!VirtualProtect(p + 3, 1, PAGE_EXECUTE_READWRITE, &oldProt)) continue;
-        p[3] = 0x01;
-        VirtualProtect(p + 3, 1, oldProt, &oldProt);
-        FlushInstructionCache(GetCurrentProcess(), p, 4);
-        ++patched;
+        if (patchBytes(p + 3, &kExpectedImm, &kNewImm, 1u, logFn, s.label)) {
+            ++patched;
+        } else if (logFn) {
+            logFn("L2c deferred_shaders: failed to patch %s at %p (patched=%d/2)", s.label, p + 3, patched);
+        }
     }
     g_l2cApplied = (patched == 2);
     if (logFn) logFn("L2c deferred_shaders patched %d/2 sites", patched);
@@ -199,15 +198,10 @@ bool applyFastCpuProbe(uintptr_t rendBase, LoadOptLogFn logFn) {
         if (logFn) logFn("L9 fast_cpu_probe: byte mismatch at %p, skipping", p);
         return false;
     }
-    DWORD oldProt = 0;
-    if (!VirtualProtect(p + 1, 4, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        if (logFn) logFn("L9 fast_cpu_probe: VirtualProtect failed");
+    static const uint8_t kNewMs[4] = {0x14, 0x00, 0x00, 0x00};
+    if (!patchBytes(p + 1, kExpected + 1, kNewMs, sizeof(kNewMs), logFn, "L9 fast_cpu_probe")) {
         return false;
     }
-    uint32_t newMs = 20u;
-    std::memcpy(p + 1, &newMs, 4);
-    VirtualProtect(p + 1, 4, oldProt, &oldProt);
-    FlushInstructionCache(GetCurrentProcess(), p, 5);
     g_l9Applied = true;
     if (logFn) logFn("L9 fast_cpu_probe patched at %p (Sleep 1000ms -> 20ms)", p);
     return true;

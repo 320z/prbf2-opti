@@ -3,10 +3,11 @@
 #include <windows.h>
 
 #include "config.h"
+#include "pr_patch.h"
 
 namespace propti {
 
-using HudOptLogFn = void (*)(const char* fmt, ...);
+using HudOptLogFn = LogFn;
 
 // L8: Accelerate BFMeme::NameTreeContainer (O(N^2) recursive singly-linked list -> O(1) hash)
 // and Ref2System::loadTexture (O(N) linked-list _stricmp -> O(1) hash).

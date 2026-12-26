@@ -3,14 +3,280 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "pr_offsets.h"
 #include "pr_patch.h"
+#include "pr_vc71.h"
 
 namespace propti {
 
 namespace {
+
+constexpr uint32_t kSlotEmpty     = 0xFFFFFFFFu;
+constexpr uint32_t kSlotTombstone = 0xFFFFFFFEu;
+
+inline uint32_t hashString32(std::string_view s) noexcept {
+    const uint64_t h = fnv1a64(s.data(), s.size());
+    return static_cast<uint32_t>(h ^ (h >> 32));
+}
+
+inline uint32_t hashTexKey32(void* ref2, std::string_view lowerName) noexcept {
+    uint64_t h = fnv1a64(lowerName.data(), lowerName.size());
+    h ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ref2)) * 11400714819323198485ull;
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27;
+    return static_cast<uint32_t>(h ^ (h >> 32));
+}
+
+inline size_t nextPow2(size_t n) noexcept {
+    size_t cap = 16u;
+    while (cap < n) cap <<= 1u;
+    return cap;
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc flat string arena + open-addressed FNV-1a table for NameTree
+// ---------------------------------------------------------------------------
+struct ContainerIndex {
+    struct Slot {
+        uint32_t hash   = 0u;
+        uint32_t offset = kSlotEmpty;
+        uint32_t len    = 0u;
+        void*    value  = nullptr;
+    };
+
+    std::vector<Slot> slots;
+    std::vector<char> arena;
+    size_t count      = 0u;
+    size_t tombstones = 0u;
+    bool   dirty      = false;
+
+    void clear() {
+        for (Slot& s : slots) {
+            s.offset = kSlotEmpty;
+            s.value  = nullptr;
+        }
+        arena.clear();
+        count = 0u;
+        tombstones = 0u;
+    }
+
+    void rehash(size_t newCap) {
+        newCap = nextPow2(newCap);
+        std::vector<Slot> nextSlots(newCap);
+        std::vector<char> nextArena;
+        nextArena.reserve(arena.size());
+        const size_t mask = newCap - 1u;
+
+        for (const Slot& s : slots) {
+            if (s.offset >= kSlotTombstone) continue;
+            const uint32_t newOff = static_cast<uint32_t>(nextArena.size());
+            nextArena.insert(nextArena.end(), arena.data() + s.offset, arena.data() + s.offset + s.len);
+            size_t idx = s.hash & mask;
+            while (nextSlots[idx].offset != kSlotEmpty) {
+                idx = (idx + 1u) & mask;
+            }
+            nextSlots[idx] = Slot{s.hash, newOff, s.len, s.value};
+        }
+        slots.swap(nextSlots);
+        arena.swap(nextArena);
+        tombstones = 0u;
+    }
+
+    void* find(std::string_view key) const noexcept {
+        if (slots.empty() || count == 0u) return nullptr;
+        const uint32_t h = hashString32(key);
+        const uint32_t len = static_cast<uint32_t>(key.size());
+        const size_t mask = slots.size() - 1u;
+        size_t idx = h & mask;
+        for (;;) {
+            const Slot& s = slots[idx];
+            if (s.offset == kSlotEmpty) return nullptr;
+            if (s.offset != kSlotTombstone && s.hash == h && s.len == len &&
+                (len == 0u || std::memcmp(arena.data() + s.offset, key.data(), len) == 0)) {
+                return s.value;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    void insert(std::string_view key, void* value) {
+        if (slots.empty()) {
+            rehash(16u);
+        } else if ((count + tombstones + 1u) * 10u >= slots.size() * 7u) {
+            const size_t target = (count * 2u < slots.size()) ? slots.size() : (slots.size() * 2u);
+            rehash(target);
+        }
+
+        const uint32_t h = hashString32(key);
+        const uint32_t len = static_cast<uint32_t>(key.size());
+        const size_t mask = slots.size() - 1u;
+        size_t idx = h & mask;
+        size_t firstTomb = slots.size();
+
+        for (;;) {
+            Slot& s = slots[idx];
+            if (s.offset == kSlotEmpty) {
+                Slot& dst = (firstTomb < slots.size()) ? slots[firstTomb] : s;
+                if (dst.offset == kSlotTombstone) --tombstones;
+                const uint32_t off = static_cast<uint32_t>(arena.size());
+                if (len > 0u) {
+                    arena.insert(arena.end(), key.data(), key.data() + len);
+                }
+                dst = Slot{h, off, len, value};
+                ++count;
+                return;
+            }
+            if (s.offset == kSlotTombstone) {
+                if (firstTomb == slots.size()) firstTomb = idx;
+            } else if (s.hash == h && s.len == len &&
+                       (len == 0u || std::memcmp(arena.data() + s.offset, key.data(), len) == 0)) {
+                s.value = value;
+                return;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Zero-alloc flat open-addressed cache for Ref2System::loadTexture
+// ---------------------------------------------------------------------------
+struct Ref2TexCache {
+    struct Slot {
+        void*    ref2   = nullptr;
+        uint32_t hash   = 0u;
+        uint32_t offset = kSlotEmpty;
+        uint32_t len    = 0u;
+        uint32_t handle = 0u;
+    };
+
+    std::vector<Slot> slots;
+    std::vector<char> arena;
+    size_t count      = 0u;
+    size_t tombstones = 0u;
+
+    void resetAll() {
+        for (Slot& s : slots) {
+            s.ref2   = nullptr;
+            s.offset = kSlotEmpty;
+            s.handle = 0u;
+        }
+        arena.clear();
+        count = 0u;
+        tombstones = 0u;
+    }
+
+    void rehash(size_t newCap) {
+        newCap = nextPow2(newCap);
+        std::vector<Slot> nextSlots(newCap);
+        std::vector<char> nextArena;
+        nextArena.reserve(arena.size());
+        const size_t mask = newCap - 1u;
+
+        for (const Slot& s : slots) {
+            if (s.offset >= kSlotTombstone) continue;
+            const uint32_t newOff = static_cast<uint32_t>(nextArena.size());
+            nextArena.insert(nextArena.end(), arena.data() + s.offset, arena.data() + s.offset + s.len);
+            size_t idx = s.hash & mask;
+            while (nextSlots[idx].offset != kSlotEmpty) {
+                idx = (idx + 1u) & mask;
+            }
+            nextSlots[idx] = Slot{s.ref2, s.hash, newOff, s.len, s.handle};
+        }
+        slots.swap(nextSlots);
+        arena.swap(nextArena);
+        tombstones = 0u;
+    }
+
+    bool find(void* ref2, std::string_view lowerName, uint32_t& outHandle) const noexcept {
+        if (slots.empty() || count == 0u) return false;
+        const uint32_t h = hashTexKey32(ref2, lowerName);
+        const uint32_t len = static_cast<uint32_t>(lowerName.size());
+        const size_t mask = slots.size() - 1u;
+        size_t idx = h & mask;
+        for (;;) {
+            const Slot& s = slots[idx];
+            if (s.offset == kSlotEmpty) return false;
+            if (s.offset != kSlotTombstone && s.ref2 == ref2 && s.hash == h && s.len == len &&
+                (len == 0u || std::memcmp(arena.data() + s.offset, lowerName.data(), len) == 0)) {
+                outHandle = s.handle;
+                return true;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    void insert(void* ref2, std::string_view lowerName, uint32_t handle) {
+        if (slots.empty()) {
+            rehash(64u);
+        } else if ((count + tombstones + 1u) * 10u >= slots.size() * 7u) {
+            const size_t target = (count * 2u < slots.size()) ? slots.size() : (slots.size() * 2u);
+            rehash(target);
+        }
+
+        const uint32_t h = hashTexKey32(ref2, lowerName);
+        const uint32_t len = static_cast<uint32_t>(lowerName.size());
+        const size_t mask = slots.size() - 1u;
+        size_t idx = h & mask;
+        size_t firstTomb = slots.size();
+
+        for (;;) {
+            Slot& s = slots[idx];
+            if (s.offset == kSlotEmpty) {
+                Slot& dst = (firstTomb < slots.size()) ? slots[firstTomb] : s;
+                if (dst.offset == kSlotTombstone) --tombstones;
+                const uint32_t off = static_cast<uint32_t>(arena.size());
+                if (len > 0u) {
+                    arena.insert(arena.end(), lowerName.data(), lowerName.data() + len);
+                }
+                dst = Slot{ref2, h, off, len, handle};
+                ++count;
+                return;
+            }
+            if (s.offset == kSlotTombstone) {
+                if (firstTomb == slots.size()) firstTomb = idx;
+            } else if (s.ref2 == ref2 && s.hash == h && s.len == len &&
+                       (len == 0u || std::memcmp(arena.data() + s.offset, lowerName.data(), len) == 0)) {
+                s.handle = handle;
+                return;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    void eraseByHandle(void* ref2, uint32_t handle) noexcept {
+        if (slots.empty() || count == 0u) return;
+        for (Slot& s : slots) {
+            if (s.offset < kSlotTombstone && s.ref2 == ref2 && s.handle == handle) {
+                s.ref2   = nullptr;
+                s.offset = kSlotTombstone;
+                s.handle = 0u;
+                --count;
+                ++tombstones;
+            }
+        }
+        if (count == 0u) resetAll();
+    }
+
+    void eraseByRef2(void* ref2) noexcept {
+        if (slots.empty() || count == 0u) return;
+        for (Slot& s : slots) {
+            if (s.offset < kSlotTombstone && s.ref2 == ref2) {
+                s.ref2   = nullptr;
+                s.offset = kSlotTombstone;
+                s.handle = 0u;
+                --count;
+                ++tombstones;
+            }
+        }
+        if (count == 0u) resetAll();
+    }
+};
 
 struct NameTreeNode {
     void** vptr;
@@ -57,11 +323,6 @@ using FnVc71StrDtor = void(__thiscall*)(void* strObj);
 using FnSplitRender = void(__thiscall*)(void* self, void* a0, void* a1, void* a2, void* a3, void* ctx);
 using FnSplitUpdate = uint8_t(__thiscall*)(void* self, void* a0, void* a1, void* a2, float dt);
 
-struct ContainerIndex {
-    std::unordered_map<std::string, void*> objects;
-    bool dirty = false;
-};
-
 uintptr_t g_exeBase = 0;
 void* g_entryVptr = nullptr;
 FnOpNew g_fnOpNew = nullptr;
@@ -99,7 +360,7 @@ bool g_installed = false;
 bool g_l8Installed = false;
 bool g_hInstalled = false;
 std::unordered_map<void*, ContainerIndex> g_containers;
-std::unordered_map<void*, std::unordered_map<std::string, uint32_t>> g_texCache;
+Ref2TexCache g_texCache;
 
 uint64_t g_inserts = 0;
 uint64_t g_findHits = 0;
@@ -138,13 +399,13 @@ inline bool isNodeContainer(NameTreeNode* n) {
 }
 
 void rebuildIndex(NameTreeContainer* self, ContainerIndex& idx) {
-    idx.objects.clear();
+    idx.clear();
     idx.dirty = false;
     for (NameTreeNode* cur = self->m_children; cur; cur = cur->next) {
         void* obj = getNodeObject(cur);
         if (obj) {
             const char* nm = getObjectName(obj);
-            if (nm) idx.objects.emplace(std::string(nm), obj);
+            if (nm) idx.insert(std::string_view(nm), obj);
         }
     }
 }
@@ -198,7 +459,7 @@ PR_HOOK_ALIGN bool __fastcall hookInsert(NameTreeContainer* self, void* /*edx*/,
         self->m_children = reinterpret_cast<NameTreeNode*>(entry);
     }
 
-    idx.objects[std::string(name)] = obj;
+    idx.insert(std::string_view(name), obj);
     ++g_inserts;
     return true;
 }
@@ -207,10 +468,10 @@ void* searchChildren(NameTreeContainer* self, void* sys, const char* path) {
     const char* sep = findSep(path);
     if (!sep) {
         ContainerIndex& idx = getOrBuildIndex(self);
-        auto it = idx.objects.find(path);
-        if (it != idx.objects.end()) {
+        void* found = idx.find(std::string_view(path));
+        if (found) {
             ++g_findHits;
-            return it->second;
+            return found;
         }
         ++g_findMisses;
         return nullptr;
@@ -291,52 +552,48 @@ PR_HOOK_ALIGN void* __fastcall hookRootDtor(NameTreeContainer* self, void* /*edx
     return g_origRootDtor(reinterpret_cast<NameTreeNode*>(self), flags);
 }
 
-std::string toLowerKey(const char* s) {
-    std::string out;
-    if (!s) return out;
-    out.reserve(std::strlen(s));
-    for (; *s; ++s) {
-        unsigned char c = static_cast<unsigned char>(*s);
-        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
-        out.push_back(static_cast<char>(c));
-    }
-    return out;
-}
-
 PR_HOOK_ALIGN uint32_t __fastcall hookLoadTexture(void* self, void* /*edx*/, const char* name, bool menuPath) {
     if (name && *name) {
-        std::string key = toLowerKey(name);
-        auto& map = g_texCache[self];
-        auto it = map.find(key);
-        if (it != map.end()) {
-            ++g_texHits;
-            return it->second;
+        const size_t len = std::strlen(name);
+        char lowBuf[256];
+        std::string heapKey;
+        std::string_view keyView;
+        if (len <= sizeof(lowBuf)) {
+            for (size_t i = 0u; i < len; ++i) {
+                lowBuf[i] = static_cast<char>(toLowerAscii(static_cast<unsigned char>(name[i])));
+            }
+            keyView = std::string_view(lowBuf, len);
+        } else {
+            heapKey.resize(len);
+            for (size_t i = 0u; i < len; ++i) {
+                heapKey[i] = static_cast<char>(toLowerAscii(static_cast<unsigned char>(name[i])));
+            }
+            keyView = heapKey;
         }
-        uint32_t h = g_origLoadTex(self, name, menuPath);
+
+        uint32_t cached = 0u;
+        if (g_texCache.find(self, keyView, cached)) {
+            ++g_texHits;
+            return cached;
+        }
+        const uint32_t h = g_origLoadTex(self, name, menuPath);
         ++g_texMisses;
-        if (h != 0) map.emplace(std::move(key), h);
+        if (h != 0u) {
+            g_texCache.insert(self, keyView, h);
+        }
         return h;
     }
     return g_origLoadTex(self, name, menuPath);
 }
 
 PR_HOOK_ALIGN void __fastcall hookReleaseTexture(void* self, void* /*edx*/, uint32_t handle) {
-    auto sit = g_texCache.find(self);
-    if (sit != g_texCache.end()) {
-        for (auto it = sit->second.begin(); it != sit->second.end(); ) {
-            if (it->second == handle) {
-                it = sit->second.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
+    g_texCache.eraseByHandle(self, handle);
     g_origReleaseTex(self, handle);
 }
 
 PR_HOOK_ALIGN bool __fastcall hookRef2Close(void* self, void* /*edx*/) {
     g_cachedQuadDrawer = nullptr;
-    g_texCache.erase(self);
+    g_texCache.eraseByRef2(self);
     return g_origRef2Close(self);
 }
 
@@ -412,25 +669,6 @@ PR_HOOK_ALIGN uint8_t __cdecl fastGetHudBool() {
     }
     ++g_hudBoolSkip;
     return *(reinterpret_cast<const uint8_t*>(layer) + FieldOffset);
-}
-
-bool patchCall33(uintptr_t siteAddr, const uint8_t* expected, void* target) {
-    auto* site = reinterpret_cast<uint8_t*>(siteAddr);
-    if (!isReadable(site, 33)) return false;
-    if (std::memcmp(site, expected, 33) != 0) return false;
-
-    DWORD oldProt = 0;
-    if (!VirtualProtect(site, 33, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
-
-    site[0] = 0xE8;
-    int32_t rel = static_cast<int32_t>(
-        reinterpret_cast<intptr_t>(target) - static_cast<intptr_t>(siteAddr + 5));
-    std::memcpy(site + 1, &rel, sizeof(rel));
-    std::memset(site + 5, 0x90, 28);
-
-    VirtualProtect(site, 33, oldProt, &oldProt);
-    FlushInstructionCache(GetCurrentProcess(), site, 33);
-    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -643,14 +881,22 @@ bool installHudOptHooks(HMODULE exeMod, const Config& cfg, HudOptLogFn logFn) {
         };
 
         int h3Ok = 0;
-        if (patchCall33(g_exeBase + proffsets::exe::kPatch_HudMgr_BoolSite1, kH3Site1,
-                        reinterpret_cast<void*>(&fastGetHudBool<0x1B7>))) ++h3Ok;
-        if (patchCall33(g_exeBase + proffsets::exe::kPatch_HudMgr_BoolSite2, kH3Site2,
-                        reinterpret_cast<void*>(&fastGetHudBool<0x1B8>))) ++h3Ok;
-        if (patchCall33(g_exeBase + proffsets::exe::kPatch_HudMgr_BoolSite3, kH3Site3,
-                        reinterpret_cast<void*>(&fastGetHudBool<0x1C4>))) ++h3Ok;
-        if (patchCall33(g_exeBase + proffsets::exe::kPatch_HudMgr_BoolSite4, kH3Site4,
-                        reinterpret_cast<void*>(&fastGetHudBool<0x1C4>))) ++h3Ok;
+        if (patchBytesToCall(reinterpret_cast<uint8_t*>(g_exeBase + proffsets::exe::kPatch_HudMgr_BoolSite1),
+                             kH3Site1, sizeof(kH3Site1),
+                             reinterpret_cast<const void*>(&fastGetHudBool<0x1B7>),
+                             logFn, "HudMgr::boolSite1")) ++h3Ok;
+        if (patchBytesToCall(reinterpret_cast<uint8_t*>(g_exeBase + proffsets::exe::kPatch_HudMgr_BoolSite2),
+                             kH3Site2, sizeof(kH3Site2),
+                             reinterpret_cast<const void*>(&fastGetHudBool<0x1B8>),
+                             logFn, "HudMgr::boolSite2")) ++h3Ok;
+        if (patchBytesToCall(reinterpret_cast<uint8_t*>(g_exeBase + proffsets::exe::kPatch_HudMgr_BoolSite3),
+                             kH3Site3, sizeof(kH3Site3),
+                             reinterpret_cast<const void*>(&fastGetHudBool<0x1C4>),
+                             logFn, "HudMgr::boolSite3")) ++h3Ok;
+        if (patchBytesToCall(reinterpret_cast<uint8_t*>(g_exeBase + proffsets::exe::kPatch_HudMgr_BoolSite4),
+                             kH3Site4, sizeof(kH3Site4),
+                             reinterpret_cast<const void*>(&fastGetHudBool<0x1C4>),
+                             logFn, "HudMgr::boolSite4")) ++h3Ok;
 
         // H4: Iterative Bf2SplitNode/SplitNode walker + inline CullNode/ShowCond fast skip
         g_vtBf2Split = reinterpret_cast<void*>(g_exeBase + proffsets::exe::kVtable_Bf2SplitNode);

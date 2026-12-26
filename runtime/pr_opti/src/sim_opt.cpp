@@ -8,6 +8,7 @@
 #include <iterator>
 #include <vector>
 
+#include "frame_opt.h"
 #include "lifecycle.h"
 #include "pr_offsets.h"
 #include "pr_patch.h"
@@ -54,14 +55,6 @@ inline void copyMat4Sse(Mat4* dst, const Mat4* src) {
     _mm_storeu_ps(d + 4, r1);
     _mm_storeu_ps(d + 8, r2);
     _mm_storeu_ps(d + 12, r3);
-}
-
-bool patchVtableSlotRva(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
-                        void* replacement, void** outOrig, const char* label, SimOptLogFn logFn) {
-    return patchVtableSlot(reinterpret_cast<void**>(base + vtableRva),
-                           static_cast<size_t>(slotIdx),
-                           reinterpret_cast<uintptr_t>(base + expectedFnRva),
-                           replacement, outOrig, logFn, label);
 }
 
 // ---------------------------------------------------------------------------
@@ -127,13 +120,20 @@ struct EbMeta {
     uint8_t pad;
 };
 
+struct PendingMidAdd {
+    uint32_t id;
+    uint32_t seq;
+    void* obj;
+};
+
 void* g_trackedObjMgr = nullptr;
 std::vector<HotUpdateEntry> g_flatUpdate;
 std::vector<HotUpdateEntry> g_mergeUpdateBuf;
 std::vector<EbMeta> g_ebMeta;
 std::vector<EbMeta> g_compactMetaBuf;
 std::vector<uint32_t> g_nonEbIndices;
-std::vector<std::pair<uint32_t, void*>> g_pendingMidAdds;
+std::vector<PendingMidAdd> g_pendingMidAdds;
+uint32_t g_pendingMidAddSeq = 0;
 bool g_flatDirty = true;
 uint32_t g_flatLiveCount = 0;
 uint32_t g_flatTombstones = 0;
@@ -253,8 +253,12 @@ void rebuildFlatUpdate(void* objMgr) {
         g_nonEbIndices.reserve((mapSize / 4u) + 128u);
     }
 
-    RbNode* it = head->left;
-    while (it != head) {
+    const uint32_t maxIter = std::min<uint32_t>(
+        std::max<uint32_t>(mapSize * 2u + 64u, 4096u), 1048576u);
+    uint32_t guard = 0u;
+    RbNode* it = head ? head->left : nullptr;
+    while (it && it != head && guard < maxIter) {
+        ++guard;
         if (it->value) {
             const uint32_t idx = static_cast<uint32_t>(g_flatUpdate.size());
             HotUpdateEntry e = buildFlatEntry(it->key, it->value);
@@ -264,12 +268,16 @@ void rebuildFlatUpdate(void* objMgr) {
             g_flatUpdate.push_back(e);
         }
         if (!it->isnil) {
-            if (!it->right->isnil) {
+            if (it->right && !it->right->isnil) {
                 it = it->right;
-                while (!it->left->isnil) it = it->left;
+                while (it->left && !it->left->isnil && guard < maxIter) {
+                    ++guard;
+                    it = it->left;
+                }
             } else {
                 RbNode* par = it->parent;
-                while (!par->isnil && it == par->right) {
+                while (par && !par->isnil && it == par->right && guard < maxIter) {
+                    ++guard;
                     it = par;
                     par = it->parent;
                 }
@@ -282,6 +290,7 @@ void rebuildFlatUpdate(void* objMgr) {
     g_flatLiveCount = static_cast<uint32_t>(g_flatUpdate.size());
     g_flatTombstones = 0;
     g_pendingMidAdds.clear();
+    g_pendingMidAddSeq = 0;
     g_flatDirty = false;
     ++g_statUpdRebuilds;
 }
@@ -445,7 +454,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookAddObjectToUpdate(void* objMgr,
 
     if (inLoop) {
         // Defer mid-update smaller-ID insert until end of tick (avoids full 2,300-node RB-tree rebuild!)
-        g_pendingMidAdds.emplace_back(id, obj);
+        g_pendingMidAdds.push_back(PendingMidAdd{id, g_pendingMidAddSeq++, obj});
         return;
     }
 
@@ -456,7 +465,7 @@ inline void erasePendingMidAdd(uint32_t id) {
     if (g_pendingMidAdds.empty()) return;
     g_pendingMidAdds.erase(
         std::remove_if(g_pendingMidAdds.begin(), g_pendingMidAdds.end(),
-                       [id](const std::pair<uint32_t, void*>& pa) { return pa.first == id; }),
+                       [id](const PendingMidAdd& pa) { return pa.id == id; }),
         g_pendingMidAdds.end());
 }
 
@@ -484,6 +493,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookDeleteAllRegisteredObjects(void
     g_ebMeta.clear();
     g_nonEbIndices.clear();
     g_pendingMidAdds.clear();
+    g_pendingMidAddSeq = 0;
     g_flatLiveCount = 0;
     g_flatTombstones = 0;
     g_flatDirty = true;
@@ -649,19 +659,19 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
     if (!g_pendingMidAdds.empty()) {
         if (!g_flatDirty) {
             if (g_pendingMidAdds.size() == 1u) {
-                insertSortedFlatEntry(g_pendingMidAdds[0].first, g_pendingMidAdds[0].second);
+                insertSortedFlatEntry(g_pendingMidAdds[0].id, g_pendingMidAdds[0].obj);
             } else {
-                // Batch-sort & merge in O(N + M) with a single rebuildNonEbIndices().
-                std::stable_sort(g_pendingMidAdds.begin(), g_pendingMidAdds.end(),
-                                 [](const std::pair<uint32_t, void*>& a,
-                                    const std::pair<uint32_t, void*>& b) {
-                                     return a.first < b.first;
-                                 });
+                // Batch-sort & merge in O(N + M) with zero temp heap allocation (seq preserves last-write-wins).
+                std::sort(g_pendingMidAdds.begin(), g_pendingMidAdds.end(),
+                          [](const PendingMidAdd& a, const PendingMidAdd& b) {
+                              if (a.id != b.id) return a.id < b.id;
+                              return a.seq < b.seq;
+                          });
                 // Deduplicate keeping latest obj per ID.
                 size_t uniq = 0;
                 for (size_t i = 0; i < g_pendingMidAdds.size(); ++i) {
-                    if (uniq > 0 && g_pendingMidAdds[uniq - 1].first == g_pendingMidAdds[i].first) {
-                        g_pendingMidAdds[uniq - 1].second = g_pendingMidAdds[i].second;
+                    if (uniq > 0 && g_pendingMidAdds[uniq - 1].id == g_pendingMidAdds[i].id) {
+                        g_pendingMidAdds[uniq - 1].obj = g_pendingMidAdds[i].obj;
                     } else {
                         g_pendingMidAdds[uniq++] = g_pendingMidAdds[i];
                     }
@@ -677,7 +687,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
                 const size_t fn = g_flatUpdate.size();
                 while (fi < fn && pi < uniq) {
                     const uint32_t fid = g_flatUpdate[fi].id;
-                    const uint32_t pid = g_pendingMidAdds[pi].first;
+                    const uint32_t pid = g_pendingMidAdds[pi].id;
                     if (fid < pid) {
                         g_mergeUpdateBuf.push_back(g_flatUpdate[fi++]);
                     } else if (fid == pid) {
@@ -686,12 +696,12 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
                             ++g_flatLiveCount;
                             if (g_flatTombstones > 0) --g_flatTombstones;
                         }
-                        g_mergeUpdateBuf.push_back(buildFlatEntry(pid, g_pendingMidAdds[pi].second, reuseMetaIdx));
+                        g_mergeUpdateBuf.push_back(buildFlatEntry(pid, g_pendingMidAdds[pi].obj, reuseMetaIdx));
                         ++g_statUpdIncAdd;
                         ++fi;
                         ++pi;
                     } else {
-                        g_mergeUpdateBuf.push_back(buildFlatEntry(pid, g_pendingMidAdds[pi].second));
+                        g_mergeUpdateBuf.push_back(buildFlatEntry(pid, g_pendingMidAdds[pi].obj));
                         ++g_flatLiveCount;
                         ++g_statUpdIncAdd;
                         ++pi;
@@ -699,7 +709,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
                 }
                 while (fi < fn) g_mergeUpdateBuf.push_back(g_flatUpdate[fi++]);
                 while (pi < uniq) {
-                    g_mergeUpdateBuf.push_back(buildFlatEntry(g_pendingMidAdds[pi].first, g_pendingMidAdds[pi].second));
+                    g_mergeUpdateBuf.push_back(buildFlatEntry(g_pendingMidAdds[pi].id, g_pendingMidAdds[pi].obj));
                     ++g_flatLiveCount;
                     ++g_statUpdIncAdd;
                     ++pi;
@@ -709,6 +719,7 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, flo
             }
         }
         g_pendingMidAdds.clear();
+        g_pendingMidAddSeq = 0;
     }
     void** remFirst = *reinterpret_cast<void***>(om + 0x38);
     void** remLast  = *reinterpret_cast<void***>(om + 0x3C);
@@ -909,12 +920,7 @@ uint32_t* g_cidFreeCamPtr = nullptr;
 uint32_t* g_cidRotBundlePtr = nullptr;
 uint32_t* g_iidIObjectPtr = nullptr;
 
-// Direct-mapped 256-entry cache for template -> (classId, isRotationalBundle)
-struct TmplRotCacheEntry {
-    void* tmpl = nullptr;
-    uint32_t classId = 0;
-    uint8_t isRotBundle = 0;
-};
+// Direct-mapped 256-entry cache reusing TmplRotCacheEntry from frame_opt.h.
 TmplRotCacheEntry g_rotCache[256]{};
 
 uint64_t g_statFiUpdates = 0;
@@ -925,21 +931,6 @@ int64_t  g_ticksFiTotal = 0;
 // Default false: pr_opti stays 100% vanilla retail unless pr_qol explicitly opts in
 // via PrOpti_SetFrameInterpGuards(1) when fix_frame_interp_guards = 1.
 std::atomic<bool> g_simFrameInterpGuards{false};
-
-inline const TmplRotCacheEntry& lookupTmplRot(void* tmpl) {
-    const uint32_t idx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tmpl)) >> 4) & 255u;
-    TmplRotCacheEntry& slot = g_rotCache[idx];
-    if (slot.tmpl != tmpl) {
-        using FnGetU32 = uint32_t (__attribute__((thiscall)) *)(void*);
-        using FnQueryImpl = void* (__attribute__((thiscall)) *)(void*, uint32_t);
-        void** tVt = vtblOf(tmpl);
-        slot.tmpl = tmpl;
-        slot.classId = reinterpret_cast<FnGetU32>(tVt[0x10 / 4])(tmpl);
-        const uint32_t rotCid = g_cidRotBundlePtr ? *g_cidRotBundlePtr : 0;
-        slot.isRotBundle = (reinterpret_cast<FnQueryImpl>(tVt[0x4C / 4])(tmpl, rotCid) != nullptr) ? 1 : 0;
-    }
-    return slot;
-}
 
 inline Mat4* ensureInterpMat(uint8_t* objBytes) {
     Mat4* dst = *reinterpret_cast<Mat4**>(objBytes + 0x08);
@@ -954,15 +945,10 @@ inline Mat4* ensureInterpMat(uint8_t* objBytes) {
     return dst;
 }
 
-void snapshotObjectFast(void* object) {
+void snapshotObjectFast(void* object, uint32_t cidCam, uint32_t cidFreeCam,
+                        uint32_t cidRotBundle, uint32_t cidSoldier) {
     using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
     using FnGetMat = const Mat4* (__attribute__((thiscall)) *)(void*);
-
-    const uint32_t cidCam = g_cidCamPtr ? *g_cidCamPtr : 0;
-    const uint32_t cidFreeCam = g_cidFreeCamPtr ? *g_cidFreeCamPtr : 0;
-    const uint32_t cidSoldier = g_simFrameInterpGuards.load(std::memory_order_relaxed)
-        ? (g_cidSoldierPtr ? *g_cidSoldierPtr : 0)
-        : 0;
 
     for (void* cur = object; cur != nullptr; ) {
         ++g_statFiNodes;
@@ -975,7 +961,7 @@ void snapshotObjectFast(void* object) {
 
         if (!child && !sibling && !geom) {
             if (tmpl) {
-                const auto& tc = lookupTmplRot(tmpl);
+                const auto& tc = lookupTmplRotCached(g_rotCache, tmpl, cidRotBundle);
                 if (tc.classId != cidCam && tc.classId != cidFreeCam) {
                     return; // matches retail early return
                 }
@@ -987,7 +973,7 @@ void snapshotObjectFast(void* object) {
         void* parent = *reinterpret_cast<void* const*>(ob + 0x28);
         if (parent) {
             if (tmpl) {
-                const auto& tc = lookupTmplRot(tmpl);
+                const auto& tc = lookupTmplRotCached(g_rotCache, tmpl, cidRotBundle);
                 const bool isParentSoldier = (cidSoldier != 0 && tc.classId == cidSoldier);
                 if (tc.isRotBundle || isParentSoldier) {
                     if (Mat4* dst = ensureInterpMat(ob)) {
@@ -1007,7 +993,7 @@ void snapshotObjectFast(void* object) {
         }
 
         if (child) {
-            snapshotObjectFast(child);
+            snapshotObjectFast(child, cidCam, cidFreeCam, cidRotBundle, cidSoldier);
         }
         cur = sibling;
     }
@@ -1038,9 +1024,15 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRa
     using FnGetFromGrid = void (__attribute__((thiscall)) *)(void*, void*, void*, void*, uint8_t, float, float);
     reinterpret_cast<FnGetFromGrid>(vtblOf(objMgr)[0x40 / 4])(objMgr, frustum, &self->objects, &pred, 1u, 0.0f, 0.0f);
 
+    const uint32_t cidCam = g_cidCamPtr ? *g_cidCamPtr : 0u;
+    const uint32_t cidFreeCam = g_cidFreeCamPtr ? *g_cidFreeCamPtr : 0u;
+    const uint32_t cidRotBundle = g_cidRotBundlePtr ? *g_cidRotBundlePtr : 0u;
+    const bool useInterpGuards = g_simFrameInterpGuards.load(std::memory_order_relaxed);
+    const uint32_t cidSoldier = (useInterpGuards && g_cidSoldierPtr) ? *g_cidSoldierPtr : 0u;
+
     for (void** it = self->objects.first; it != self->objects.last; ++it) {
         if (*it != localVehicleRoot) {
-            snapshotObjectFast(*it);
+            snapshotObjectFast(*it, cidCam, cidFreeCam, cidRotBundle, cidSoldier);
         }
     }
 
@@ -1048,7 +1040,6 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRa
         bool isFreeCam = false;
         if (localVeh) {
             void* tmpl = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(localVeh) + 0x14);
-            const uint32_t cidFreeCam = g_cidFreeCamPtr ? *g_cidFreeCamPtr : 0;
             if (tmpl && reinterpret_cast<FnGetU32>(vtblOf(tmpl)[0x10 / 4])(tmpl) == cidFreeCam) {
                 isFreeCam = true;
             }
@@ -1059,10 +1050,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRa
                 using FnQI = void* (__attribute__((thiscall)) *)(void*, uint32_t);
                 const uint32_t iidObj = g_iidIObjectPtr ? *g_iidIObjectPtr : 0;
                 void* camObj = reinterpret_cast<FnQI>(vtblOf(cam)[0x0C / 4])(cam, iidObj);
-                if (camObj) snapshotObjectFast(camObj);
+                if (camObj) snapshotObjectFast(camObj, cidCam, cidFreeCam, cidRotBundle, cidSoldier);
             }
         } else if (localVehicleRoot) {
-            snapshotObjectFast(localVehicleRoot);
+            snapshotObjectFast(localVehicleRoot, cidCam, cidFreeCam, cidRotBundle, cidSoldier);
         }
     }
 
@@ -1072,29 +1063,10 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRa
 
 bool installFrameInterpUpdateDetour(uint8_t* exeBase, SimOptLogFn logFn) {
     static const uint8_t kExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x04, 0x01, 0x00, 0x00};
-    uint8_t* site = exeBase + proffsets::exe::kFn_FrameInterpUpdate;
-    if (!isReadable(site, sizeof(kExpected))) {
-        if (logFn) logFn("sim_opt skip FrameInterp::update unreadable at %p", site);
-        return false;
-    }
-    if (std::memcmp(site, kExpected, sizeof(kExpected)) != 0) {
-        if (logFn) logFn("sim_opt skip FrameInterp::update prologue mismatch at %p", site);
-        return false;
-    }
-    DWORD oldProt = 0;
-    if (!VirtualProtect(site, 9, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
-    int32_t rel = static_cast<int32_t>(
-        reinterpret_cast<uintptr_t>(&hookFrameInterpUpdate) -
-        reinterpret_cast<uintptr_t>(site + 5));
-    site[0] = 0xE9;
-    std::memcpy(site + 1, &rel, 4);
-    site[5] = 0x90;
-    site[6] = 0x90;
-    site[7] = 0x90;
-    site[8] = 0x90;
-    VirtualProtect(site, 9, oldProt, &oldProt);
-    FlushInstructionCache(GetCurrentProcess(), site, 9);
-    return true;
+    return patchRel32Jump(exeBase + proffsets::exe::kFn_FrameInterpUpdate,
+                          kExpected, sizeof(kExpected),
+                          reinterpret_cast<const void*>(&hookFrameInterpUpdate),
+                          logFn, "FrameInterp::update");
 }
 
 } // namespace
@@ -1138,47 +1110,49 @@ bool installSimOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, SimO
 
     int omOk = 0;
     void* orig = nullptr;
-    if (patchVtableSlotRva(g_exeBase, kVtable_ObjectManager, kSlot_ObjMgr_AddToUpdate, kFn_ObjMgr_AddToUpdate,
-                           reinterpret_cast<void*>(&hookAddObjectToUpdate), &orig, "ObjMgr::addToUpdate", logFn)) {
+    void** vtObjMgr = reinterpret_cast<void**>(g_exeBase + kVtable_ObjectManager);
+    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_AddToUpdate, g_exeBase, kFn_ObjMgr_AddToUpdate,
+                           reinterpret_cast<const void*>(&hookAddObjectToUpdate), &orig, logFn, "ObjMgr::addToUpdate")) {
         g_origAddToUpdate = reinterpret_cast<FnObjMgrObjArg>(orig);
         ++omOk;
     }
-    if (patchVtableSlotRva(g_exeBase, kVtable_ObjectManager, kSlot_ObjMgr_RemFromUpdate, kFn_ObjMgr_RemFromUpdate,
-                           reinterpret_cast<void*>(&hookRemoveObjectFromUpdate), &orig, "ObjMgr::remFromUpdate", logFn)) {
+    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_RemFromUpdate, g_exeBase, kFn_ObjMgr_RemFromUpdate,
+                           reinterpret_cast<const void*>(&hookRemoveObjectFromUpdate), &orig, logFn, "ObjMgr::remFromUpdate")) {
         g_origRemFromUpdate = reinterpret_cast<FnObjMgrObjArg>(orig);
         ++omOk;
     }
-    if (patchVtableSlotRva(g_exeBase, kVtable_ObjectManager, kSlot_ObjMgr_Unregister, kFn_ObjMgr_Unregister,
-                           reinterpret_cast<void*>(&hookUnregisterObject), &orig, "ObjMgr::unregister", logFn)) {
+    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_Unregister, g_exeBase, kFn_ObjMgr_Unregister,
+                           reinterpret_cast<const void*>(&hookUnregisterObject), &orig, logFn, "ObjMgr::unregister")) {
         g_origUnregister = reinterpret_cast<FnObjMgrObjArg>(orig);
         ++omOk;
     }
-    if (patchVtableSlotRva(g_exeBase, kVtable_ObjectManager, kSlot_ObjMgr_DeleteAllReg, kFn_ObjMgr_DeleteAllReg,
-                           reinterpret_cast<void*>(&hookDeleteAllRegisteredObjects), &orig, "ObjMgr::deleteAllReg", logFn)) {
+    if (patchVtableSlotRva(vtObjMgr, kSlot_ObjMgr_DeleteAllReg, g_exeBase, kFn_ObjMgr_DeleteAllReg,
+                           reinterpret_cast<const void*>(&hookDeleteAllRegisteredObjects), &orig, logFn, "ObjMgr::deleteAllReg")) {
         g_origDeleteAllReg = reinterpret_cast<FnObjMgrVoid>(orig);
         ++omOk;
     }
     if (omOk == 4 &&
-        patchVtableSlotRva(g_exeBase, kVtable_ObjectManager, kSlot_ObjectMgr_UpdateObjects, kFn_ObjMgr_UpdateObjects,
-                           reinterpret_cast<void*>(&hookUpdateObjects), &orig, "ObjMgr::updateObjects", logFn)) {
+        patchVtableSlotRva(vtObjMgr, kSlot_ObjectMgr_UpdateObjects, g_exeBase, kFn_ObjMgr_UpdateObjects,
+                           reinterpret_cast<const void*>(&hookUpdateObjects), &orig, logFn, "ObjMgr::updateObjects")) {
         g_origUpdateObjects = reinterpret_cast<FnObjMgrUpdateObjects>(orig);
         ++omOk;
     }
 
     int pnOk = 0;
-    if (patchVtableSlotRva(g_exeBase, kVtable_PhysicsNodeMgr, kSlot_PhysNodeMgr_Add, kFn_PhysNodeMgr_Add,
-                           reinterpret_cast<void*>(&hookPhysAdd), &orig, "PhysNodeMgr::add", logFn)) {
+    void** vtPhysMgr = reinterpret_cast<void**>(g_exeBase + kVtable_PhysicsNodeMgr);
+    if (patchVtableSlotRva(vtPhysMgr, kSlot_PhysNodeMgr_Add, g_exeBase, kFn_PhysNodeMgr_Add,
+                           reinterpret_cast<const void*>(&hookPhysAdd), &orig, logFn, "PhysNodeMgr::add")) {
         g_origPhysAdd = reinterpret_cast<FnPhysNodeAddRem>(orig);
         ++pnOk;
     }
-    if (patchVtableSlotRva(g_exeBase, kVtable_PhysicsNodeMgr, kSlot_PhysNodeMgr_Remove, kFn_PhysNodeMgr_Remove,
-                           reinterpret_cast<void*>(&hookPhysRem), &orig, "PhysNodeMgr::remove", logFn)) {
+    if (patchVtableSlotRva(vtPhysMgr, kSlot_PhysNodeMgr_Remove, g_exeBase, kFn_PhysNodeMgr_Remove,
+                           reinterpret_cast<const void*>(&hookPhysRem), &orig, logFn, "PhysNodeMgr::remove")) {
         g_origPhysRem = reinterpret_cast<FnPhysNodeAddRem>(orig);
         ++pnOk;
     }
     if (pnOk == 2 &&
-        patchVtableSlotRva(g_exeBase, kVtable_PhysicsNodeMgr, kSlot_PhysicsNodeMgr_Update, kFn_PhysNodeMgr_Update,
-                           reinterpret_cast<void*>(&hookPhysUpdate), &orig, "PhysNodeMgr::update", logFn)) {
+        patchVtableSlotRva(vtPhysMgr, kSlot_PhysicsNodeMgr_Update, g_exeBase, kFn_PhysNodeMgr_Update,
+                           reinterpret_cast<const void*>(&hookPhysUpdate), &orig, logFn, "PhysNodeMgr::update")) {
         g_origPhysUpdate = reinterpret_cast<FnPhysNodeUpdate>(orig);
         ++pnOk;
     }

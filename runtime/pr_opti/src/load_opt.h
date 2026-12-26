@@ -3,10 +3,11 @@
 #include <windows.h>
 
 #include "config.h"
+#include "pr_patch.h"
 
 namespace propti {
 
-using LoadOptLogFn = void (*)(const char* fmt, ...);
+using LoadOptLogFn = LogFn;
 
 // Install load-time optimization hooks (L1 GameSpy, L2a/b/c shaders, L9 CPU probe, L10 FX cache, L11 UI tex)
 void installLoadOptHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg,

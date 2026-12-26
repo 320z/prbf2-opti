@@ -35,6 +35,42 @@ inline bool isReadable(const void* ptr, size_t len) noexcept {
     return offset < mbi.RegionSize && len <= (mbi.RegionSize - offset);
 }
 
+class ScopedProtect {
+public:
+    ScopedProtect(void* addr, size_t len, DWORD newProt = PAGE_EXECUTE_READWRITE) noexcept
+        : addr_(addr), len_(len) {
+        if (addr_ && len_ > 0u) {
+            ok_ = (VirtualProtect(addr_, len_, newProt, &oldProt_) != FALSE);
+        }
+    }
+    ~ScopedProtect() noexcept {
+        restore();
+    }
+    ScopedProtect(const ScopedProtect&) = delete;
+    ScopedProtect& operator=(const ScopedProtect&) = delete;
+
+    bool ok() const noexcept { return ok_; }
+    DWORD oldProtect() const noexcept { return oldProt_; }
+    void flushCode() const noexcept {
+        if (addr_ && len_ > 0u) {
+            FlushInstructionCache(GetCurrentProcess(), addr_, len_);
+        }
+    }
+    void restore() noexcept {
+        if (ok_ && addr_ && len_ > 0u) {
+            DWORD tmp = 0;
+            VirtualProtect(addr_, len_, oldProt_, &tmp);
+            ok_ = false;
+        }
+    }
+
+private:
+    void* addr_ = nullptr;
+    size_t len_ = 0u;
+    DWORD oldProt_ = 0u;
+    bool ok_ = false;
+};
+
 inline bool patchVtableSlotAt(void** slot, uintptr_t expectedTarget, const void* newTarget,
                               void** outOrig, LogFn logFn = nullptr, const char* label = nullptr) {
     const char* name = label ? label : "<unnamed>";
@@ -178,6 +214,127 @@ inline bool protectExecStubReadOnly(uint8_t* page, size_t pageSize = 4096u) {
     if (!page || pageSize == 0u) return false;
     DWORD oldProt = 0;
     return VirtualProtect(page, pageSize, PAGE_EXECUTE_READ, &oldProt) != FALSE;
+}
+
+inline bool patchBytes(uint8_t* site, const uint8_t* expected, const uint8_t* replacement,
+                       size_t len, LogFn logFn = nullptr, const char* label = nullptr) {
+    const char* name = label ? label : "<unnamed>";
+    if (!site || !replacement || len == 0u || !isReadable(site, len)) {
+        if (logFn) logFn("skip bytes %s: invalid site %p (len=%u)",
+                         name, site, static_cast<unsigned>(len));
+        return false;
+    }
+    if (expected && std::memcmp(site, expected, len) != 0) {
+        if (logFn) logFn("skip bytes %s: byte mismatch at %p", name, site);
+        return false;
+    }
+    ScopedProtect guard(site, len, PAGE_EXECUTE_READWRITE);
+    if (!guard.ok()) {
+        if (logFn) logFn("skip bytes %s: VirtualProtect failed at %p", name, site);
+        return false;
+    }
+    std::memcpy(site, replacement, len);
+    guard.flushCode();
+    return true;
+}
+
+inline bool patchRel32Jump(uint8_t* site, const uint8_t* expected, size_t len,
+                           const void* newTarget, LogFn logFn = nullptr,
+                           const char* label = nullptr) {
+    const char* name = label ? label : "<unnamed>";
+    if (!site || !newTarget || len < 5u || !isReadable(site, len)) {
+        if (logFn) logFn("skip jmp %s: invalid site %p (len=%u)",
+                         name, site, static_cast<unsigned>(len));
+        return false;
+    }
+    if (expected && std::memcmp(site, expected, len) != 0) {
+        if (logFn) logFn("skip jmp %s: byte mismatch at %p", name, site);
+        return false;
+    }
+    ScopedProtect guard(site, len, PAGE_EXECUTE_READWRITE);
+    if (!guard.ok()) {
+        if (logFn) logFn("skip jmp %s: VirtualProtect failed at %p", name, site);
+        return false;
+    }
+    site[0] = 0xE9;
+    const intptr_t diff = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(newTarget)) -
+                          static_cast<intptr_t>(reinterpret_cast<uintptr_t>(site + 5));
+    const int32_t newRel = static_cast<int32_t>(diff);
+    std::memcpy(site + 1, &newRel, sizeof(newRel));
+    for (size_t i = 5u; i < len; ++i) {
+        site[i] = 0x90;
+    }
+    guard.flushCode();
+    return true;
+}
+
+inline bool patchDetourWithTrampoline(uint8_t* site, const uint8_t* expected, size_t len,
+                                      const void* newTarget, void** outOrig,
+                                      uint8_t*& stubPage, size_t& stubUsed,
+                                      LogFn logFn = nullptr, const char* label = nullptr) {
+    const char* name = label ? label : "<unnamed>";
+    if (!site || !newTarget || len < 5u || !isReadable(site, len)) {
+        if (logFn) logFn("skip detour %s: invalid site %p (len=%u)",
+                         name, site, static_cast<unsigned>(len));
+        return false;
+    }
+    if (expected && std::memcmp(site, expected, len) != 0) {
+        if (logFn) logFn("skip detour %s: prologue mismatch at %p", name, site);
+        return false;
+    }
+    const size_t trampSize = len + 5u;
+    uint8_t* tramp = allocExecStub(stubPage, stubUsed, trampSize);
+    if (!tramp) {
+        if (logFn) logFn("skip detour %s: stub alloc failed (size=%u)",
+                         name, static_cast<unsigned>(trampSize));
+        return false;
+    }
+    std::memcpy(tramp, expected ? expected : site, len);
+    tramp[len] = 0xE9;
+    const intptr_t backDiff = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(site + len)) -
+                              static_cast<intptr_t>(reinterpret_cast<uintptr_t>(tramp + trampSize));
+    const int32_t backRel = static_cast<int32_t>(backDiff);
+    std::memcpy(tramp + len + 1u, &backRel, sizeof(backRel));
+    FlushInstructionCache(GetCurrentProcess(), tramp, trampSize);
+
+    ScopedProtect guard(site, len, PAGE_EXECUTE_READWRITE);
+    if (!guard.ok()) {
+        if (logFn) logFn("skip detour %s: VirtualProtect failed at %p", name, site);
+        return false;
+    }
+    if (outOrig) *outOrig = tramp;
+    site[0] = 0xE9;
+    const intptr_t hookDiff = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(newTarget)) -
+                              static_cast<intptr_t>(reinterpret_cast<uintptr_t>(site + 5));
+    const int32_t hookRel = static_cast<int32_t>(hookDiff);
+    std::memcpy(site + 1, &hookRel, sizeof(hookRel));
+    for (size_t i = 5u; i < len; ++i) {
+        site[i] = 0x90;
+    }
+    guard.flushCode();
+    return true;
+}
+
+inline bool patchVtableSlotRva(void** vtbl, size_t slotIdx, uint8_t* base, uintptr_t expectedRva,
+                               const void* newTarget, void** outOrig,
+                               LogFn logFn = nullptr, const char* label = nullptr) {
+    const uintptr_t expectedTarget = (expectedRva != 0u && base)
+        ? reinterpret_cast<uintptr_t>(base + expectedRva)
+        : 0u;
+    return patchVtableSlot(vtbl, slotIdx, expectedTarget, newTarget, outOrig, logFn, label);
+}
+
+inline bool patchRel32CallRva(uint8_t* base, uintptr_t callSiteRva, uintptr_t expectedTargetRva,
+                              const void* newTarget, void** outOrig = nullptr,
+                              LogFn logFn = nullptr, const char* label = nullptr) {
+    if (!base) {
+        if (logFn) logFn("skip call %s: null module base", label ? label : "<unnamed>");
+        return false;
+    }
+    const uintptr_t expectedTarget = (expectedTargetRva != 0u)
+        ? reinterpret_cast<uintptr_t>(base + expectedTargetRva)
+        : 0u;
+    return patchRel32Call(base + callSiteRva, expectedTarget, newTarget, outOrig, logFn, label);
 }
 
 } // namespace propti

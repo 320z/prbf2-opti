@@ -5,7 +5,7 @@ Client-side 32-bit Windows DLLs for unmodified retail **Project Reality: BF2 v1.
 All hooks are **100% client-side** (CPU, rendering, load-time, input, and verified bugfixes) with zero map, physics, collision, or netcode changes — keeping full compatibility with retail PR multiplayer servers. Every patch verifies expected retail prologue bytes before modifying code and cleanly stands down on mismatched binaries.
 
 ## Layout
-- **`common/`** — ABI-agnostic C++17 primitives (`thread_pool`, `frame_arena`, `config`) shared between retail hooks and future OpenBF2 ports.
+- **`common/`** — ABI-agnostic C++17 primitives (`thread_pool`, `timing`, `diag`, `config`) shared between retail hooks and future OpenBF2 ports.
 - **`memory_dll/`** — Drop-in thread-safe `Memory.dll` replacement eliminating Refractor 2's main-thread-only `ChunkPools` cross-thread free abort (prerequisite for Tier 2 multithreading).
 - **`loader/`** — Minimal zero-overhead `d3d9.dll` loader shim that forwards Direct3D9 calls (or chains `d3d9_chain.dll` for DXVK/ReShade) and auto-loads sibling `pr_opti.dll` and `pr_qol.dll`.
 - **`pr_opti/`** — Retail `pr_opti.dll` (`v1.2.1`) implementing Tier 1 algorithmic fixes, direct D3D9 `RaShader` binding & constant coalescing, Tier 2 lock-free hybrid-spin worker-thread culling/enqueue/OverGrowth/overlap, Wave 3–8 frametime, terrain/HUD, & zero-rebuild `sim_opt` passes, and `L1`–`L8` load-time optimizations, plus shared retail RVAs (`include/pr_offsets.h`). See [docs/architecture/runtime_cpu_optimization.md](../docs/architecture/runtime_cpu_optimization.md) and [docs/architecture/load_time_optimization.md](../docs/architecture/load_time_optimization.md).

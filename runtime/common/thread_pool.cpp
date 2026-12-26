@@ -96,20 +96,13 @@ void ThreadPool::Impl::runWorker(uint32_t workerIdx) {
     for (;;) {
         uint32_t curGen = dispatch.jobGen.load(std::memory_order_acquire);
         if (curGen == seenGen && !dispatch.stopFlag.load(std::memory_order_acquire)) {
-            const uint64_t start = useTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
             const uint64_t limit = useTsc ? tscWorkerSpin : static_cast<uint64_t>(workerSpinTicks);
-            for (;;) {
-                for (int p = 0; p < 128; ++p) {
-                    _mm_pause();
-                    if ((p & 31) == 31) {
-                        curGen = dispatch.jobGen.load(std::memory_order_acquire);
-                        if (curGen != seenGen) break;
-                    }
-                }
-                if (curGen != seenGen) break;
-                const uint64_t now = useTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
-                if ((now - start) >= limit) break;
-            }
+            spinWaitUntil(
+                [&]() noexcept {
+                    curGen = dispatch.jobGen.load(std::memory_order_acquire);
+                    return curGen != seenGen;
+                },
+                useTsc, limit, 128, 31);
         }
         if (curGen == seenGen && !dispatch.stopFlag.load(std::memory_order_acquire)) {
             AcquireSRWLockExclusive(&work.workLock);
@@ -250,18 +243,13 @@ void ThreadPool::parallelFor(uint32_t count, uint32_t minGrain, SliceFn fn, void
     impl_->drainSlices(0);
 
     if (impl_->done.remainingWorkers.load(std::memory_order_acquire) > 0) {
-        const uint64_t start = impl_->useTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
         const uint64_t limit = impl_->useTsc ? impl_->tscMainSpin : static_cast<uint64_t>(impl_->mainSpinTicks);
-        while (impl_->done.remainingWorkers.load(std::memory_order_acquire) > 0) {
-            for (int p = 0; p < 64; ++p) {
-                _mm_pause();
-                if ((p & 15) == 15 && impl_->done.remainingWorkers.load(std::memory_order_acquire) == 0) break;
-            }
-            if (impl_->done.remainingWorkers.load(std::memory_order_acquire) == 0) break;
-            const uint64_t now = impl_->useTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
-            if ((now - start) >= limit) break;
-        }
-        if (impl_->done.remainingWorkers.load(std::memory_order_acquire) > 0) {
+        const bool finished = spinWaitUntil(
+            [&]() noexcept {
+                return impl_->done.remainingWorkers.load(std::memory_order_acquire) == 0;
+            },
+            impl_->useTsc, limit);
+        if (!finished) {
             AcquireSRWLockExclusive(&impl_->done.doneLock);
             impl_->done.mainWaiting.store(true, std::memory_order_seq_cst);
             while (impl_->done.remainingWorkers.load(std::memory_order_seq_cst) > 0) {

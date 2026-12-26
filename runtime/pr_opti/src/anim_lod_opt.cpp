@@ -1,0 +1,466 @@
+#include "frame_internal.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <iterator>
+#include <vector>
+
+#include "object_drawer_opt.h"
+#include "pr_offsets.h"
+#include "timing.h"
+
+namespace propti::frame {
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// 6. Wave 3C: Distance & visibility-adaptive Soldier::updateAnimationSystems
+// ---------------------------------------------------------------------------
+// ObjectMgr::frameUpdates spends ~0.25 ms/f running Soldier::updateAnimationSystems
+// at full framerate (140+ Hz) on all ~103 soldiers across the map, including ~80
+// off-screen / distant remote soldiers whose .baf animations are authored at 24 FPS.
+// Gameplay cooldown timers in Soldier::handleFrameUpdate (0x005A65BB+) remain untouched.
+
+using FnSoldierUpdAnim = void (__attribute__((thiscall)) *)(void*, float);
+FnSoldierUpdAnim g_origSoldierUpdAnim = nullptr;
+void** g_exePlayerMgrPtr = nullptr;
+
+struct SoldierFrameAnimSlot {
+    void* soldier = nullptr;
+    uint32_t lastFrame = 0;
+    uint32_t seenFrame = 0;
+    float accumDt = 0.0f;
+};
+constexpr uint32_t kSoldierFrameAnimSets = 256u;
+constexpr uint32_t kSoldierFrameAnimWays = 4u;
+SoldierFrameAnimSlot g_soldierFrameAnimCache[kSoldierFrameAnimSets * kSoldierFrameAnimWays];
+
+uint32_t g_soldFrameAnimCachedVisFrame = 0xFFFFFFFFu;
+void* g_soldFrameAnimLocalSoldier = nullptr;
+float g_soldFrameAnimCamX = 0.0f;
+float g_soldFrameAnimCamY = 0.0f;
+float g_soldFrameAnimCamZ = 0.0f;
+
+uint64_t g_statSoldAnimRun = 0;
+uint64_t g_statSoldAnimSkip = 0;
+uint64_t g_statSoldAnimRagSkip = 0;
+
+inline SoldierFrameAnimSlot& lookupSoldierFrameAnimSlot(void* obj, uint32_t frame) {
+    const uint32_t setIdx = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(obj) * 2654435761u) >> 24) & (kSoldierFrameAnimSets - 1u);
+    SoldierFrameAnimSlot* base = &g_soldierFrameAnimCache[setIdx * kSoldierFrameAnimWays];
+    uint32_t victim = 0u;
+    uint32_t oldestAge = 0u;
+    for (uint32_t w = 0u; w < kSoldierFrameAnimWays; ++w) {
+        if (base[w].soldier == obj) return base[w];
+        if (base[w].soldier == nullptr) {
+            victim = w;
+            oldestAge = 0xFFFFFFFFu;
+        } else if (oldestAge != 0xFFFFFFFFu) {
+            const uint32_t age = frame - base[w].seenFrame;
+            if (age >= oldestAge) {
+                oldestAge = age;
+                victim = w;
+            }
+        }
+    }
+    return base[victim];
+}
+
+// ---------------------------------------------------------------------------
+// 7. Wave 4A: Zero-alloc RagDollTemplate::updateInstances + distance throttle
+// ---------------------------------------------------------------------------
+// Retail 0x007EB560 allocates a std::map<float, RagDoll*> on the heap every
+// frame, runs 2x sqrtf per ragdoll, and updates all ~30 client cosmetic corpses
+// (including off-screen/distant sleeping & settling bodies) at full rate.
+
+struct VC71RagNode {
+    VC71RagNode* left;    // +0x00
+    VC71RagNode* parent;  // +0x04
+    VC71RagNode* right;   // +0x08
+    uint8_t* rag;         // +0x0C
+    uint8_t val;          // +0x10
+    uint8_t pad11[3];     // +0x11
+    uint8_t color;        // +0x14
+    uint8_t isNil;        // +0x15
+    uint8_t pad16[2];     // +0x16
+};
+static_assert(offsetof(VC71RagNode, rag) == 0x0C, "VC71RagNode::rag offset");
+static_assert(offsetof(VC71RagNode, isNil) == 0x15, "VC71RagNode::isNil offset");
+
+struct RagSortEntry {
+    float key;
+    float distSq;
+    float dotRaw;
+    uint8_t* rag;
+};
+
+struct RagThrottleSlot {
+    uint8_t* rag = nullptr;
+    uint32_t lastFrame = 0;
+    uint32_t seenFrame = 0;
+    float accumDt = 0.0f;
+};
+constexpr uint32_t kRagThrottleSets = 256u;
+constexpr uint32_t kRagThrottleWays = 4u;
+RagThrottleSlot g_ragThrottleCache[kRagThrottleSets * kRagThrottleWays];
+
+inline RagThrottleSlot& lookupRagThrottleSlot(uint8_t* rag, uint32_t frame) {
+    const uint32_t setIdx = ((static_cast<uint32_t>(reinterpret_cast<uintptr_t>(rag) >> 4) * 2654435761u) >> 24) & (kRagThrottleSets - 1u);
+    RagThrottleSlot* base = &g_ragThrottleCache[setIdx * kRagThrottleWays];
+    uint32_t victim = 0u;
+    uint32_t oldestAge = 0u;
+    for (uint32_t w = 0u; w < kRagThrottleWays; ++w) {
+        if (base[w].rag == rag) return base[w];
+        if (base[w].rag == nullptr) {
+            victim = w;
+            oldestAge = 0xFFFFFFFFu;
+        } else if (oldestAge != 0xFFFFFFFFu) {
+            const uint32_t age = frame - base[w].seenFrame;
+            if (age >= oldestAge) {
+                oldestAge = age;
+                victim = w;
+            }
+        }
+    }
+    return base[victim];
+}
+
+using FnRagDollUpdate    = const Vec3& (__attribute__((thiscall)) *)(void*, float);
+using FnRagDollApplySkel = void (__attribute__((thiscall)) *)(void*);
+
+FnRagDollUpdate    g_fnRagDollUpdate = nullptr;
+FnRagDollApplySkel g_fnRagDollApplySkel = nullptr;
+float**            g_ragClientMaxMsPtr = nullptr;
+float**            g_ragDtPtr = nullptr;
+std::vector<RagSortEntry> g_ragSortBuf;
+uint32_t g_ragFrameCounter = 0;
+
+uint64_t g_statRagCalls = 0;
+uint64_t g_statRagRunAwake = 0;
+uint64_t g_statRagRunSleep = 0;
+uint64_t g_statRagSkipAwake = 0;
+uint64_t g_statRagSkipSleep = 0;
+
+} // namespace
+
+void initAnimLodOpt(uint8_t* exeBase) {
+    g_origSoldierUpdAnim = reinterpret_cast<FnSoldierUpdAnim>(exeBase + proffsets::exe::kFn_Soldier_UpdAnimSystems);
+    g_exePlayerMgrPtr    = reinterpret_cast<void**>(exeBase + proffsets::exe::kGlobal_PlayerManager);
+
+    g_fnRagDollUpdate    = reinterpret_cast<FnRagDollUpdate>(exeBase + proffsets::exe::kFn_RagDoll_Update);
+    g_fnRagDollApplySkel = reinterpret_cast<FnRagDollApplySkel>(exeBase + proffsets::exe::kFn_RagDoll_ApplyOnSkeleton);
+    g_ragClientMaxMsPtr  = reinterpret_cast<float**>(exeBase + proffsets::exe::kGlobal_RagDollClientMaxMs);
+    g_ragDtPtr           = reinterpret_cast<float**>(exeBase + proffsets::exe::kGlobal_RagDollDt);
+    g_ragSortBuf.reserve(64);
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoldierUpdateAnimSystems(void* soldier, float dt) {
+    const auto* sb = static_cast<const uint8_t*>(soldier);
+    // Dead ragdoll: retail updateAnimationSystems starts with `if (m_ragDoll) return;`.
+    if (*reinterpret_cast<void* const*>(sb + 0x254) != nullptr) {
+        ++g_statSoldAnimRagSkip;
+        return;
+    }
+
+    // Never throttle 1P mode (characterMode != 1).
+    if (*reinterpret_cast<const uint32_t*>(sb + 0x2B8) != 1u) {
+        ++g_statSoldAnimRun;
+        g_origSoldierUpdAnim(soldier, dt);
+        return;
+    }
+
+    float camX = 0.0f, camY = 0.0f, camZ = 0.0f;
+    uint32_t visFrame = 0u;
+    objectDrawerGetLastCamera(camX, camY, camZ, visFrame);
+    if (visFrame == 0u) {
+        ++g_statSoldAnimRun;
+        g_origSoldierUpdAnim(soldier, dt);
+        return;
+    }
+
+    if (visFrame != g_soldFrameAnimCachedVisFrame) {
+        g_soldFrameAnimCachedVisFrame = visFrame;
+        g_soldFrameAnimCamX = camX;
+        g_soldFrameAnimCamY = camY;
+        g_soldFrameAnimCamZ = camZ;
+        void* localObj = nullptr;
+        void* pm = g_exePlayerMgrPtr ? *g_exePlayerMgrPtr : nullptr;
+        if (pm) {
+            using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
+            void* lp = reinterpret_cast<FnGetPtr>(vtblOf(pm)[0x30 / 4])(pm);
+            if (lp) {
+                localObj = reinterpret_cast<FnGetPtr>(vtblOf(lp)[0x44 / 4])(lp);
+            }
+        }
+        g_soldFrameAnimLocalSoldier = localObj;
+    }
+
+    // Never throttle the local player's own soldier.
+    if (soldier == g_soldFrameAnimLocalSoldier) {
+        ++g_statSoldAnimRun;
+        g_origSoldierUpdAnim(soldier, dt);
+        return;
+    }
+
+    // Read world position without triggering dirty-flag work if clean.
+    const uint32_t flags = *reinterpret_cast<const uint32_t*>(sb + 0x04);
+    float sx, sy, sz;
+    if ((flags & 0x00080000u) == 0u) {
+        sx = *reinterpret_cast<const float*>(sb + 0xB8);
+        sy = *reinterpret_cast<const float*>(sb + 0xBC);
+        sz = *reinterpret_cast<const float*>(sb + 0xC0);
+    } else {
+        using FnGetPos = const Vec3& (__attribute__((thiscall)) *)(void*);
+        const Vec3& p = reinterpret_cast<FnGetPos>(vtblOf(soldier)[0x68 / 4])(soldier);
+        sx = p.x; sy = p.y; sz = p.z;
+    }
+
+    const float dx = sx - g_soldFrameAnimCamX;
+    const float dy = sy - g_soldFrameAnimCamY;
+    const float dz = sz - g_soldFrameAnimCamZ;
+    const float distSq = dx * dx + dy * dy + dz * dz;
+
+    const bool vis = objectDrawerWasSoldierVisibleRecently(soldier);
+    uint32_t stride;
+    if (vis) {
+        if (distSq < (45.0f * 45.0f)) stride = 1u;
+        else if (distSq < (90.0f * 90.0f)) stride = 2u;
+        else if (distSq < (150.0f * 150.0f)) stride = 3u;
+        else stride = 4u;
+    } else {
+        stride = (distSq < (25.0f * 25.0f)) ? 2u : 6u;
+    }
+
+    if (stride <= 1u) {
+        SoldierFrameAnimSlot& slot = lookupSoldierFrameAnimSlot(soldier, visFrame);
+        float effDt = dt;
+        if (slot.soldier == soldier && slot.accumDt > 0.0f) {
+            effDt += slot.accumDt;
+            slot.accumDt = 0.0f;
+        }
+        if (effDt < 0.0f) effDt = 0.0f;
+        if (effDt > 0.5f) effDt = 0.5f;
+        slot.soldier = soldier;
+        slot.lastFrame = visFrame;
+        slot.seenFrame = visFrame;
+        ++g_statSoldAnimRun;
+        g_origSoldierUpdAnim(soldier, effDt);
+        return;
+    }
+
+    SoldierFrameAnimSlot& slot = lookupSoldierFrameAnimSlot(soldier, visFrame);
+    slot.seenFrame = visFrame;
+    if (slot.soldier != soldier || visFrame < slot.lastFrame) {
+        slot.soldier = soldier;
+        slot.lastFrame = visFrame;
+        slot.accumDt = 0.0f;
+        ++g_statSoldAnimRun;
+        g_origSoldierUpdAnim(soldier, dt);
+        return;
+    }
+
+    const uint32_t age = visFrame - slot.lastFrame;
+    const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(soldier) >> 6) % stride);
+    if (age >= stride || (age >= stride - 1u && (visFrame % stride) == phase)) {
+        float effDt = slot.accumDt + dt;
+        if (effDt < 0.0f) effDt = 0.0f;
+        if (effDt > 0.5f) effDt = 0.5f;
+        slot.lastFrame = visFrame;
+        slot.accumDt = 0.0f;
+        ++g_statSoldAnimRun;
+        g_origSoldierUpdAnim(soldier, effDt);
+    } else {
+        slot.accumDt += dt;
+        ++g_statSoldAnimSkip;
+    }
+}
+
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(
+    void* self, uint32_t sortFromViewerRaw, const Vec3* viewerPos, const Vec3* viewerDir, float dt) {
+    if (!self || !g_fnRagDollUpdate) return;
+    ++g_statRagCalls;
+    const uint32_t frame = ++g_ragFrameCounter;
+    const bool sortFromViewer = (sortFromViewerRaw & 0xFFu) != 0;
+
+    auto* tmplBytes = static_cast<uint8_t*>(self);
+    VC71RagNode* head = *reinterpret_cast<VC71RagNode**>(tmplBytes + 0xCC);
+    if (!head) return;
+    VC71RagNode* cur = head->left;
+    if (!cur || cur == head) return;
+
+    g_ragSortBuf.clear();
+
+    const float vx = viewerPos ? viewerPos->x : 0.0f;
+    const float vy = viewerPos ? viewerPos->y : 0.0f;
+    const float vz = viewerPos ? viewerPos->z : 0.0f;
+    const float dxDir = viewerDir ? viewerDir->x : 0.0f;
+    const float dyDir = viewerDir ? viewerDir->y : 0.0f;
+    const float dzDir = viewerDir ? viewerDir->z : 1.0f;
+
+    uint32_t guard = 0;
+    while (cur && cur != head && !cur->isNil && guard < 4096u) {
+        ++guard;
+        uint8_t* rag = cur->rag;
+        if (rag) {
+            if (rag[0x60] != 0) {
+                *reinterpret_cast<int32_t*>(rag + 0x58) = 0; // m_updateMode = 0
+            } else if (sortFromViewer) {
+                const float rx = *reinterpret_cast<const float*>(rag + 0x20) - vx;
+                const float ry = *reinterpret_cast<const float*>(rag + 0x24) - vy;
+                const float rz = *reinterpret_cast<const float*>(rag + 0x28) - vz;
+                const float distSq = rx * rx + ry * ry + rz * rz;
+                const float dotRaw = rx * dxDir + ry * dyDir + rz * dzDir;
+                const float key = (dotRaw < 0.0f) ? (9.0f * distSq) : distSq;
+                g_ragSortBuf.push_back(RagSortEntry{key, distSq, dotRaw, rag});
+            } else {
+                g_ragSortBuf.push_back(RagSortEntry{static_cast<float>(guard), 0.0f, 1.0f, rag});
+            }
+        }
+        // Standard VC7.1 RB-tree in-order successor
+        if (cur->right && !cur->right->isNil) {
+            cur = cur->right;
+            while (cur->left && !cur->left->isNil) cur = cur->left;
+        } else {
+            VC71RagNode* p = cur->parent;
+            while (p && !p->isNil && cur == p->right) {
+                cur = p;
+                p = p->parent;
+            }
+            cur = p;
+        }
+    }
+
+    if (g_ragSortBuf.empty()) return;
+
+    if (sortFromViewer && g_ragSortBuf.size() > 1) {
+        std::sort(g_ragSortBuf.begin(), g_ragSortBuf.end(),
+                  [](const RagSortEntry& a, const RagSortEntry& b) { return a.key < b.key; });
+    }
+
+    const float rawMaxMs = (g_ragClientMaxMsPtr && *g_ragClientMaxMsPtr) ? **g_ragClientMaxMsPtr : 1.0f;
+    const float maxClientMs = (rawMaxMs > 0.35f) ? rawMaxMs : 0.35f;
+    const int64_t deadline = sortFromViewer
+        ? (qpcNow() + static_cast<int64_t>(static_cast<double>(maxClientMs) * g_qpcFreqMs))
+        : 0;
+    int awakeSeen = 0;
+
+    for (const RagSortEntry& e : g_ragSortBuf) {
+        uint8_t* rag = e.rag;
+        *reinterpret_cast<int32_t*>(rag + 0x58) = 0; // m_updateMode = 0
+
+        if (!sortFromViewer) {
+            g_fnRagDollUpdate(rag, dt);
+            if (g_fnRagDollApplySkel) g_fnRagDollApplySkel(rag);
+            continue;
+        }
+
+        const bool awake = (rag[0x1D] != 0);
+        uint32_t stride = awake ? 1u : 6u;
+        const bool behind = (e.dotRaw < 0.0f) && (e.dotRaw * e.dotRaw > 0.04f * e.distSq);
+        bool useFastMode2 = false;
+        if (e.distSq >= 200.0f * 200.0f) {
+            stride = awake ? 5u : 30u;
+            useFastMode2 = true;
+        } else if (e.distSq >= 110.0f * 110.0f || (behind && e.distSq >= 20.0f * 20.0f)) {
+            stride = awake ? 3u : 20u;
+            useFastMode2 = true;
+        } else if (e.distSq >= 45.0f * 45.0f) {
+            stride = awake ? 2u : 10u;
+            useFastMode2 = true;
+        }
+
+        float effDt = dt;
+        RagThrottleSlot& slot = lookupRagThrottleSlot(rag, frame);
+        const uint32_t prevLastFrame = slot.lastFrame;
+        const bool wasSameRag = (slot.rag == rag);
+        const uint32_t prevAge = (wasSameRag && frame >= prevLastFrame) ? (frame - prevLastFrame) : stride;
+        slot.seenFrame = frame;
+        if (stride <= 1u) {
+            if (slot.rag == rag && slot.accumDt > 0.0f) {
+                effDt += slot.accumDt;
+                slot.accumDt = 0.0f;
+            }
+            slot.rag = rag;
+            slot.lastFrame = frame;
+        } else {
+            if (slot.rag != rag || frame < slot.lastFrame) {
+                slot.rag = rag;
+                slot.lastFrame = frame;
+                slot.accumDt = 0.0f;
+            } else {
+                const uint32_t age = frame - slot.lastFrame;
+                const uint32_t phase = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(rag) >> 6) % stride);
+                if (age >= stride || (age >= stride - 1u && (frame % stride) == phase)) {
+                    effDt = slot.accumDt + dt;
+                    slot.lastFrame = frame;
+                    slot.accumDt = 0.0f;
+                } else {
+                    slot.accumDt += dt;
+                    if (awake) ++g_statRagSkipAwake;
+                    else ++g_statRagSkipSleep;
+                    continue;
+                }
+            }
+        }
+
+        int32_t mode = useFastMode2 ? 2 : ((awakeSeen > 2) ? 1 : 0);
+        if (qpcNow() > deadline) {
+            if (!awake && prevAge < stride * 2u) {
+                slot.accumDt = effDt;
+                if (wasSameRag) slot.lastFrame = prevLastFrame;
+                ++g_statRagSkipSleep;
+                continue;
+            }
+            if (awakeSeen >= 2 && e.distSq >= 25.0f * 25.0f &&
+                prevAge < std::max<uint32_t>(stride, 2u) * 2u) {
+                slot.accumDt = effDt;
+                if (wasSameRag) slot.lastFrame = prevLastFrame;
+                ++g_statRagSkipAwake;
+                continue;
+            }
+            mode = 2; // Force fast collision LOD (skips capsule-vs-mesh) past deadline
+        }
+
+        if (awake) {
+            if (effDt > 0.05f) effDt = 0.05f;
+            // Cap m_stepAccumulator (+0x4C) for ALL awake ragdolls (including stride==1) so a frame
+            // hitch or leftover accumulator executes at most 1 physics substep per frame while
+            // still draining m_sleepTimer at 100% real time.
+            const float ragDt = (g_ragDtPtr && *g_ragDtPtr && **g_ragDtPtr > 0.001f) ? **g_ragDtPtr : 0.01667f;
+            const float baseStep = (mode == 0) ? ragDt : (ragDt * 1.5f);
+            float& acc = *reinterpret_cast<float*>(rag + 0x4C);
+            if (acc + effDt >= 1.95f * baseStep) {
+                const float target = baseStep * 1.05f - effDt;
+                acc = (target > 0.0f) ? target : 0.0f;
+            }
+            ++g_statRagRunAwake;
+            ++awakeSeen;
+        } else {
+            if (effDt > 0.5f) effDt = 0.5f;
+            ++g_statRagRunSleep;
+        }
+
+        *reinterpret_cast<int32_t*>(rag + 0x58) = mode;
+        g_fnRagDollUpdate(rag, effDt);
+    }
+}
+
+void resetAnimLodCaches() {
+    std::fill(std::begin(g_soldierFrameAnimCache), std::end(g_soldierFrameAnimCache), SoldierFrameAnimSlot{});
+    std::fill(std::begin(g_ragThrottleCache), std::end(g_ragThrottleCache), RagThrottleSlot{});
+}
+
+AnimLodStats getAnimLodStats() {
+    AnimLodStats s;
+    s.soldRun      = g_statSoldAnimRun;
+    s.soldSkip     = g_statSoldAnimSkip;
+    s.soldRagSkip  = g_statSoldAnimRagSkip;
+    s.ragCalls     = g_statRagCalls;
+    s.ragRunAwake  = g_statRagRunAwake;
+    s.ragRunSleep  = g_statRagRunSleep;
+    s.ragSkipAwake = g_statRagSkipAwake;
+    s.ragSkipSleep = g_statRagSkipSleep;
+    return s;
+}
+
+} // namespace propti::frame

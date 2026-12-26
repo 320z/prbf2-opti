@@ -7,10 +7,11 @@
 #include <string_view>
 
 #include "config.h"
+#include "pr_patch.h"
 
 namespace propti {
 
-using TexPrefetchLogFn = void (*)(const char* fmt, ...);
+using TexPrefetchLogFn = LogFn;
 
 // Installs L7/L7v2 parallel ZIP prefetch hooks:
 // - Sound prefetch during BfSound::handleEvent(5, 3) using hints from L6

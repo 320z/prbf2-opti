@@ -138,40 +138,14 @@ PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookEffectSetTechnique(void* sel
 bool installEffectSetTechniqueDetour(uint8_t* rendBase, TerrainOptLogFn logFn) {
     static const uint8_t kExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xF8, 0x00, 0x00, 0x00};
     uint8_t* site = rendBase + proffsets::renddx9::kFn_Effect_SetTechnique;
-    if (!isReadable(site, sizeof(kExpected)) || std::memcmp(site, kExpected, sizeof(kExpected)) != 0) {
-        if (logFn) logFn("terrain_opt skip Effect::setTechnique: prologue mismatch at %p", site);
+    void* orig = nullptr;
+    if (!patchDetourWithTrampoline(site, kExpected, sizeof(kExpected),
+                                   reinterpret_cast<const void*>(&hookEffectSetTechnique),
+                                   &orig, g_stubPage, g_stubOffset,
+                                   logFn, "Effect::setTechnique")) {
         return false;
     }
-
-    uint8_t* tramp = allocExecStub(g_stubPage, g_stubOffset, 14);
-    if (!tramp) {
-        if (logFn) logFn("terrain_opt skip Effect::setTechnique: stub alloc failed");
-        return false;
-    }
-
-    std::memcpy(tramp, kExpected, sizeof(kExpected));
-    tramp[9] = 0xE9;
-    int32_t backRel = static_cast<int32_t>(
-        reinterpret_cast<uintptr_t>(site + 9) - reinterpret_cast<uintptr_t>(tramp + 14));
-    std::memcpy(tramp + 10, &backRel, 4);
-    FlushInstructionCache(GetCurrentProcess(), tramp, 14);
-
-    DWORD oldProt = 0;
-    if (!VirtualProtect(site, 9, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        if (logFn) logFn("terrain_opt skip Effect::setTechnique: VirtualProtect failed");
-        return false;
-    }
-    g_origSetTechnique = reinterpret_cast<FnEffectSetTechnique>(tramp);
-    site[0] = 0xE9;
-    int32_t hookRel = static_cast<int32_t>(
-        reinterpret_cast<uintptr_t>(&hookEffectSetTechnique) - reinterpret_cast<uintptr_t>(site + 5));
-    std::memcpy(site + 1, &hookRel, 4);
-    site[5] = 0x90;
-    site[6] = 0x90;
-    site[7] = 0x90;
-    site[8] = 0x90;
-    VirtualProtect(site, 9, oldProt, &oldProt);
-    FlushInstructionCache(GetCurrentProcess(), site, 9);
+    g_origSetTechnique = reinterpret_cast<FnEffectSetTechnique>(orig);
     return true;
 }
 

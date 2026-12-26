@@ -4,7 +4,6 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <emmintrin.h>
 
 #include "pr_offsets.h"
 #include "pr_patch.h"
@@ -87,18 +86,11 @@ public:
         if (!thread_ || GetCurrentThreadId() == tid_) return -1;
         if (!busy_.load(std::memory_order_acquire)) return 0;
 
-        const uint64_t start = useTsc_ ? rdtscNow() : static_cast<uint64_t>(qpcNow());
         const uint64_t limit = useTsc_ ? tscSpinTicks_ : static_cast<uint64_t>(spinTicks_);
-        while (busy_.load(std::memory_order_acquire)) {
-            for (int p = 0; p < 64; ++p) {
-                _mm_pause();
-                if ((p & 15) == 15 && !busy_.load(std::memory_order_acquire)) break;
-            }
-            if (!busy_.load(std::memory_order_acquire)) break;
-            const uint64_t now = useTsc_ ? rdtscNow() : static_cast<uint64_t>(qpcNow());
-            if ((now - start) >= limit) break;
+        if (spinWaitUntil([this]() noexcept { return !busy_.load(std::memory_order_acquire); },
+                          useTsc_, limit)) {
+            return 1;
         }
-        if (!busy_.load(std::memory_order_acquire)) return 1;
 
         AcquireSRWLockExclusive(&lock_);
         mainWaiting_.store(true, std::memory_order_seq_cst);
@@ -186,6 +178,7 @@ using FnSoundUpdateDemo   = void (__attribute__((thiscall)) *)(void*, int, const
 using FnSoundUpdateLive   = void (__attribute__((thiscall)) *)(void*, int);
 
 bool g_enabled = false;
+bool g_logEnabled = false;
 uint8_t* g_rendBase = nullptr;
 LogFn g_logFn = nullptr;
 AsyncLane g_psmLane;
@@ -252,24 +245,36 @@ int64_t  g_maxTicksSoundWorker = 0;
 
 void runPsmJob(void* raw) {
     auto* job = static_cast<PsmJobCtx*>(raw);
-    const int64_t t0 = qpcNow();
-    g_origPsmUpdate(job->self, job->dt);
-    const int64_t dt = qpcNow() - t0;
-    g_ticksPsmWorker += dt;
-    if (dt > g_maxTicksPsmWorker) g_maxTicksPsmWorker = dt;
+    if (g_logEnabled) {
+        const int64_t t0 = qpcNow();
+        g_origPsmUpdate(job->self, job->dt);
+        const int64_t dt = qpcNow() - t0;
+        g_ticksPsmWorker += dt;
+        if (dt > g_maxTicksPsmWorker) g_maxTicksPsmWorker = dt;
+    } else {
+        g_origPsmUpdate(job->self, job->dt);
+    }
 }
 
 void runSoundJob(void* raw) {
     auto* job = static_cast<SoundJobCtx*>(raw);
-    const int64_t t0 = qpcNow();
-    if (job->isDemo) {
-        g_origSoundUpdateDemo(job->self, job->steps, &job->listener, &job->velocity, job->windActive);
+    if (g_logEnabled) {
+        const int64_t t0 = qpcNow();
+        if (job->isDemo) {
+            g_origSoundUpdateDemo(job->self, job->steps, &job->listener, &job->velocity, job->windActive);
+        } else {
+            g_origSoundUpdateLive(job->self, job->steps);
+        }
+        const int64_t dt = qpcNow() - t0;
+        g_ticksSoundWorker += dt;
+        if (dt > g_maxTicksSoundWorker) g_maxTicksSoundWorker = dt;
     } else {
-        g_origSoundUpdateLive(job->self, job->steps);
+        if (job->isDemo) {
+            g_origSoundUpdateDemo(job->self, job->steps, &job->listener, &job->velocity, job->windActive);
+        } else {
+            g_origSoundUpdateLive(job->self, job->steps);
+        }
     }
-    const int64_t dt = qpcNow() - t0;
-    g_ticksSoundWorker += dt;
-    if (dt > g_maxTicksSoundWorker) g_maxTicksSoundWorker = dt;
 }
 
 inline void joinPsmIfNeeded() {
@@ -279,14 +284,16 @@ inline void joinPsmIfNeeded() {
         g_psmInFlight = false;
         return;
     }
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     const int res = g_psmLane.join();
     if (res < 0) return;
     if (res > 0) {
-        const int64_t dt = qpcNow() - t0;
         ++g_statPsmJoinWaits;
-        g_ticksPsmJoinWait += dt;
-        if (dt > g_maxTicksPsmJoinWait) g_maxTicksPsmJoinWait = dt;
+        if (g_logEnabled) {
+            const int64_t dt = qpcNow() - t0;
+            g_ticksPsmJoinWait += dt;
+            if (dt > g_maxTicksPsmJoinWait) g_maxTicksPsmJoinWait = dt;
+        }
     }
     g_psmInFlight = false;
 }
@@ -298,14 +305,16 @@ inline void joinSoundIfNeeded() {
         g_soundInFlight = false;
         return;
     }
-    const int64_t t0 = qpcNow();
+    const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     const int res = g_soundLane.join();
     if (res < 0) return;
     if (res > 0) {
-        const int64_t dt = qpcNow() - t0;
         ++g_statSoundJoinWaits;
-        g_ticksSoundJoinWait += dt;
-        if (dt > g_maxTicksSoundJoinWait) g_maxTicksSoundJoinWait = dt;
+        if (g_logEnabled) {
+            const int64_t dt = qpcNow() - t0;
+            g_ticksSoundJoinWait += dt;
+            if (dt > g_maxTicksSoundJoinWait) g_maxTicksSoundJoinWait = dt;
+        }
     }
     g_soundInFlight = false;
 }
@@ -498,19 +507,12 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUpdateLive(void* self, int
     ++g_statSoundSync;
 }
 
-bool patchVtableSlotRva(uint8_t* base, uintptr_t vtableRva, int slotIdx, uintptr_t expectedFnRva,
-                        void* replacement, void** outOrig, const char* label, LogFn logFn) {
-    return patchVtableSlot(reinterpret_cast<void**>(base + vtableRva),
-                           static_cast<size_t>(slotIdx),
-                           reinterpret_cast<uintptr_t>(base + expectedFnRva),
-                           replacement, outOrig, logFn, label);
-}
-
 } // namespace
 
 bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, LogFn logFn) {
     if (!cfg.mtOverlap || !rendMod) return false;
 
+    g_logEnabled = cfg.logEnabled;
     g_rendBase = reinterpret_cast<uint8_t*>(rendMod);
     g_logFn = logFn;
     uint8_t* exeBase = reinterpret_cast<uint8_t*>(exeMod);
@@ -519,43 +521,43 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     using namespace proffsets::renddx9;
     void* orig = nullptr;
 
-    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_ParticleMgr_Update,
-                           kFn_PSM_Update, reinterpret_cast<void*>(&hookPsmUpdate), &orig, "PSM::update", logFn)) {
+    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_ParticleMgr_Update),
+                           g_rendBase, kFn_PSM_Update, reinterpret_cast<const void*>(&hookPsmUpdate), &orig, logFn, "PSM::update")) {
         g_origPsmUpdate = reinterpret_cast<FnPsmUpdate>(orig);
         ++psmOk;
     }
-    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_ParticleMgr_Draw,
-                           kFn_PSM_OnPathDraw, reinterpret_cast<void*>(&hookPsmOnPathDraw), &orig, "PSM::onPathDraw", logFn)) {
+    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_ParticleMgr_Draw),
+                           g_rendBase, kFn_PSM_OnPathDraw, reinterpret_cast<const void*>(&hookPsmOnPathDraw), &orig, logFn, "PSM::onPathDraw")) {
         g_origPsmOnPathDraw = reinterpret_cast<FnPsmOnPathDraw>(orig);
         ++psmOk;
     }
-    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_PSM_CreateInstance,
-                           kFn_PSM_CreateInstance, reinterpret_cast<void*>(&hookPsmCreateInstance), &orig, "PSM::createInst", logFn)) {
+    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_CreateInstance),
+                           g_rendBase, kFn_PSM_CreateInstance, reinterpret_cast<const void*>(&hookPsmCreateInstance), &orig, logFn, "PSM::createInst")) {
         g_origPsmCreateInst = reinterpret_cast<FnPsmCreateInst>(orig);
         ++psmOk;
     }
-    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_PSM_RemoveInstance,
-                           kFn_PSM_RemoveInstance, reinterpret_cast<void*>(&hookPsmRemoveInstance), &orig, "PSM::removeInst", logFn)) {
+    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_RemoveInstance),
+                           g_rendBase, kFn_PSM_RemoveInstance, reinterpret_cast<const void*>(&hookPsmRemoveInstance), &orig, logFn, "PSM::removeInst")) {
         g_origPsmRemoveInst = reinterpret_cast<FnPsmRemoveInst>(orig);
         ++psmOk;
     }
-    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_PSM_ClearAll,
-                           kFn_PSM_ClearAll, reinterpret_cast<void*>(&hookPsmClearAll), &orig, "PSM::clearAll", logFn)) {
+    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_ClearAll),
+                           g_rendBase, kFn_PSM_ClearAll, reinterpret_cast<const void*>(&hookPsmClearAll), &orig, logFn, "PSM::clearAll")) {
         g_origPsmClearAll = reinterpret_cast<FnPsmVoid>(orig);
         ++psmOk;
     }
-    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_PSM_TogglePause,
-                           kFn_PSM_TogglePause, reinterpret_cast<void*>(&hookPsmTogglePause), &orig, "PSM::togglePause", logFn)) {
+    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_TogglePause),
+                           g_rendBase, kFn_PSM_TogglePause, reinterpret_cast<const void*>(&hookPsmTogglePause), &orig, logFn, "PSM::togglePause")) {
         g_origPsmTogglePause = reinterpret_cast<FnPsmVoid>(orig);
         ++psmOk;
     }
-    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_PSM_ApplySettings,
-                           kFn_PSM_ApplySettings, reinterpret_cast<void*>(&hookPsmApplySettings), &orig, "PSM::applySettings", logFn)) {
+    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_ApplySettings),
+                           g_rendBase, kFn_PSM_ApplySettings, reinterpret_cast<const void*>(&hookPsmApplySettings), &orig, logFn, "PSM::applySettings")) {
         g_origPsmApplySettings = reinterpret_cast<FnPsmApplySettings>(orig);
         ++psmOk;
     }
-    if (patchVtableSlotRva(g_rendBase, kVtable_ParticleManager, kSlot_PSM_ClearMeshList,
-                           kFn_PSM_ClearMeshList, reinterpret_cast<void*>(&hookPsmClearMeshList), &orig, "PSM::clearMeshList", logFn)) {
+    if (patchVtableSlotRva(reinterpret_cast<void**>(g_rendBase + kVtable_ParticleManager), static_cast<size_t>(kSlot_PSM_ClearMeshList),
+                           g_rendBase, kFn_PSM_ClearMeshList, reinterpret_cast<const void*>(&hookPsmClearMeshList), &orig, logFn, "PSM::clearMeshList")) {
         g_origPsmClearMeshList = reinterpret_cast<FnPsmVoid>(orig);
         ++psmOk;
     }
@@ -567,15 +569,15 @@ bool installOverlapHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, Log
     int soundOk = 0;
     if (exeBase) {
         using namespace proffsets::exe;
-        if (patchVtableSlotRva(exeBase, kVtable_BF2Sound, kSlot_BF2Sound_UpdateDemo,
-                               kFn_BF2Sound_UpdateDemo, reinterpret_cast<void*>(&hookSoundUpdateDemo),
-                               &orig, "BfSound::updateDemo", logFn)) {
+        if (patchVtableSlotRva(reinterpret_cast<void**>(exeBase + kVtable_BF2Sound), static_cast<size_t>(kSlot_BF2Sound_UpdateDemo),
+                               exeBase, kFn_BF2Sound_UpdateDemo, reinterpret_cast<const void*>(&hookSoundUpdateDemo),
+                               &orig, logFn, "BfSound::updateDemo")) {
             g_origSoundUpdateDemo = reinterpret_cast<FnSoundUpdateDemo>(orig);
             ++soundOk;
         }
-        if (patchVtableSlotRva(exeBase, kVtable_BF2Sound, kSlot_BF2Sound_UpdateLive,
-                               kFn_BF2Sound_UpdateLive, reinterpret_cast<void*>(&hookSoundUpdateLive),
-                               &orig, "BfSound::updateLive", logFn)) {
+        if (patchVtableSlotRva(reinterpret_cast<void**>(exeBase + kVtable_BF2Sound), static_cast<size_t>(kSlot_BF2Sound_UpdateLive),
+                               exeBase, kFn_BF2Sound_UpdateLive, reinterpret_cast<const void*>(&hookSoundUpdateLive),
+                               &orig, logFn, "BfSound::updateLive")) {
             g_origSoundUpdateLive = reinterpret_cast<FnSoundUpdateLive>(orig);
             ++soundOk;
         }

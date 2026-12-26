@@ -3,10 +3,9 @@
 #include <windows.h>
 
 #include "config.h"
+#include "pr_patch.h"
 
 namespace propti {
-
-using LogFn = void (*)(const char* fmt, ...);
 
 // Install Phase 2C async overlap hooks:
 //   - Stage 1: ParticleSystemManager::update(dt) overlapped with DecalMgr/HudPrep/ShadowMaps,

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <emmintrin.h>
 #include <intrin.h>
 
 #ifndef PR_HOOK_ALIGN
@@ -97,11 +98,33 @@ inline double qpcFreqMs() noexcept {
     return static_cast<double>(timing_detail::cachedQpcFreq()) / 1000.0;
 }
 
+inline double qpcToMs(int64_t ticks) noexcept {
+    return static_cast<double>(ticks) / qpcFreqMs();
+}
+
 inline uint64_t calibrateTscPerUs() noexcept {
     static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
     static uint64_t s_tscPerUs = 1u;
     InitOnceExecuteOnce(&s_once, &timing_detail::initTscPerUs, &s_tscPerUs, nullptr);
     return s_tscPerUs;
+}
+
+// Hybrid TSC-or-QPC busy-spin wait until pred() returns true or spinLimit ticks elapse.
+// Returns true if pred() became true before timing out.
+template <typename Pred>
+inline bool spinWaitUntil(Pred&& pred, bool useTsc, uint64_t spinLimit,
+                          int pauseBatch = 64, int checkMask = 15) noexcept {
+    if (pred()) return true;
+    const uint64_t start = useTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
+    for (;;) {
+        for (int p = 0; p < pauseBatch; ++p) {
+            _mm_pause();
+            if ((p & checkMask) == checkMask && pred()) return true;
+        }
+        if (pred()) return true;
+        const uint64_t now = useTsc ? rdtscNow() : static_cast<uint64_t>(qpcNow());
+        if ((now - start) >= spinLimit) return false;
+    }
 }
 
 } // namespace propti

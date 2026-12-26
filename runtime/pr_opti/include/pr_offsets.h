@@ -86,7 +86,6 @@ constexpr uintptr_t kGlobal_BF2Sound            = 0x623DC0; // 0x00A23DC0
 constexpr uintptr_t kGlobal_HudManager          = 0x610890; // 0x00A10890 (BF2HudManager*)
 constexpr uintptr_t kVtable_BF2HudManager       = 0x526130; // 0x00926130
 constexpr uintptr_t kFn_HudMgr_EnablePointer    = 0x3510C0; // 0x007510C0 (slot +0x16C)
-constexpr uintptr_t kFn_HudMgr_DisablePointer   = 0x351300; // 0x00751300 (slot +0x170)
 constexpr int       kSlot_HudMgr_Paint          = 0x1C / 4;
 constexpr int       kSlot_HudMgr_EnablePointer  = 0x16C / 4;
 constexpr int       kSlot_HudMgr_DisablePointer = 0x170 / 4;
@@ -159,9 +158,6 @@ constexpr uintptr_t kFn_BF2Sound_UpdateDemo     = 0x3DEAE0; // 0x007DEAE0 (slot 
 constexpr uintptr_t kFn_BF2Sound_UpdateLive     = 0x3DE9A0; // 0x007DE9A0 (slot 6, +0x18, 1-arg)
 constexpr uintptr_t kFn_ObjMgr_GetFromGrid      = 0x3267E0; // 0x007267E0 (slot 16, +0x40)
 constexpr uintptr_t kFn_ObjMgr_GetNoCollFromGrid = 0x326810; // 0x00726810 (slot 19, +0x4C)
-constexpr uintptr_t kFn_ObjMgr_SetCullConsts    = 0x3219B0; // 0x007219B0
-constexpr uintptr_t kFn_ObjMgr_CullHierarchy    = 0x324990; // 0x00724990
-constexpr uintptr_t kFn_Frustum_Inside          = 0x2DC780; // 0x006DC780
 constexpr uintptr_t kFn_PtrVec_Resize           = 0x05B820; // 0x0045B820
 constexpr uintptr_t kGlobal_ExeRenderer         = 0x5A557C; // 0x009A557C
 constexpr uintptr_t kGlobal_RendWhollyVisCount  = 0x60F740; // 0x00A0F740
@@ -194,10 +190,8 @@ constexpr uintptr_t kFn_FileMgr_DeleteFile      = 0x298F00;
 constexpr uintptr_t kFn_FileMgr_MoveFile        = 0x298F50;
 constexpr uintptr_t kFn_FileMgr_CopyFile        = 0x298FC0;
 constexpr uintptr_t kFn_FileMgr_WriteFile       = 0x299040;
-constexpr uintptr_t kFn_FileMgr_FindFile        = 0x29AF80; // slot 14 (+0x38)
 constexpr uintptr_t kFn_FileMgr_GetFilePath     = 0x29AA80; // slot 44 (+0xB0)
 constexpr uintptr_t kVtable_BF2Sound_Event      = 0x53C000; // 0x0093C000 (IEventListener slot 0 = 0x7DFF60)
-constexpr uintptr_t kFn_BF2Sound_HandleEvent    = 0x3DFF60; // 0x007DFF60
 constexpr uintptr_t kFn_FileMgr_MountArchive    = 0x29C300;
 constexpr uintptr_t kFn_FileMgr_UnmountArchive  = 0x29A140;
 constexpr uintptr_t kFn_FileMgr_UnmountAll      = 0x29C6F0;
@@ -207,7 +201,6 @@ constexpr uintptr_t kFn_FileMgr_RemoveAllPaths  = 0x29B2B0;
 constexpr uintptr_t kFileMgr_ArchivesOff        = 0x08;     // VC7.1 std::map (+0x0C _Myhead, +0x10 _Mysize)
 constexpr uintptr_t kFileMgr_LastFromArchiveOff = 0x6C;     // bool m_isLastFileOpenedFromArchive
 constexpr uintptr_t kZipArchive_FilenameOff     = 0x0C;     // VC7.1 std::string m_filename (disk path)
-constexpr uintptr_t kZipArchive_PathOff         = 0x28;     // VC7.1 std::string m_path
 constexpr uintptr_t kZipArchive_EntriesOff      = 0x60;     // VC7.1 std::map (+0x64 _Myhead, +0x68 _Mysize)
 
 // L6 OldConsole & ConsoleObjects RVAs (PRBF2.exe)
@@ -221,7 +214,6 @@ constexpr uintptr_t kFn_OldConsole_EvalCond     = 0x29CB00; // 0x0069CB00 (__thi
 constexpr uintptr_t kFn_OldConsole_GetVar       = 0x29D440; // 0x0069D440 (__thiscall bool(OldConsole*, const string*, string*))
 constexpr uintptr_t kGlobal_ConsoleObjects      = 0x578DA0; // 0x00978DA0
 constexpr uintptr_t kGlobal_ActiveConsole       = 0x60390C; // 0x00A0390C
-constexpr uintptr_t kFn_ConsoleObj_Get          = 0x0C3D60; // 0x004C3D60 (ConsoleObjects::getConsoleObject)
 constexpr uintptr_t kConsoleObjects_MapHeadOff  = 0x10;     // ConsoleObjects+0x0C multimap._Myhead
 constexpr uintptr_t kConsoleObjects_MapSizeOff  = 0x14;     // ConsoleObjects+0x0C multimap._Mysize
 constexpr uintptr_t kIat_Vc71Str_Ctor           = 0x47F31C; // MSVCP71!basic_string()
@@ -273,14 +265,11 @@ constexpr uintptr_t kFn_Ref2_ReleaseTex         = 0x3AD1D0;
 constexpr uintptr_t kVtable_Ref2System          = 0x535410; // 0x00935410 (+0xB0 preRender, +0xB4 postRender, +0xB8 preUpdate)
 constexpr uintptr_t kFn_Ref2_PreRender          = 0x3AE6B0; // 0x007AE6B0
 constexpr uintptr_t kFn_Ref2_PostRender         = 0x3AD3B0; // 0x007AD3B0
-constexpr uintptr_t kFn_Ref2_PreUpdate          = 0x3AD8B0; // 0x007AD8B0
 constexpr uintptr_t kFn_Ref2_PreRenderHelper1   = 0x3AD450; // 0x007AD450
 constexpr uintptr_t kFn_Ref2_PreRenderHelper2   = 0x3AD6D0; // 0x007AD6D0
 constexpr uintptr_t kGlobal_ClassManager        = 0x5FF960; // 0x009FF960
 constexpr uintptr_t kStr_QuadDrawer             = 0x535270; // 0x00935270 ("QuadDrawer")
 constexpr uintptr_t kVtable_HudInfoLayer        = 0x49E968; // 0x0089E968 (+0x1B7 ShowRankUpIcon, +0x1B8 ShowMedalIcon, +0x1C4 IngameHelpShow)
-constexpr uintptr_t kFn_HudVars_GetBool         = 0x385D70; // 0x00785D70
-constexpr uintptr_t kVtable_HudVariables        = 0x530F08; // 0x00930F08
 constexpr uintptr_t kPatch_HudMgr_BoolSite1     = 0x3561CB; // 0x007561CB ("ShowRankUpIcon", +0x1B7)
 constexpr uintptr_t kPatch_HudMgr_BoolSite2     = 0x35622F; // 0x0075622F ("ShowMedalIcon", +0x1B8)
 constexpr uintptr_t kPatch_HudMgr_BoolSite3     = 0x356293; // 0x00756293 ("IngameHelpShow", +0x1C4)
@@ -310,9 +299,6 @@ constexpr uintptr_t kGlobal_CID_WheelEffTmpl       = 0x51C214; // 0x0091C214
 constexpr uintptr_t kGlobal_CID_AirDraftEffTmpl    = 0x51C218; // 0x0091C218
 constexpr uintptr_t kGlobal_CID_GenericFireArmTmpl = 0x51C250; // 0x0091C250
 constexpr uintptr_t kVtable_EffectBundle           = 0x4FF488; // 0x008FF488
-constexpr uintptr_t kFn_EffectBundle_HandleUpdate  = 0x243400; // 0x00643400
-constexpr uintptr_t kFn_EffectBundleTmpl_PropsUsed = 0x27EB30; // 0x0067EB30
-constexpr uintptr_t kFn_FindOwningPCO              = 0x040060; // 0x00440060 (__fastcall/thiscall IPlayerControlObject*(IObject*))
 constexpr uintptr_t kFn_ObjMgr_UpdateObjects       = 0x325E50; // 0x00725E50 (slot +0x28)
 constexpr uintptr_t kFn_ObjMgr_Unregister          = 0x323A30; // 0x00723A30 (slot +0xE0)
 constexpr uintptr_t kFn_ObjMgr_DeleteAllReg        = 0x328400; // 0x00728400 (slot +0xE4)
@@ -334,11 +320,9 @@ constexpr uintptr_t kFn_FrameInterp_SnapshotObj    = 0x05B1F0; // 0x0045B1F0
 
 // PR QoL RVAs (verified in retail PRBF2.exe v1.9.0.1)
 constexpr uintptr_t kFn_Window_WndProc             = 0x18DF40; // 0x0058DF40
-constexpr uintptr_t kFn_MouseDevice_Init           = 0x2D7EE0; // 0x006D7EE0
 constexpr uintptr_t kPatch_MouseDevice_BufSize     = 0x2D7FFC; // 0x006D7FFC (c7 45 fc 80 00 00 00)
 constexpr uintptr_t kFn_MouseDevice_PeakXYAxis     = 0x2D8200; // 0x006D8200
 constexpr uintptr_t kFn_MouseDevice_Update         = 0x2D8570; // 0x006D8570
-constexpr uintptr_t kFn_KeyboardDevice_Init        = 0x2AE060; // 0x006AE060
 constexpr uintptr_t kPatch_KeyboardDevice_BufSize  = 0x2AE17C; // 0x006AE17C (c7 45 fc 64 00 00 00)
 constexpr uintptr_t kFn_KeyboardDevice_Update      = 0x2AE5F0; // 0x006AE5F0
 constexpr uintptr_t kFn_GameClient_SetConnType     = 0x0D3F00; // 0x004D3F00
@@ -347,10 +331,7 @@ constexpr uintptr_t kNetMgr_InterpTimeOff          = 0x50;     // uint32_t m_int
 constexpr uintptr_t kNetMgr_ExtrapTimeOff          = 0x54;     // uint32_t m_extrapolationTime
 constexpr uintptr_t kNetMgr_GlobalPredModeOff      = 0x58;     // uint32_t m_globalPredictionMode (2 = disabled)
 constexpr uintptr_t kPatch_MainLoop_SpinStart      = 0x00CB88; // 0x0040CB88 (lockFPS block in BF2Engine::mainLoop)
-constexpr uintptr_t kPatch_MainLoop_SpinLoop       = 0x00CBD0; // 0x0040CBD0 (busy-wait loop)
-constexpr uintptr_t kPatch_MainLoop_SpinEnd        = 0x00CBE8; // 0x0040CBE8 (post-wait)
 constexpr uintptr_t kGlobal_MainTimer              = 0x59E2B8; // 0x0099E2B8 (WallClockTimer*)
-constexpr uintptr_t kGlobal_LockFpsPtr             = 0x58724C; // 0x0098724C (float* lockFPS)
 constexpr uintptr_t kPatch_MiniMenuMap_LaaJle      = 0x3CF032; // 0x007CF032 (0f 8e -> 0f 84)
 constexpr uintptr_t kFn_GetSystemMemoryMB          = 0x0B0B80; // 0x004B0B80 (GlobalMemoryStatus 4GB wrap)
 constexpr uintptr_t kPatch_GroundEffect_HitMat     = 0x246D18; // 0x00646D18 (push 0 -> hit material)
@@ -565,12 +546,8 @@ constexpr int kSlot_ObjectDrawer_Enqueue        = 0x18 / 4;
 constexpr int kSlot_ObjectDrawer_IsGeomOccluded = 0x38 / 4;
 constexpr int kSlot_ObjectDrawer_IsBndsOccluded = 0x3C / 4;
 
-constexpr uintptr_t kFn_ObjectDrawer_DrawObject = 0x0F8070;
-constexpr uintptr_t kCallSite_OD_Draw_DrawObj   = 0x0F9497;
-
 // RaShader vtable, globals & holder vtables (verified in retail RendDX9.dll)
 constexpr uintptr_t kVtable_RaShader            = 0x1E2958;
-constexpr uintptr_t kGlobal_ObjectManager       = 0x244AD8;
 constexpr uintptr_t kGlobal_EffectManager       = 0x23B97C;
 constexpr uintptr_t kGlobal_RaShaderConstants   = 0x23DDBC;
 constexpr uintptr_t kGlobal_StateManager        = 0x23B984;
@@ -659,7 +636,6 @@ constexpr int kSlot_ParticleMgr_Draw            = 0x2C / 4;
 
 constexpr int kSlot_DecalMgr_Update             = 0x30 / 4;
 
-constexpr uintptr_t kVtable_Terrain             = 0x21A198;
 constexpr uintptr_t kFn_Terrain_WorldBegin      = 0x0E14B0; // slot +0x0B8
 constexpr int kSlot_Terrain_WorldBegin          = 0xB8 / 4;
 constexpr int kSlot_Terrain_WorldEnd            = 0xBC / 4;
@@ -702,7 +678,6 @@ constexpr uintptr_t kThunk_D3DXCreateTexFromMem       = 0x1C5194;
 
 // PR QoL RVAs (verified in retail RendDX9.dll)
 constexpr uintptr_t kFn_GpuInfo_IsNvidia           = 0x0011C0; // 0x100011C0 (cmp dword ptr [ecx+0x558], 0x10de)
-constexpr uintptr_t kPatch_VideoOpt_DynOptCrash    = 0x00FAA0; // 0x1000FAA0 (Unknown DynamicOption value fatal path)
 constexpr uintptr_t kCallSite_AtocVendorCheck1     = 0x023D29; // 0x10023D29 (call 0x100011C0 for Alpha2Mask macro table)
 constexpr uintptr_t kVtableSlot_StateMgr_OnLostDevice  = 0x1DFE98; // holds 0x10026080 = kFn_StateMgr_OnLostDevice
 constexpr uintptr_t kFn_StateMgr_OnLostDevice      = 0x026080; // 0x10026080 (StateManager::onLostDevice)
@@ -723,10 +698,8 @@ constexpr uintptr_t kGlobal_AtocRenderState        = 0x23D08C; // 0x1023D08C (0x
 constexpr uintptr_t kGlobal_AtocEnableVal          = 0x23D090; // 0x1023D090 ('ATOC' or 'A2M1')
 constexpr uintptr_t kGlobal_AtocDisableVal         = 0x23D094; // 0x1023D094 (0 or 'A2M0')
 constexpr uintptr_t kRendBase_SupportsAtocOff      = 0x516;    // uint8_t m_supportsATOC (set by checkAlphaToCoverage 0x1000A2B0)
-constexpr uintptr_t kGlobal_RenderView_Zoom        = 0x267D08; // 0x10267D08 (cached base FOV)
 constexpr uintptr_t kPatch_Renderer_RenderAheadDef = 0x02DD4C; // 0x1002DD4C (c7 86 b8 05 00 00 02 00 00 00)
 constexpr uintptr_t kFn_Renderer_SetRenderAhead    = 0x033580; // 0x10033580 (__thiscall void(Renderer*, uint32_t))
-constexpr uintptr_t kRenderer_RenderAheadLimitOff  = 0x5B8;    // uint32_t m_renderAheadLimit
 
 // Dynamic shadow map scaling & world-space texel-grid stabilization (verified in retail RendDX9.dll)
 constexpr uintptr_t kFn_LightMgr_CreateShadowRes   = 0x0F2AB0; // 0x100F2AB0 (__thiscall bool(LightManager*))
@@ -738,15 +711,12 @@ constexpr uintptr_t kGlobal_TsmSunDir              = 0x26061C; // 0x1026061C (fl
 constexpr uintptr_t kGlobal_TsmShadowMatrix        = 0x2609C8; // 0x102609C8 (float[16] directional shadow Mat4)
 constexpr uintptr_t kLightMgr_ShadowMapSizeOff     = 0x204;    // int shadowMapSize (default 1024)
 constexpr uintptr_t kLightMgr_ShadowTileSizeOff    = 0x208;    // int shadowTileSize (default 256)
-constexpr uintptr_t kLightMgr_ShadowDistanceOff    = 0x214;    // float shadowDistance (default 40.0f)
 constexpr uintptr_t kLightMgr_CameraFrustumOff     = 0x460;    // Frustum cameraFrustum
 constexpr uintptr_t kLightMgr_DeviceOff            = 0x908;    // IDirect3DDevice9* device
 constexpr uintptr_t kLightMgr_ShadowMapModeOff     = 0x910;    // uint32_t shadowMapMode (0=NV depth, 1=R32F color)
 
 // Wave 8B: Terrain::worldBegin/worldEnd & global Effect::setTechnique optimizations (verified in retail RendDX9.dll)
 constexpr uintptr_t kFn_Effect_SetTechnique          = 0x01DE10; // 0x1001DE10 (__thiscall uint8_t(Effect*, const VC71String*))
-constexpr uintptr_t kCallSite_Terrain_DrawDetailPass = 0x0E13FD; // 0x100E13FD -> 0x100DFFF0
-constexpr uintptr_t kFn_Terrain_DrawDetailPass       = 0x0DFFF0; // 0x100DFFF0 (__thiscall void(Terrain*))
 constexpr uintptr_t kCallSite_Terrain_DrawMain       = 0x0E14D7; // 0x100E14D7 -> 0x100E0FA0
 constexpr uintptr_t kFn_Terrain_DrawMain             = 0x0E0FA0; // 0x100E0FA0 (__thiscall void(Terrain*))
 constexpr uintptr_t kCallSite_Terrain_DrawFinal      = 0x0E1739; // 0x100E1739 -> 0x100DBCE0
@@ -754,19 +724,10 @@ constexpr uintptr_t kFn_Terrain_DrawFinal            = 0x0DBCE0; // 0x100DBCE0 (
 constexpr uintptr_t kPatch_Terrain_DrawMainTex0      = 0x0E139F; // 0x100E139F (6A 00 50 FF 52 18)
 constexpr uintptr_t kPatch_Terrain_DrawFinalTex0     = 0x0DBE2F; // 0x100DBE2F (6A 00 50 FF 52 18)
 constexpr uintptr_t kPatch_Terrain_DrawFinalTex5     = 0x0DBE40; // 0x100DBE40 (6A 00 50 FF 52 18)
-constexpr uintptr_t kFn_QuadPatch_Draw               = 0x18C000; // 0x1018C000
 constexpr uintptr_t kPatch_QuadPatch_DrawScaleUV     = 0x18C08B; // 0x1018C08B (D9 1C 24 FF 52 24)
 constexpr uintptr_t kPatch_QuadPatch_DrawColorLight  = 0x18C0F4; // 0x1018C0F4 (8D 55 C4 52 FF 50 18)
-constexpr uintptr_t kFn_QuadPatch_DrawFinal          = 0x18CAF0; // 0x1018CAF0
 constexpr uintptr_t kPatch_QuadPatch_DrawFinalScale  = 0x18CB77; // 0x1018CB77 (D9 1C 24 FF 52 24)
 constexpr uintptr_t kPatch_QuadPatch_DrawFinalColor  = 0x18CBE0; // 0x1018CBE0 (8D 55 98 52 FF 50 18)
-constexpr uintptr_t kFn_XpGetStaticLightsObj         = 0x0EF360; // 0x100EF360 (mov eax, [ecx+0xB8])
-constexpr uintptr_t kFn_XpGetDynLightsObj            = 0x0EF370; // 0x100EF370 (mov eax, [ecx+0xB4])
-constexpr uintptr_t kFn_XpGetDynLightsVec            = 0x190340; // 0x10190340 (lea eax, [ecx+0x1C])
-constexpr uintptr_t kFn_XpGetStaticLightsVec         = 0x190F80; // 0x10190F80 (lea eax, [ecx+0x18])
-constexpr uintptr_t kGlobal_TerrainDynLightsEnabled  = 0x239214; // 0x10239214 (uint32_t)
-constexpr uintptr_t kGlobal_TerrainSkipAlphaReset    = 0x2592C8; // 0x102592C8 (uint32_t)
-constexpr uintptr_t kGlobal_TerrainLightMgrXp        = 0x259B20; // 0x10259B20 (object base)
 
 } // namespace renddx9
 

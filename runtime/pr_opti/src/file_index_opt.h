@@ -10,10 +10,11 @@
 #include <vector>
 
 #include "config.h"
+#include "pr_patch.h"
 
 namespace propti {
 
-using FileIndexLogFn = void (*)(const char* fmt, ...);
+using FileIndexLogFn = LogFn;
 
 // Per-mounted ZIP archive metadata (stored once per archive, ~21 entries typical).
 struct ZipArchiveInfo {

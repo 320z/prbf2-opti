@@ -3,10 +3,9 @@
 #include <windows.h>
 
 #include "config.h"
+#include "pr_patch.h"
 
 namespace propti {
-
-using LogFn = void (*)(const char* fmt, ...);
 
 // Install Phase 1C RaShader direct D3D9 constant/texture binding hooks, bypassing
 // ID3DXEffect::Set* reflection and dirty-tracking per draw call for single-pass shaders
