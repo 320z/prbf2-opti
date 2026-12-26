@@ -850,6 +850,106 @@ def _query_nvidia_smi(include_name: bool = False) -> dict[str, Any] | None:
         return None
 
 
+class HostClockLock:
+    """Temporarily lock GPU clocks, CPU performance governor, HWP boost, and C-states."""
+
+    _HWP_PATH = Path("/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost")
+
+    def __init__(self, enabled: bool) -> None:
+        self.enabled = enabled
+        self._active = False
+        self._saved_gov: str | None = None
+        self._saved_hwp: str | None = None
+        self._gpu_locked = False
+        self._cpu_gov_changed = False
+        self._hwp_changed = False
+        self._idle_changed = False
+
+    def __enter__(self) -> "HostClockLock":
+        if not self.enabled:
+            return self
+        try:
+            chk = subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+            if chk.returncode != 0:
+                print("[prbench] WARNING: --lock-clocks requested, but passwordless sudo is unavailable; continuing unlocked")
+                return self
+        except (OSError, subprocess.SubprocessError):
+            print("[prbench] WARNING: --lock-clocks check failed; continuing unlocked")
+            return self
+
+        self._active = True
+        self._saved_gov, _ = read_cpu_policy()
+        self._saved_hwp = _read_text_quiet(self._HWP_PATH)
+
+        # Lock NVIDIA GPU near boost clock to avoid GpuIdle downclocking on CPU-bound maps.
+        if shutil.which("nvidia-smi"):
+            try:
+                out = subprocess.check_output(
+                    ["nvidia-smi", "--query-gpu=clocks.max.gr", "--format=csv,noheader,nounits"],
+                    text=True,
+                    timeout=2.0,
+                ).strip()
+                max_gr = int(float(out.splitlines()[0].strip())) if out else 0
+                if max_gr >= 1200:
+                    min_gr = 1875 if max_gr >= 1875 else int(max_gr * 0.90)
+                    subprocess.run(["sudo", "-n", "nvidia-smi", "-pm", "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0)
+                    res = subprocess.run(
+                        ["sudo", "-n", "nvidia-smi", "-lgc", f"{min_gr},{max_gr}"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3.0,
+                    )
+                    if res.returncode == 0:
+                        self._gpu_locked = True
+                        print(f"[prbench] HostClockLock: GPU clocks locked to {min_gr}-{max_gr} MHz")
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+
+        # Lock CPU governor to performance, enable HWP dynamic boost, disable deep C-states (>= C6).
+        if shutil.which("cpupower"):
+            res = subprocess.run(
+                ["sudo", "-n", "cpupower", "frequency-set", "-g", "performance"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+            if res.returncode == 0:
+                self._cpu_gov_changed = True
+            res_idle = subprocess.run(
+                ["sudo", "-n", "cpupower", "idle-set", "-D", "10"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+            if res_idle.returncode == 0:
+                self._idle_changed = True
+        if self._HWP_PATH.exists():
+            res = subprocess.run(
+                ["sudo", "-n", "tee", str(self._HWP_PATH)],
+                input="1\n",
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+            if res.returncode == 0:
+                self._hwp_changed = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if not self._active:
+            return
+        if self._gpu_locked:
+            subprocess.run(["sudo", "-n", "nvidia-smi", "-rgc"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0)
+            subprocess.run(["sudo", "-n", "nvidia-smi", "-pm", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0)
+        if self._cpu_gov_changed and self._saved_gov and self._saved_gov != "unknown":
+            subprocess.run(["sudo", "-n", "cpupower", "frequency-set", "-g", self._saved_gov], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0)
+        if self._hwp_changed and self._saved_hwp is not None:
+            subprocess.run(["sudo", "-n", "tee", str(self._HWP_PATH)], input=f"{self._saved_hwp}\n", text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+        if self._idle_changed:
+            subprocess.run(["sudo", "-n", "cpupower", "idle-set", "-E"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0)
+
+
 class HardwareMonitor:
     """Background 4 Hz sampler capturing CPU/GPU clocks, temps, and governor stability."""
 
@@ -866,16 +966,22 @@ class HardwareMonitor:
         self._has_nvidia = init_gpu is not None
 
     def _run(self) -> None:
+        sample_idx = 0
+        last_pp = self.power_profile
         while not self._stop.is_set():
             ts_ms = int(time.time() * 1000)
             cpu_avg, cpu_max = _sample_cpu_mhz()
             gov, epp = read_cpu_policy()
+            if (sample_idx % 8) == 0:
+                last_pp = detect_power_profile()
+            sample_idx += 1
             rec: dict[str, Any] = {
                 "ts_ms": ts_ms,
                 "cpu_mhz_avg": cpu_avg,
                 "cpu_mhz_max": cpu_max,
                 "gov": gov,
                 "epp": epp,
+                "power_profile": last_pp,
             }
             if self._has_nvidia:
                 g = _query_nvidia_smi(include_name=False)
@@ -956,8 +1062,11 @@ class HardwareMonitor:
             if c_avg > 0 and (max(cpu_maxs) - min(cpu_maxs)) / c_avg > 0.15:
                 taint_reasons.append(f"unstable peak CPU clock during recording ({min(cpu_maxs):.0f}-{max(cpu_maxs):.0f} MHz, avg {c_avg:.0f})")
 
+        win_pps = [str(s["power_profile"]) for s in win if s.get("power_profile")]
+        eff_pp = max(dict.fromkeys(win_pps), key=win_pps.count) if win_pps else self.power_profile
+
         env_info: dict[str, Any] = {
-            "power_profile": self.power_profile,
+            "power_profile": eff_pp,
             "cpu_governor": eff_gov,
             "cpu_epp": eff_epp,
             "cpu_governor_changed": gov_changed,
@@ -1073,6 +1182,11 @@ def launch_prbf2(
     env["WINEDLLOVERRIDES"] = ";".join(overrides)
     if args.dxvk_hud:
         env["DXVK_HUD"] = args.dxvk_hud
+    if getattr(args, "wayland", False):
+        if "WAYLAND_DISPLAY" in env:
+            env.pop("DISPLAY", None)
+        else:
+            print("[prbench] WARNING: --wayland requested, but WAYLAND_DISPLAY is unset; keeping DISPLAY")
 
     overlay_on = default_overlay
     if args.overlay is not None:
@@ -1184,42 +1298,43 @@ def launch_prbf2(
     hwmon = HardwareMonitor(interval_sec=0.25)
     swapchain_recreations: list[int] = []
     swapchain_errors: list[int] = []
-    hwmon.start()
     returncode = -1
-    try:
-        child = subprocess.Popen(
-            game_cmd,
-            cwd=str(RUNTIME_DIR),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
-        assert child.stdout is not None
-        for line in child.stdout:
-            sys.stdout.write(line)
-            if "recreating swapchain" in line:
-                swapchain_recreations.append(int(time.time() * 1000))
-            elif "Surface does not allow swapchain creation" in line:
-                swapchain_errors.append(int(time.time() * 1000))
-        returncode = child.wait()
-    finally:
-        hwmon.stop()
-        if ffmpeg_proc is not None:
-            try:
-                ffmpeg_proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                # If PRBF2 exited before opening the FIFO, unblock ffmpeg cleanly
-                ffmpeg_proc.terminate()
+    with HostClockLock(enabled=bool(getattr(args, "lock_clocks", False))):
+        hwmon.start()
+        try:
+            child = subprocess.Popen(
+                game_cmd,
+                cwd=str(RUNTIME_DIR),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+            assert child.stdout is not None
+            for line in child.stdout:
+                sys.stdout.write(line)
+                if "recreating swapchain" in line:
+                    swapchain_recreations.append(int(time.time() * 1000))
+                elif "Surface does not allow swapchain creation" in line:
+                    swapchain_errors.append(int(time.time() * 1000))
+            returncode = child.wait()
+        finally:
+            hwmon.stop()
+            if ffmpeg_proc is not None:
                 try:
-                    ffmpeg_proc.wait(timeout=5)
+                    ffmpeg_proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:
-                    ffmpeg_proc.kill()
-            if fifo_path is not None and fifo_path.exists():
-                fifo_path.unlink()
+                    # If PRBF2 exited before opening the FIFO, unblock ffmpeg cleanly
+                    ffmpeg_proc.terminate()
+                    try:
+                        ffmpeg_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        ffmpeg_proc.kill()
+                if fifo_path is not None and fifo_path.exists():
+                    fifo_path.unlink()
 
     # Seed profile if this was the very first prefix initialization
     seed_video_profile(rt, args.width, args.height, quality=args.quality, aa=args.aa)
@@ -2235,6 +2350,16 @@ def add_common_launch_args(p: argparse.ArgumentParser) -> None:
         "--gamescope",
         action="store_true",
         help="Run PRBF2 inside an isolated gamescope nested compositor for guaranteed focus",
+    )
+    p.add_argument(
+        "--wayland",
+        action="store_true",
+        help="Prefer native Wine Wayland driver (unsets DISPLAY when WAYLAND_DISPLAY is set)",
+    )
+    p.add_argument(
+        "--lock-clocks",
+        action="store_true",
+        help="Temporarily lock NVIDIA GPU clocks, CPU performance governor, HWP boost, and C-states (restores on exit; requires passwordless sudo)",
     )
 
 
