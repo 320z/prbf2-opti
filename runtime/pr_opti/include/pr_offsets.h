@@ -618,9 +618,12 @@ constexpr uintptr_t kVtable_RaParam_LightRecordPtr     = 0x1DD3FC;
 
 // LightManager vtable & slots
 constexpr uintptr_t kVtable_LightManager           = 0x21AAF0;
+constexpr uintptr_t kFn_LightMgr_GatherForSphere   = 0x0F3FF0; // slot +0x01C
 constexpr uintptr_t kFn_LightMgr_GatherForGeometry = 0x0F1EB0; // slot +0x020
 constexpr uintptr_t kFn_LightMgr_SampleShadow      = 0x0F23D0; // slot +0x2C4
 constexpr uintptr_t kFn_LightMgr_SampleShadowIO    = 0x0F2130; // slot +0x2C8
+constexpr uintptr_t kFlag_LightMgr_SphereInit      = 0x2395B4; // lazy first-call init flag read in gatherLightsForSphere
+constexpr int kSlot_LightMgr_GatherForSphere       = 0x1C / 4;
 constexpr int kSlot_LightMgr_GatherForGeometry     = 0x20 / 4;
 
 constexpr int kSlot_Undergrowth_Render          = 0x20 / 4;

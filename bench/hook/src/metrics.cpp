@@ -408,10 +408,10 @@ std::string classifyCtabSymbols(const std::string& lowerSymbols) {
     if (containsAny(lowerSymbols, {"roadfade", "roadlightmap", "fadevalues"})) return "Road";
     if (containsAny(lowerSymbols, {"lowdetail", "yplane", "xplane", "zplane", "morphdelta", "componentselector", "detailtex", "terrain"})) return "Terrain";
     if (containsAny(lowerSymbols, {"waterheight", "wavedir", "wateranim", "waterfog", "refraction", "foam"})) return "Water";
+    if (containsAny(lowerSymbols, {"_hemishadowaltitude", "particle", "billboard", "emissive"})) return "Particle/FX";
+    if (containsAny(lowerSymbols, {"matbones", "samplewreck", "bundledmesh", "bmlight"})) return "BundledMesh";
+    if (containsAny(lowerSymbols, {"geombones", "geombonematrix", "mbonematrices", "bonematrix", "skin"})) return "SkinnedMesh";
     if (containsAny(lowerSymbols, {"shadowmap", "lightviewproj", "zbias", "depthbias", "shadow"})) return "ShadowMap";
-    if (containsAny(lowerSymbols, {"mbonematrices", "bonematrix", "geombonematrix", "skin"})) return "Skinned/BundledMesh";
-    if (containsAny(lowerSymbols, {"samplewreck", "bundledmesh", "bmlight"})) return "BundledMesh";
-    if (containsAny(lowerSymbols, {"particle", "billboard", "emissive"})) return "Particle/FX";
     if (containsAny(lowerSymbols, {"skydome", "cloud", "flare", "bloom", "postprocess", "nvg", "thermal"})) return "Sky/Post";
     if (containsAny(lowerSymbols, {"sampledetailmap", "samplebasemap", "samplecolormap"})) return "StaticMesh";
     return "";

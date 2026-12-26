@@ -23,23 +23,38 @@ using FnGatherLightsForGeometry = void (__attribute__((thiscall)) *)(
     uint32_t forbidden,
     int occlusionTest);
 
+using FnGatherLightsForSphere = void (__attribute__((thiscall)) *)(
+    void* self,
+    const float* pos,
+    float radius,
+    VC71Vector<void*>* out,
+    uint32_t maxLights,
+    uint32_t required,
+    uint32_t forbidden,
+    int occlusionTest);
+
 using FnSampleShadowMap = float (__attribute__((thiscall)) *)(void* self, float x, float z);
 
 uint8_t* g_rendBase = nullptr;
 bool g_enabled = false;
 bool g_vtblMismatchLogged = false;
+bool g_sphereDone = false;
 bool g_gatherDone = false;
 bool g_shadowDone = false;
 bool g_shadowIODone = false;
+bool g_sphereAttached = false;
 bool g_gatherAttached = false;
 bool g_shadowAttached = false;
 bool g_shadowIOAttached = false;
 LogFn g_logFn = nullptr;
+FnGatherLightsForSphere g_origGatherSphere = nullptr;
 FnGatherLightsForGeometry g_origGather = nullptr;
 FnSampleShadowMap g_origSampleShadow = nullptr;
 FnSampleShadowMap g_origSampleShadowIO = nullptr;
 
 bool g_logEnabled = false;
+uint64_t g_statSphereFastSkips = 0;
+uint64_t g_statSphereFullCalls = 0;
 uint64_t g_statFastSkips = 0;
 uint64_t g_statFullCalls = 0;
 std::atomic<uint32_t> g_statSampleShadowCalls{0};
@@ -179,6 +194,34 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookGatherLightsForGeometry(
     g_origGather(self, geometry, out, maxLights, required, forbidden, occlusionTest);
 }
 
+// Verified retail LightManager::gatherLightsForSphere (RendDX9+0x0F3FF0, slot +0x1C, ret 0x1C):
+// After lazy first-call init flag (0x2395B4) clears, empty visibleLights (+0x1D4 == +0x1D8)
+// jumps straight to exit without touching out or CollisionManager/ObjectManager+0x60.
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookGatherLightsForSphere(
+    void* self,
+    const float* pos,
+    float radius,
+    VC71Vector<void*>* out,
+    uint32_t maxLights,
+    uint32_t required,
+    uint32_t forbidden,
+    int occlusionTest) {
+    if (self && g_rendBase) {
+        const uint8_t initFlag = *reinterpret_cast<const uint8_t*>(
+            g_rendBase + proffsets::renddx9::kFlag_LightMgr_SphereInit);
+        if (initFlag == 0u) {
+            const auto* visLights = reinterpret_cast<const VC71Vector<void*>*>(
+                static_cast<const uint8_t*>(self) + 0x1D0);
+            if (visLights->first == visLights->last) {
+                if (g_logEnabled) ++g_statSphereFastSkips;
+                return;
+            }
+        }
+    }
+    if (g_logEnabled) ++g_statSphereFullCalls;
+    g_origGatherSphere(self, pos, radius, out, maxLights, required, forbidden, occlusionTest);
+}
+
 bool patchVtblSlotExpected(void** vtbl, int slot, void* expected, void* replacement,
                            void** outOrig, const char* label, bool& outAttached) {
     if (vtbl[slot] == replacement) {
@@ -202,9 +245,11 @@ void initLightManagerOpt(HMODULE rendMod, const Config& cfg, LogFn logFn) {
     g_logEnabled = cfg.logEnabled;
     g_lightMgrAttached = !g_enabled;
     g_vtblMismatchLogged = false;
+    g_sphereDone = false;
     g_gatherDone = false;
     g_shadowDone = false;
     g_shadowIODone = false;
+    g_sphereAttached = false;
     g_gatherAttached = false;
     g_shadowAttached = false;
     g_shadowIOAttached = false;
@@ -216,7 +261,7 @@ void tryAttachLightManagerHook() {
         g_lightMgrAttached = true;
         return;
     }
-    if (g_gatherDone && g_shadowDone && g_shadowIODone) {
+    if (g_sphereDone && g_gatherDone && g_shadowDone && g_shadowIODone) {
         g_lightMgrAttached = true;
         return;
     }
@@ -240,6 +285,17 @@ void tryAttachLightManagerHook() {
 
     using namespace proffsets::renddx9;
     bool newlyTried = false;
+    if (!g_sphereDone) {
+        newlyTried = true;
+        void* orig = nullptr;
+        if (patchVtblSlotExpected(vtbl, kSlot_LightMgr_GatherForSphere,
+                                  g_rendBase + kFn_LightMgr_GatherForSphere,
+                                  reinterpret_cast<void*>(&hookGatherLightsForSphere),
+                                  &orig, "gatherLightsForSphere", g_sphereAttached)) {
+            if (orig) g_origGatherSphere = reinterpret_cast<FnGatherLightsForSphere>(orig);
+        }
+        g_sphereDone = true;
+    }
     if (!g_gatherDone) {
         newlyTried = true;
         void* orig = nullptr;
@@ -277,12 +333,13 @@ void tryAttachLightManagerHook() {
     }
 
     const int shadowHooks = (g_shadowAttached ? 1 : 0) + (g_shadowIOAttached ? 1 : 0);
-    const bool anyAttached = g_gatherAttached || g_shadowAttached || g_shadowIOAttached;
+    const bool anyAttached = g_sphereAttached || g_gatherAttached || g_shadowAttached || g_shadowIOAttached;
     g_lightMgrAttached = true;
 
     if (newlyTried && anyAttached && g_logFn) {
-        g_logFn("LightManager Phase 1B/4C hooks installed (mgr=%p gather=%d origGather=%p shadowHooks=%d/2)",
-                mgr, g_gatherAttached ? 1 : 0, reinterpret_cast<void*>(g_origGather), shadowHooks);
+        g_logFn("LightManager Phase 1B/4C/T2 hooks installed (mgr=%p sphere=%d gather=%d origGather=%p shadowHooks=%d/2)",
+                mgr, g_sphereAttached ? 1 : 0, g_gatherAttached ? 1 : 0,
+                reinterpret_cast<void*>(g_origGather), shadowHooks);
     }
 }
 
@@ -290,13 +347,16 @@ void logLightManagerStats(LogFn logFn) {
     if (!logFn) return;
     const uint32_t sampleShadow = g_statSampleShadowCalls.load(std::memory_order_relaxed);
     const uint32_t sampleShadowIO = g_statSampleShadowIOCalls.load(std::memory_order_relaxed);
-    if (g_statFastSkips == 0 && g_statFullCalls == 0 &&
+    if (g_statSphereFastSkips == 0 && g_statSphereFullCalls == 0 &&
+        g_statFastSkips == 0 && g_statFullCalls == 0 &&
         sampleShadow == 0u && sampleShadowIO == 0u) {
         return;
     }
-    logFn("LightManager stats: fastSkips=%llu fullCalls=%llu sampleShadow=%u sampleShadowIO=%u",
+    logFn("LightManager stats: fastSkips=%llu fullCalls=%llu sphereSkips=%llu sphereFull=%llu sampleShadow=%u sampleShadowIO=%u",
           static_cast<unsigned long long>(g_statFastSkips),
           static_cast<unsigned long long>(g_statFullCalls),
+          static_cast<unsigned long long>(g_statSphereFastSkips),
+          static_cast<unsigned long long>(g_statSphereFullCalls),
           sampleShadow,
           sampleShadowIO);
 }

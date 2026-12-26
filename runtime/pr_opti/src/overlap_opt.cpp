@@ -239,6 +239,8 @@ std::atomic<uint32_t> g_maxUsPsmWorker{0};
 uint64_t g_statSoundAsync = 0;
 uint64_t g_statSoundSync = 0;
 uint64_t g_statSoundJoinWaits = 0;
+uint64_t g_statSoundDrawBypass = 0;
+uint64_t g_statSoundDrawJoin = 0;
 int64_t  g_ticksSoundJoinWait = 0;
 int64_t  g_maxTicksSoundJoinWait = 0;
 std::atomic<uint32_t> g_usSoundWorker{0};
@@ -416,11 +418,29 @@ PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt)
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmOnPathDraw(void* self, bool firstPerson, bool secondPass) {
     // Stage 1 (ParticleMgr::update) must complete before particles draw.
     joinPsmIfNeeded();
-    // Stage 2 (BfSound::update) must also complete before ParticleMgr::draw: particle lighting
-    // calls LightManager::gatherLightsForSphere(..., occlusionTest=1) (RendDX9+0x14A695), which
-    // races with BF2Audio occlusion raycasts on CollisionManager/ObjectManager+0x60 when fast
-    // instanced flushWorld reaches ParticleMgr::draw before BfSound::update finishes.
-    joinSoundIfNeeded();
+    // Stage 2 (BfSound::update) only needs to complete before ParticleMgr::draw when
+    // LightManager::visibleLights (+0x1D0) is non-empty. Retail gatherLightsForSphere
+    // (RendDX9+0x0F3FF0) verified to exit immediately when [mgr+0x1D4] == [mgr+0x1D8]
+    // with zero CollisionManager/ObjectManager+0x60 raycasts, and the rest of the
+    // PSM::onPathDraw call tree never touches ObjectManager+0x60.
+    bool needSoundJoin = true;
+    if (g_rendBase) {
+        const auto* mgr = *reinterpret_cast<const uint8_t* const*>(
+            g_rendBase + proffsets::renddx9::kGlobal_LightManager);
+        if (mgr) {
+            const auto* first = *reinterpret_cast<void* const* const*>(mgr + 0x1D4);
+            const auto* last  = *reinterpret_cast<void* const* const*>(mgr + 0x1D8);
+            if (first == last) {
+                needSoundJoin = false;
+            }
+        }
+    }
+    if (needSoundJoin) {
+        if (g_logEnabled) ++g_statSoundDrawJoin;
+        joinSoundIfNeeded();
+    } else if (g_logEnabled) {
+        ++g_statSoundDrawBypass;
+    }
     g_origPsmOnPathDraw(self, firstPerson, secondPass);
 }
 
@@ -658,7 +678,7 @@ void logOverlapStats(LogFn logFn) {
     const double sndAvgWait   = g_statSoundAsync
         ? (g_ticksSoundJoinWait * toMs / g_statSoundAsync) : 0.0;
     logFn("overlap stats: psmAsync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms maxWait=%.2fms waits=%llu) "
-          "soundAsync=%llu sync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms maxWait=%.2fms waits=%llu)",
+          "soundAsync=%llu sync=%llu (worker=%.3fms maxW=%.2fms wait=%.3fms maxWait=%.2fms waits=%llu drawBypass=%llu drawJoin=%llu)",
           static_cast<unsigned long long>(g_statPsmAsync), psmAvgWorker, psmMaxWorker,
           psmAvgWait, g_maxTicksPsmJoinWait * toMs,
           static_cast<unsigned long long>(g_statPsmJoinWaits),
@@ -666,7 +686,9 @@ void logOverlapStats(LogFn logFn) {
           static_cast<unsigned long long>(g_statSoundSync),
           sndAvgWorker, sndMaxWorker,
           sndAvgWait, g_maxTicksSoundJoinWait * toMs,
-          static_cast<unsigned long long>(g_statSoundJoinWaits));
+          static_cast<unsigned long long>(g_statSoundJoinWaits),
+          static_cast<unsigned long long>(g_statSoundDrawBypass),
+          static_cast<unsigned long long>(g_statSoundDrawJoin));
 }
 
 } // namespace propti
