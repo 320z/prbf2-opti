@@ -111,7 +111,7 @@ public:
     }
 
 private:
-    static DWORD WINAPI threadEntry(LPVOID raw) {
+    PR_HOOK_ALIGN static DWORD WINAPI threadEntry(LPVOID raw) {
         static_cast<AsyncLane*>(raw)->run();
         return 0;
     }
@@ -339,7 +339,7 @@ void flushPendingSoundSync() {
 // even when mt_enqueue=0 and mt_overlap=1!)
 // ---------------------------------------------------------------------------
 
-void __attribute__((thiscall)) hookTerrainWorldBegin(void* self) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookTerrainWorldBegin(void* self) {
     // Safety fallback when mt_enqueue=0: ensures PSM is joined and BfSound::update is launched
     // right after Terrain::worldBegin (when mt_enqueue=1, PSM was already joined at enqueue begin
     // and sound was already launched at enqueue end, so both calls here are O(1) no-ops).
@@ -385,7 +385,7 @@ void ensureTerrainHooked() {
 // ParticleSystemManager hooks
 // ---------------------------------------------------------------------------
 
-void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt) {
     ensureTerrainHooked();
     ++g_renderFrameSeq;
     g_stage2LaunchedThisFrame = false;
@@ -405,7 +405,7 @@ void __attribute__((thiscall)) hookPsmUpdate(void* self, float dt) {
     }
 }
 
-void __attribute__((thiscall)) hookPsmOnPathDraw(void* self, bool firstPerson, bool secondPass) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmOnPathDraw(void* self, bool firstPerson, bool secondPass) {
     // Stage 1 (ParticleMgr::update) must complete before particles draw.
     joinPsmIfNeeded();
     // Stage 2 (BfSound::update) must also complete before ParticleMgr::draw: particle lighting
@@ -416,32 +416,32 @@ void __attribute__((thiscall)) hookPsmOnPathDraw(void* self, bool firstPerson, b
     g_origPsmOnPathDraw(self, firstPerson, secondPass);
 }
 
-void* __attribute__((thiscall)) hookPsmCreateInstance(void* self, void* tmpl) {
+PR_HOOK_ALIGN void* __attribute__((thiscall)) hookPsmCreateInstance(void* self, void* tmpl) {
     joinPsmIfNeeded();
     return g_origPsmCreateInst(self, tmpl);
 }
 
-void __attribute__((thiscall)) hookPsmRemoveInstance(void* self, void* inst) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmRemoveInstance(void* self, void* inst) {
     joinPsmIfNeeded();
     g_origPsmRemoveInst(self, inst);
 }
 
-void __attribute__((thiscall)) hookPsmClearAll(void* self) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmClearAll(void* self) {
     joinPsmIfNeeded();
     g_origPsmClearAll(self);
 }
 
-void __attribute__((thiscall)) hookPsmTogglePause(void* self) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmTogglePause(void* self) {
     joinPsmIfNeeded();
     g_origPsmTogglePause(self);
 }
 
-void __attribute__((thiscall)) hookPsmApplySettings(void* self, const void* cfg) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmApplySettings(void* self, const void* cfg) {
     joinPsmIfNeeded();
     g_origPsmApplySettings(self, cfg);
 }
 
-void __attribute__((thiscall)) hookPsmClearMeshList(void* self) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookPsmClearMeshList(void* self) {
     joinPsmIfNeeded();
     g_origPsmClearMeshList(self);
 }
@@ -450,7 +450,7 @@ void __attribute__((thiscall)) hookPsmClearMeshList(void* self) {
 // BfSound hooks
 // ---------------------------------------------------------------------------
 
-void __attribute__((thiscall)) hookSoundUpdateDemo(void* self, int steps, const Mat4* listener,
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUpdateDemo(void* self, int steps, const Mat4* listener,
                                                    const Vec3* velocity, bool windActive) {
     joinSoundIfNeeded();
     if (g_pendingSound.valid) {
@@ -477,7 +477,7 @@ void __attribute__((thiscall)) hookSoundUpdateDemo(void* self, int steps, const 
     ++g_statSoundSync;
 }
 
-void __attribute__((thiscall)) hookSoundUpdateLive(void* self, int steps) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoundUpdateLive(void* self, int steps) {
     joinSoundIfNeeded();
     if (g_pendingSound.valid) {
         flushPendingSoundSync();

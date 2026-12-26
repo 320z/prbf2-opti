@@ -1,4 +1,5 @@
 #include "diag.h"
+#include "timing.h"
 
 #include <cpuid.h>
 #include <tlhelp32.h>
@@ -304,7 +305,7 @@ bool tryWriteMinidump(const char* dmpPath, EXCEPTION_POINTERS* ep) noexcept {
     return ok != FALSE;
 }
 
-LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
+PR_HOOK_ALIGN LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
     if (!g_crash.handled.exchange(true, std::memory_order_acq_rel)) {
         // Cross-DLL dedup so if both pr_opti.dll and pr_qol.dll are loaded, only one writes the report.
         char evName[64];
@@ -619,7 +620,7 @@ struct BinVerifyMapping {
 BinVerifyMapping g_binVerifyMapping{};
 INIT_ONCE g_binVerifyOnce = INIT_ONCE_STATIC_INIT;
 
-BOOL CALLBACK initSharedBinVerifyOnce(PINIT_ONCE, PVOID, PVOID*) {
+PR_HOOK_ALIGN BOOL CALLBACK initSharedBinVerifyOnce(PINIT_ONCE, PVOID, PVOID*) {
     BinVerifyMapping m{};
     const DWORD pid = GetCurrentProcessId();
     char mapName[64];

@@ -9,6 +9,14 @@
 #include <cstdint>
 #include <cstring>
 
+#ifndef PR_HOOK_ALIGN
+#if defined(__i386__) && (defined(__GNUC__) || defined(__clang__))
+#define PR_HOOK_ALIGN __attribute__((force_align_arg_pointer))
+#else
+#define PR_HOOK_ALIGN
+#endif
+#endif
+
 namespace propti {
 
 using LogFn = void (*)(const char*, ...);

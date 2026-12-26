@@ -93,7 +93,7 @@ struct ParamCacheScope {
 // ---------------------------------------------------------------------------
 // T2: Global Effect::setTechnique 64-entry direct-mapped cache
 // ---------------------------------------------------------------------------
-uint8_t __attribute__((thiscall)) hookEffectSetTechnique(void* self, const VC71String* name) {
+PR_HOOK_ALIGN uint8_t __attribute__((thiscall)) hookEffectSetTechnique(void* self, const VC71String* name) {
     if (!self || !name) {
         return g_origSetTechnique(self, name);
     }
@@ -178,12 +178,12 @@ bool installEffectSetTechniqueDetour(uint8_t* rendBase, TerrainOptLogFn logFn) {
 // ---------------------------------------------------------------------------
 // T3: Per-patch EffectParameter::setValue deduplication in drawMain/drawFinal
 // ---------------------------------------------------------------------------
-void __attribute__((thiscall)) hookTerrainDrawMain(void* self) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookTerrainDrawMain(void* self) {
     ParamCacheScope scope;
     g_origDrawMain(self);
 }
 
-void __attribute__((thiscall)) hookTerrainDrawFinal(void* self) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookTerrainDrawFinal(void* self) {
     ParamCacheScope scope;
     g_origDrawFinal(self);
 }
@@ -203,15 +203,15 @@ inline void terrainSetTexCached(TexParamSlot& slot, void* param, void** vptr, co
     fn(param, val, 0u);
 }
 
-void __attribute__((fastcall)) terrainSetTex0Cached(void* param, void** vptr, const void* val) {
+PR_HOOK_ALIGN void __attribute__((fastcall)) terrainSetTex0Cached(void* param, void** vptr, const void* val) {
     terrainSetTexCached(g_paramCache.tex0, param, vptr, val);
 }
 
-void __attribute__((fastcall)) terrainSetTex5Cached(void* param, void** vptr, const void* val) {
+PR_HOOK_ALIGN void __attribute__((fastcall)) terrainSetTex5Cached(void* param, void** vptr, const void* val) {
     terrainSetTexCached(g_paramCache.tex5, param, vptr, val);
 }
 
-void __attribute__((fastcall)) terrainSetScaleUVCached(void* param, void** vptr, float val) {
+PR_HOOK_ALIGN void __attribute__((fastcall)) terrainSetScaleUVCached(void* param, void** vptr, float val) {
     uint32_t bits = 0;
     std::memcpy(&bits, &val, 4);
     if (g_paramCache.active && g_paramCache.scaleValid &&
@@ -229,7 +229,7 @@ void __attribute__((fastcall)) terrainSetScaleUVCached(void* param, void** vptr,
     fn(param, val);
 }
 
-void __attribute__((fastcall)) terrainSetColorLightCached(void* param, const float* xy, void** vptr) {
+PR_HOOK_ALIGN void __attribute__((fastcall)) terrainSetColorLightCached(void* param, const float* xy, void** vptr) {
     uint32_t b0 = 0;
     uint32_t b1 = 0;
     std::memcpy(&b0, &xy[0], 4);

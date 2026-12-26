@@ -70,7 +70,7 @@ uint64_t g_statGasEmptySkips = 0;
 uint64_t g_statGasCachedRuns = 0;
 uint64_t g_statGasBlursTriggered = 0;
 
-void __attribute__((thiscall)) hookPlayerHandleGasClouds(void* player, float dt) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookPlayerHandleGasClouds(void* player, float dt) {
     ++g_statGasCalls;
     void* psm = g_psmGlobalPtr ? *g_psmGlobalPtr : nullptr;
     void* renderer = g_rendererGlobalPtr ? *g_rendererGlobalPtr : nullptr;
@@ -190,7 +190,7 @@ uint64_t g_statStreamSkip = 0;
 int64_t g_ticksOrigGeomStream = 0;
 int64_t g_maxTicksOrigGeomStream = 0;
 
-void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookGeomStreamTick(void* renderer) {
     // Join deferred Stage 2 audio lane strictly at the end of Renderer::renderFrame()
     // (after ParticleMgr::draw + PostProduction + HudMgr::render + EndScene + Present).
     onRenderFrameEndOverlapHook();
@@ -330,7 +330,7 @@ inline void pushInterpEntry(FrameInterpRaw* self, void* obj, const Mat4& mat) {
     }
 }
 
-void __attribute__((thiscall)) hookFrameInterpObject(FrameInterpRaw* self, void* obj, float fraction) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookFrameInterpObject(FrameInterpRaw* self, void* obj, float fraction) {
     using FnGetPtr = void* (__attribute__((thiscall)) *)(void*);
     using FnGetMat = const Mat4& (__attribute__((thiscall)) *)(void*);
     using FnSetMat = void (__attribute__((thiscall)) *)(void*, const Mat4&);
@@ -570,7 +570,7 @@ INIT_ONCE g_skelTlsOnce = INIT_ONCE_STATIC_INIT;
 SRWLOCK g_skelTlsListLock = SRWLOCK_INIT;
 std::vector<SkelTlsScratch*> g_skelTlsAllocs;
 
-BOOL CALLBACK initSkelTlsOnce(PINIT_ONCE, PVOID, PVOID*) {
+PR_HOOK_ALIGN BOOL CALLBACK initSkelTlsOnce(PINIT_ONCE, PVOID, PVOID*) {
     g_skelTlsIndex = TlsAlloc();
     return TRUE;
 }
@@ -1046,7 +1046,7 @@ inline void pushBoneStageIdx(BoneStagingSlot& slot, float weight, int stageIdx) 
     slot.count = count + 1;
 }
 
-void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSkeletonExecuteAnimations(SkeletonRaw* skel) {
     if (!skel) return;
     if (g_logEnabled) g_statSkelExecCalls.fetch_add(1u, std::memory_order_relaxed);
 
@@ -1526,7 +1526,7 @@ void fastPrepareSpriteEmitter(uint8_t* self, uint8_t* emit, uint8_t* tmpl,
     }
 }
 
-void __attribute__((thiscall)) hookSpriteParticlePrep(
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSpriteParticlePrep(
     void* rawSelf, void* view, VC71Vector<void*>* emitList, float frameDt, uint32_t flag1P) {
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     ++g_statSpritePrepCalls;
@@ -1718,7 +1718,7 @@ inline SoldierFrameAnimSlot& lookupSoldierFrameAnimSlot(void* obj, uint32_t fram
     return base[victim];
 }
 
-void __attribute__((thiscall)) hookSoldierUpdateAnimSystems(void* soldier, float dt) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookSoldierUpdateAnimSystems(void* soldier, float dt) {
     const auto* sb = static_cast<const uint8_t*>(soldier);
     // Dead ragdoll: retail updateAnimationSystems starts with `if (m_ragDoll) return;`.
     if (*reinterpret_cast<void* const*>(sb + 0x254) != nullptr) {
@@ -1914,7 +1914,7 @@ uint64_t g_statRagRunSleep = 0;
 uint64_t g_statRagSkipAwake = 0;
 uint64_t g_statRagSkipSleep = 0;
 
-void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t sortFromViewerRaw,
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookRagDollUpdateInstances(void* self, uint32_t sortFromViewerRaw,
                                                           const Vec3* viewerPos, const Vec3* viewerDir,
                                                           float dt) {
     if (!self || !g_fnRagDollUpdate) return;

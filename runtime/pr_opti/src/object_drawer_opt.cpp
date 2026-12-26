@@ -621,7 +621,7 @@ using FnODFloat = void (__attribute__((thiscall)) *)(ObjectDrawerRaw*, float);
 FnODFloat g_origUpdateVisible = nullptr;
 FnODFloat g_origDraw = nullptr;
 
-void __attribute__((thiscall)) hookObjectDrawerUpdateVisible(ObjectDrawerRaw* self, float time) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerUpdateVisible(ObjectDrawerRaw* self, float time) {
     ++g_visFrameCounter;
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     g_origUpdateVisible(self, time);
@@ -629,7 +629,7 @@ void __attribute__((thiscall)) hookObjectDrawerUpdateVisible(ObjectDrawerRaw* se
     ++g_statUpdateVisCalls;
 }
 
-void __attribute__((thiscall)) hookObjectDrawerDraw(ObjectDrawerRaw* self, float time) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerDraw(ObjectDrawerRaw* self, float time) {
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     g_origDraw(self, time);
     if (g_logEnabled) g_ticksDraw += (qpcNow() - t0);
@@ -654,7 +654,7 @@ inline uint32_t fastGeomSortKey(void* geom) {
     return geomSortKey(geom);
 }
 
-void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/, void** first, void** last, uint32_t /*comp*/) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerSort(int /*count*/, void** first, void** last, uint32_t /*comp*/) {
     g_visDistCandValid = false;
     if (!first || !last || last <= first) return;
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;
@@ -759,7 +759,7 @@ inline void normalizeNormal(float& nx, float& ny, float& nz) {
     nz *= invLen;
 }
 
-void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vector<void*>* objects) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookBuildOccluders(ObjectDrawerRaw* self, VC71Vector<void*>* objects) {
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     ++g_statBuildCalls;
     g_flatPlanes.clear();
@@ -983,7 +983,7 @@ void cullSliceWorker(uint32_t begin, uint32_t end, uint32_t /*workerIdx*/, void*
     }
 }
 
-void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* self, VC71Vector<void*>* set) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookCullObjects(ObjectDrawerRaw* self, VC71Vector<void*>* set) {
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     ++g_statCullCalls;
     if (!self || !set || set->empty()) return;
@@ -1055,7 +1055,7 @@ inline bool hasActiveWeakTarget(const uint8_t* fieldPtr) {
     return *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(ctrl) + 0x04) != nullptr;
 }
 
-void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, VC71Vector<void*>* set, float time) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, VC71Vector<void*>* set, float time) {
     const bool prevCandValid = g_visDistCandValid;
     g_visDistCandValid = false;
     if (!self || !set || !g_visualTickPtr) return;
@@ -1217,7 +1217,7 @@ void __attribute__((thiscall)) hookVisualDistanceUpdate(ObjectDrawerRaw* self, V
 // 5. isGeometryOccluded (+0x38) & isBoundsOccluded (+0x3C) using flat arena
 // ---------------------------------------------------------------------------
 
-bool __attribute__((thiscall)) hookIsGeometryOccluded(ObjectDrawerRaw* self, void* geometry) {
+PR_HOOK_ALIGN bool __attribute__((thiscall)) hookIsGeometryOccluded(ObjectDrawerRaw* self, void* geometry) {
     if (!self || !self->byte60 || !geometry || g_flatRanges.empty()) return false;
 
     const Mat4* transform = geomTransformation(geometry);
@@ -1288,7 +1288,7 @@ bool __attribute__((thiscall)) hookIsGeometryOccluded(ObjectDrawerRaw* self, voi
     return false;
 }
 
-bool __attribute__((thiscall)) hookIsBoundsOccluded(ObjectDrawerRaw* self, LocalBoundingBoxRaw* bounds) {
+PR_HOOK_ALIGN bool __attribute__((thiscall)) hookIsBoundsOccluded(ObjectDrawerRaw* self, LocalBoundingBoxRaw* bounds) {
     if (!self || !self->byte60 || !bounds || g_flatRanges.empty()) return false;
 
     if (bounds->derivedDirty && g_meshBoundsFinalize) {
@@ -1994,7 +1994,7 @@ void traverseFlatBinRootOnly(const FlatBinCache& cache, const FrustumSSE& frustu
 }
 
 // QuadTreeCuller vtable hooks (flat mobile mirror for cullerB)
-void* __attribute__((thiscall)) hookQuadTreeCreateObject(void* self, const Vec3* pos, float radius, void* obj) {
+PR_HOOK_ALIGN void* __attribute__((thiscall)) hookQuadTreeCreateObject(void* self, const Vec3* pos, float radius, void* obj) {
     void* ret = g_origQuadCreate(self, pos, radius, obj);
     if (ret && self) {
         AcquireSRWLockExclusive(&g_quadMirrorLock);
@@ -2013,7 +2013,7 @@ void* __attribute__((thiscall)) hookQuadTreeCreateObject(void* self, const Vec3*
     return ret;
 }
 
-void __attribute__((thiscall)) hookQuadTreeDestroyObject(void* self, void* cullerObj) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadTreeDestroyObject(void* self, void* cullerObj) {
     g_origQuadDestroy(self, cullerObj);
     if (cullerObj && self) {
         AcquireSRWLockExclusive(&g_quadMirrorLock);
@@ -2035,7 +2035,7 @@ void __attribute__((thiscall)) hookQuadTreeDestroyObject(void* self, void* culle
     }
 }
 
-void __attribute__((thiscall)) hookQuadTreeClear(void* self) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookQuadTreeClear(void* self) {
     g_origQuadClear(self);
     if (self) {
         AcquireSRWLockExclusive(&g_quadMirrorLock);
@@ -2047,7 +2047,7 @@ void __attribute__((thiscall)) hookQuadTreeClear(void* self) {
     }
 }
 
-void* __attribute__((thiscall)) hookQuadTreeDtor(void* self, uint32_t flags) {
+PR_HOOK_ALIGN void* __attribute__((thiscall)) hookQuadTreeDtor(void* self, uint32_t flags) {
     if (self) {
         AcquireSRWLockExclusive(&g_quadMirrorLock);
         if (QuadMirror* m = findQuadMirrorLocked(self)) {
@@ -2061,7 +2061,7 @@ void* __attribute__((thiscall)) hookQuadTreeDtor(void* self, uint32_t flags) {
 }
 
 // BinTreeCuller vtable hooks (incremental tombstone/extraLeaves + fast FlatBinTree getObjects(Frustum))
-void* __attribute__((thiscall)) hookBinTreeCreateObject(void* self, const Vec3* pos, float radius, void* obj) {
+PR_HOOK_ALIGN void* __attribute__((thiscall)) hookBinTreeCreateObject(void* self, const Vec3* pos, float radius, void* obj) {
     if (isBinTreeLocked(self)) {
         invalidateFlatCache(self, false);
         return g_origBinTreeCreate(self, pos, radius, obj);
@@ -2103,7 +2103,7 @@ void* __attribute__((thiscall)) hookBinTreeCreateObject(void* self, const Vec3* 
     return ret;
 }
 
-void __attribute__((thiscall)) hookBinTreeDestroyObject(void* self, void* cullerObj) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookBinTreeDestroyObject(void* self, void* cullerObj) {
     if (isBinTreeLocked(self)) {
         invalidateFlatCache(self, false);
         g_origBinTreeDestroy(self, cullerObj);
@@ -2144,7 +2144,7 @@ void __attribute__((thiscall)) hookBinTreeDestroyObject(void* self, void* culler
     }
 }
 
-void* __attribute__((thiscall)) hookBinTreeUpdateObject(void* self, void* cullerObj, const Vec3* pos, float radius) {
+PR_HOOK_ALIGN void* __attribute__((thiscall)) hookBinTreeUpdateObject(void* self, void* cullerObj, const Vec3* pos, float radius) {
     if (isBinTreeLocked(self)) {
         invalidateFlatCache(self, false);
         return g_origBinTreeUpdate(self, cullerObj, pos, radius);
@@ -2204,15 +2204,15 @@ void* __attribute__((thiscall)) hookBinTreeUpdateObject(void* self, void* culler
     return ret;
 }
 
-void __attribute__((thiscall)) hookBinTreeOptimize(void* self) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookBinTreeOptimize(void* self) {
     invalidateFlatCache(self, false);
     g_origBinTreeOptimize(self);
 }
-void __attribute__((thiscall)) hookBinTreeClear(void* self) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookBinTreeClear(void* self) {
     invalidateFlatCache(self, false);
     g_origBinTreeClear(self);
 }
-void* __attribute__((thiscall)) hookBinTreeDtor(void* self, uint32_t flags) {
+PR_HOOK_ALIGN void* __attribute__((thiscall)) hookBinTreeDtor(void* self, uint32_t flags) {
     invalidateFlatCache(self, true);
     return g_origBinTreeDtor(self, flags);
 }
@@ -2272,7 +2272,7 @@ void traverseBinTreeGetFrustumFrom(uint32_t startIdx, const FlatBinNode* nodes,
     }
 }
 
-void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* self, const void* frustum,
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookBinTreeGetObjectsFrustum(void* self, const void* frustum,
                                                             VC71Vector<void*>* visible,
                                                             VC71Vector<void*>* allVisible,
                                                             void* predicator) {
@@ -2682,14 +2682,14 @@ void runGetObjectsFromGridFast(ObjectManagerRaw* self, bool collision, const voi
     if (g_logEnabled) g_ticksGridPar += (qpcNow() - t1);
 }
 
-void __attribute__((thiscall)) hookGetObjectsFromGrid(ObjectManagerRaw* self, const void* frustum,
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookGetObjectsFromGrid(ObjectManagerRaw* self, const void* frustum,
                                                       VC71Vector<void*>* out, void* predicator,
                                                       uint32_t frustumTestEachObject,
                                                       float unused, float fadeStep) {
     runGetObjectsFromGridFast(self, true, frustum, out, predicator, frustumTestEachObject, unused, fadeStep);
 }
 
-void __attribute__((thiscall)) hookGetNoCollisionObjectsFromGrid(ObjectManagerRaw* self, const void* frustum,
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookGetNoCollisionObjectsFromGrid(ObjectManagerRaw* self, const void* frustum,
                                                                  VC71Vector<void*>* out, void* predicator,
                                                                  uint32_t frustumTestEachObject,
                                                                  float unused, float fadeStep) {

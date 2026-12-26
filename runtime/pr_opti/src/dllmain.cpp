@@ -46,14 +46,14 @@ FnStateMgrOnLostDevice g_origStateMgrOnLostDevice = nullptr;
 using FnStateMgrOnResetDevice = void (__attribute__((thiscall)) *)(void* self);
 FnStateMgrOnResetDevice g_origStateMgrOnResetDevice = nullptr;
 
-void __attribute__((thiscall)) hookStateMgrOnLostDevice(void* self) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnLostDevice(void* self) {
     propti::resetRaShaderCaches();
     if (g_origStateMgrOnLostDevice) {
         g_origStateMgrOnLostDevice(self);
     }
 }
 
-void __attribute__((thiscall)) hookStateMgrOnResetDevice(void* self) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnResetDevice(void* self) {
     propti::notifyDeviceReset();
     if (g_origStateMgrOnResetDevice) {
         g_origStateMgrOnResetDevice(self);
@@ -96,7 +96,7 @@ std::string getModuleDir(HMODULE mod) {
     return std::string(path);
 }
 
-BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
+PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     std::string dir = getModuleDir(g_self);
     std::string iniPath = dir + "\\pr_opti.ini";
     g_cfg = propti::loadConfig(iniPath.c_str());
@@ -319,20 +319,20 @@ void notifyDeviceReset() {
 
 extern "C" {
 
-__declspec(dllexport) int WINAPI PrOpti_Init() {
+PR_HOOK_ALIGN __declspec(dllexport) int WINAPI PrOpti_Init() {
     initOnce();
     return g_cfg.enabled ? 1 : 0;
 }
 
-__declspec(dllexport) void WINAPI PrOpti_Shutdown() {
+PR_HOOK_ALIGN __declspec(dllexport) void WINAPI PrOpti_Shutdown() {
     shutdownOnce();
 }
 
-__declspec(dllexport) int WINAPI PrOpti_Version() {
+PR_HOOK_ALIGN __declspec(dllexport) int WINAPI PrOpti_Version() {
     return 1;
 }
 
-__declspec(dllexport) void WINAPI PrOpti_SetFrameInterpGuards(int enabled) {
+PR_HOOK_ALIGN __declspec(dllexport) void WINAPI PrOpti_SetFrameInterpGuards(int enabled) {
     const bool on = (enabled != 0);
     propti::setFrameOptInterpGuards(on);
     propti::setSimFrameInterpGuards(on);
@@ -341,7 +341,7 @@ __declspec(dllexport) void WINAPI PrOpti_SetFrameInterpGuards(int enabled) {
 
 } // extern "C"
 
-BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
+PR_HOOK_ALIGN BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         g_self = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);

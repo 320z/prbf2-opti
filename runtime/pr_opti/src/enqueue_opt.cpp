@@ -1846,7 +1846,7 @@ bool tryFastBundledMeshDraw(uint8_t* bm, const FrameSnapshot& snap, RenderEntryP
     return true;
 }
 
-void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, float time) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookObjectDrawerEnqueue(ObjectDrawerRaw* self, float time) {
     // Strictly join async ParticleMgr::update before reading WindManager/LightManager or running
     // SkinnedMesh/BundledMesh height probes (which share ObjectManager+0x60's scratch std::vector).
     onEnqueueBeginOverlapHook();

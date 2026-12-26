@@ -99,7 +99,7 @@ split_and_strip() {
 }
 
 CXXFLAGS=(
-  -O2 -g -msse2 -mfpmath=sse -mstackrealign -fno-math-errno -flto -std=c++17
+  -O2 -g -msse2 -mfpmath=sse -mpreferred-stack-boundary=4 -mincoming-stack-boundary=4 -fno-math-errno -flto -std=c++17
   -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables
   -ffunction-sections -fdata-sections -fvisibility=hidden
   -Wall -Wextra -Wno-unused-parameter

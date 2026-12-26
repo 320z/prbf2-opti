@@ -9,6 +9,14 @@
 #include <cstdint>
 #include <intrin.h>
 
+#ifndef PR_HOOK_ALIGN
+#if defined(__i386__) && (defined(__GNUC__) || defined(__clang__))
+#define PR_HOOK_ALIGN __attribute__((force_align_arg_pointer))
+#else
+#define PR_HOOK_ALIGN
+#endif
+#endif
+
 namespace propti {
 
 constexpr uint32_t kMaxWorkerThreads = 16u;
@@ -26,7 +34,7 @@ inline uint64_t rdtscNow() noexcept {
 
 namespace timing_detail {
 
-inline BOOL WINAPI initQpcFreq(PINIT_ONCE, PVOID param, PVOID*) noexcept {
+PR_HOOK_ALIGN inline BOOL WINAPI initQpcFreq(PINIT_ONCE, PVOID param, PVOID*) noexcept {
     LARGE_INTEGER li{};
     if (QueryPerformanceFrequency(&li) && li.QuadPart > 0) {
         *static_cast<int64_t*>(param) = li.QuadPart;
@@ -41,7 +49,7 @@ inline int64_t cachedQpcFreq() noexcept {
     return s_freq;
 }
 
-inline BOOL WINAPI initTscPerUs(PINIT_ONCE, PVOID param, PVOID*) noexcept {
+PR_HOOK_ALIGN inline BOOL WINAPI initTscPerUs(PINIT_ONCE, PVOID param, PVOID*) noexcept {
     const int64_t freq = cachedQpcFreq();
     const int64_t qpcTarget = (freq / 1000 > 0) ? (freq / 1000) : 1;
 

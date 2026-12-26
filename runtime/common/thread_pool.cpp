@@ -64,7 +64,7 @@ struct ThreadPool::Impl {
         uint32_t idx;
     };
 
-    static DWORD WINAPI workerMain(LPVOID arg);
+    PR_HOOK_ALIGN static DWORD WINAPI workerMain(LPVOID arg);
     void runWorker(uint32_t workerIdx);
     void drainSlices(uint32_t workerIdx);
 #endif
@@ -140,7 +140,7 @@ void ThreadPool::Impl::runWorker(uint32_t workerIdx) {
     }
 }
 
-DWORD WINAPI ThreadPool::Impl::workerMain(LPVOID raw) {
+PR_HOOK_ALIGN DWORD WINAPI ThreadPool::Impl::workerMain(LPVOID raw) {
     auto* arg = reinterpret_cast<WorkerStartArg*>(raw);
     Impl* impl = arg->impl;
     uint32_t idx = arg->idx;

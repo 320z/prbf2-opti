@@ -287,7 +287,7 @@ void invalidateLooseOnly() {
     LeaveCriticalSection(&g_cs);
 }
 
-void* __fastcall hookOpen(void* self, void* /*edx*/, const VC71String* name, int mode, int access, uint32_t a6) {
+PR_HOOK_ALIGN void* __fastcall hookOpen(void* self, void* /*edx*/, const VC71String* name, int mode, int access, uint32_t a6) {
     // BF2 IFileSystem::FILEMODE_READ == 2; access 1 or 2 are write modes.
     if (mode != 2 || access == 1 || access == 2 || !name) {
         invalidateLooseOnly();
@@ -372,7 +372,7 @@ void* __fastcall hookOpen(void* self, void* /*edx*/, const VC71String* name, int
     return res;
 }
 
-bool __fastcall hookFileExists(void* self, void* /*edx*/, const VC71String* name) {
+PR_HOOK_ALIGN bool __fastcall hookFileExists(void* self, void* /*edx*/, const VC71String* name) {
     if (!name) return g_origFileExists(self, name);
     if (self != g_fileMgr || t_arcExclDepth > 0) {
         g_existsFallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -431,7 +431,7 @@ bool __fastcall hookFileExists(void* self, void* /*edx*/, const VC71String* name
     return exists;
 }
 
-VC71String* __fastcall hookGetFilePath(
+PR_HOOK_ALIGN VC71String* __fastcall hookGetFilePath(
     void* self, void* /*edx*/, VC71String* outRet, const VC71String* inPath, bool ignoreArchives) {
     if (!outRet || !inPath || !g_fnStrCtor || !g_fnStrCtorCStr ||
         self != g_fileMgr || t_arcExclDepth > 0) {
@@ -530,45 +530,45 @@ VC71String* __fastcall hookGetFilePath(
     return ret;
 }
 
-bool __fastcall hookDeleteFile(void* self, void* /*edx*/, const VC71String* name) {
+PR_HOOK_ALIGN bool __fastcall hookDeleteFile(void* self, void* /*edx*/, const VC71String* name) {
     invalidateLooseOnly();
     bool r = g_origDeleteFile(self, name);
     invalidateLooseOnly();
     return r;
 }
-bool __fastcall hookMoveFile(void* self, void* /*edx*/, const VC71String* from, const VC71String* to) {
+PR_HOOK_ALIGN bool __fastcall hookMoveFile(void* self, void* /*edx*/, const VC71String* from, const VC71String* to) {
     invalidateLooseOnly();
     bool r = g_origMoveFile(self, from, to);
     invalidateLooseOnly();
     return r;
 }
-bool __fastcall hookCopyFile(void* self, void* /*edx*/, const VC71String* from, const VC71String* to, bool overwrite) {
+PR_HOOK_ALIGN bool __fastcall hookCopyFile(void* self, void* /*edx*/, const VC71String* from, const VC71String* to, bool overwrite) {
     invalidateLooseOnly();
     bool r = g_origCopyFile(self, from, to, overwrite);
     invalidateLooseOnly();
     return r;
 }
-bool __fastcall hookWriteFile(void* self, void* /*edx*/, const VC71String* name, const void* buf, uint32_t sz, bool append) {
+PR_HOOK_ALIGN bool __fastcall hookWriteFile(void* self, void* /*edx*/, const VC71String* name, const void* buf, uint32_t sz, bool append) {
     invalidateLooseOnly();
     bool r = g_origWriteFile(self, name, buf, sz, append);
     invalidateLooseOnly();
     return r;
 }
-void* __fastcall hookMountArchive(void* self, void* /*edx*/, const VC71String* arcName, const VC71String* mountPath, bool cc) {
+PR_HOOK_ALIGN void* __fastcall hookMountArchive(void* self, void* /*edx*/, const VC71String* arcName, const VC71String* mountPath, bool cc) {
     ArcExclGuard arcGuard;
     invalidateAll();
     void* r = g_origMountArchive(self, arcName, mountPath, cc);
     invalidateAll();
     return r;
 }
-bool __fastcall hookUnmountArchive(void* self, void* /*edx*/, const VC71String* name) {
+PR_HOOK_ALIGN bool __fastcall hookUnmountArchive(void* self, void* /*edx*/, const VC71String* name) {
     ArcExclGuard arcGuard;
     invalidateAll();
     bool r = g_origUnmountArchive(self, name);
     invalidateAll();
     return r;
 }
-void __fastcall hookUnmountAll(void* self, void* /*edx*/) {
+PR_HOOK_ALIGN void __fastcall hookUnmountAll(void* self, void* /*edx*/) {
     {
         ArcExclGuard arcGuard;
         invalidateAll();
@@ -577,15 +577,15 @@ void __fastcall hookUnmountAll(void* self, void* /*edx*/) {
     }
     propti::notifyLevelReset();
 }
-void __fastcall hookAddPath(void* self, void* /*edx*/, const VC71String* path) {
+PR_HOOK_ALIGN void __fastcall hookAddPath(void* self, void* /*edx*/, const VC71String* path) {
     g_origAddPath(self, path);
     invalidateLooseOnly();
 }
-void __fastcall hookRemovePath(void* self, void* /*edx*/, const VC71String* path) {
+PR_HOOK_ALIGN void __fastcall hookRemovePath(void* self, void* /*edx*/, const VC71String* path) {
     g_origRemovePath(self, path);
     invalidateLooseOnly();
 }
-void __fastcall hookRemoveAllPaths(void* self, void* /*edx*/) {
+PR_HOOK_ALIGN void __fastcall hookRemoveAllPaths(void* self, void* /*edx*/) {
     g_origRemoveAllPaths(self);
     invalidateLooseOnly();
 }

@@ -40,7 +40,7 @@ FnReadEffectFile g_origReadEffectFile = nullptr;
 // ---------------------------------------------------------------------------
 // L1: Retail PRBF2.exe 0x005A07C0: GSIStartAvailableCheck(ecx = const char* gamename)
 // ---------------------------------------------------------------------------
-void __fastcall fastGsiStartAvailableCheck(const char* gamename) {
+PR_HOOK_ALIGN void __fastcall fastGsiStartAvailableCheck(const char* gamename) {
     if (g_exeBase) {
         char* dst = reinterpret_cast<char*>(g_exeBase + proffsets::exe::kGlobal_GSIAvailGameName);
         if (gamename) {
@@ -127,7 +127,7 @@ bool endsWithCfx(const VC71String* path) {
            std::tolower(static_cast<unsigned char>(p[n - 1])) == 'x';
 }
 
-uint32_t __fastcall hookCompileEffectReadFile(void* thisPtr, void* /*edx*/, const VC71String* path, uint8_t** outBuf) {
+PR_HOOK_ALIGN uint32_t __fastcall hookCompileEffectReadFile(void* thisPtr, void* /*edx*/, const VC71String* path, uint8_t** outBuf) {
     if (endsWithCfx(path)) {
         if (outBuf) *outBuf = nullptr;
         g_cfxDoubleReadSkips.fetch_add(1, std::memory_order_relaxed);
@@ -546,7 +546,7 @@ struct TrackingInclude {
     ID3DXIncludeMin* inner;
     std::vector<IncludeDep>* deps;
 
-    static HRESULT __stdcall vOpen(void* self, int includeType, const char* pFileName,
+    PR_HOOK_ALIGN static HRESULT __stdcall vOpen(void* self, int includeType, const char* pFileName,
                                    const void* pParentData, const void** ppData, UINT* pBytes) {
         auto* t = static_cast<TrackingInclude*>(self);
         if (!t || !t->inner || !t->inner->lpVtbl || !t->inner->lpVtbl->Open) return E_FAIL;
@@ -575,7 +575,7 @@ struct TrackingInclude {
         return hr;
     }
 
-    static HRESULT __stdcall vClose(void* self, const void* pData) {
+    PR_HOOK_ALIGN static HRESULT __stdcall vClose(void* self, const void* pData) {
         auto* t = static_cast<TrackingInclude*>(self);
         if (!t || !t->inner || !t->inner->lpVtbl || !t->inner->lpVtbl->Close) return E_FAIL;
         return t->inner->lpVtbl->Close(t->inner, pData);
@@ -648,21 +648,21 @@ struct DeferredEffectCompilerShim {
     DWORD createFlags;
     std::vector<RecordedParam> params;
 
-    static HRESULT __stdcall vStubNotImpl(void*) { return E_NOTIMPL; }
+    PR_HOOK_ALIGN static HRESULT __stdcall vStubNotImpl(void*) { return E_NOTIMPL; }
 
-    static HRESULT __stdcall vQueryInterface(void* self, const void*, void** ppv) {
+    PR_HOOK_ALIGN static HRESULT __stdcall vQueryInterface(void* self, const void*, void** ppv) {
         if (!ppv) return E_POINTER;
         *ppv = self;
         vAddRef(self);
         return S_OK;
     }
 
-    static ULONG __stdcall vAddRef(void* self) {
+    PR_HOOK_ALIGN static ULONG __stdcall vAddRef(void* self) {
         auto* s = static_cast<DeferredEffectCompilerShim*>(self);
         return static_cast<ULONG>(s->refCount.fetch_add(1, std::memory_order_relaxed) + 1);
     }
 
-    static ULONG __stdcall vRelease(void* self) {
+    PR_HOOK_ALIGN static ULONG __stdcall vRelease(void* self) {
         auto* s = static_cast<DeferredEffectCompilerShim*>(self);
         LONG r = s->refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
         if (r <= 0) {
@@ -673,7 +673,7 @@ struct DeferredEffectCompilerShim {
     }
 
     // Slot 9 (+0x24): GetParameterByName(D3DXHANDLE hParameter, LPCSTR pName)
-    static const char* __stdcall vGetParameterByName(void* self, const char* /*hParent*/, const char* pName) {
+    PR_HOOK_ALIGN static const char* __stdcall vGetParameterByName(void* self, const char* /*hParent*/, const char* pName) {
         auto* s = static_cast<DeferredEffectCompilerShim*>(self);
         if (!pName) return nullptr;
         for (size_t i = 0; i < s->params.size(); ++i) {
@@ -686,7 +686,7 @@ struct DeferredEffectCompilerShim {
     }
 
     // Slot 26 (+0x68): SetInt(D3DXHANDLE hParameter, INT n)
-    static HRESULT __stdcall vSetInt(void* self, const char* hParam, int n) {
+    PR_HOOK_ALIGN static HRESULT __stdcall vSetInt(void* self, const char* hParam, int n) {
         auto* s = static_cast<DeferredEffectCompilerShim*>(self);
         uintptr_t idx = reinterpret_cast<uintptr_t>(hParam);
         if (idx == 0 || idx > s->params.size()) return S_OK;
@@ -696,7 +696,7 @@ struct DeferredEffectCompilerShim {
     }
 
     // Slot 57 (+0xE4): SetLiteral(D3DXHANDLE hParameter, BOOL Literal)
-    static HRESULT __stdcall vSetLiteral(void* self, const char* hParam, BOOL literal) {
+    PR_HOOK_ALIGN static HRESULT __stdcall vSetLiteral(void* self, const char* hParam, BOOL literal) {
         auto* s = static_cast<DeferredEffectCompilerShim*>(self);
         uintptr_t idx = reinterpret_cast<uintptr_t>(hParam);
         if (idx == 0 || idx > s->params.size()) return S_OK;
@@ -706,7 +706,7 @@ struct DeferredEffectCompilerShim {
     }
 
     // Slot 59 (+0xEC): CompileEffect(DWORD Flags, LPD3DXBUFFER* ppEffect, LPD3DXBUFFER* ppErrorMsgs)
-    static HRESULT __stdcall vCompileEffect(void* self, DWORD compileFlags, void** ppEffect, void** ppErrorMsgs) {
+    PR_HOOK_ALIGN static HRESULT __stdcall vCompileEffect(void* self, DWORD compileFlags, void** ppEffect, void** ppErrorMsgs) {
         auto* s = static_cast<DeferredEffectCompilerShim*>(self);
         if (ppEffect) *ppEffect = nullptr;
         if (ppErrorMsgs) *ppErrorMsgs = nullptr;
@@ -844,7 +844,7 @@ struct DeferredEffectCompilerShim {
 void* DeferredEffectCompilerShim::sVtable[64] = {};
 bool DeferredEffectCompilerShim::sVtableInit = false;
 
-HRESULT __stdcall hookDiceCreateEffectCompiler(
+PR_HOOK_ALIGN HRESULT __stdcall hookDiceCreateEffectCompiler(
     const void* pSrcData, UINT SrcDataLen,
     const D3DXMacro* pDefines, void* pInclude, DWORD Flags,
     void** ppEffectCompiler, void** ppParseErrors) {
@@ -875,7 +875,7 @@ LoadOptLogFn g_l10LogFn = nullptr;
 std::atomic<uint32_t> g_l10DiagLogs{0};
 
 // Site 10B: Cached ShaderManager::loadEffectFromFile -> D3DXCreateEffect (RendDX9+0x01E459).
-HRESULT __stdcall hookShaderMgrCreateEffect(
+PR_HOOK_ALIGN HRESULT __stdcall hookShaderMgrCreateEffect(
     void* pDevice, const void* pSrcData, UINT SrcDataLen,
     const D3DXMacro* pDefines, void* pInclude, DWORD Flags,
     void* pPool, void** ppEffect, void** ppCompilationErrors) {
@@ -1096,7 +1096,7 @@ std::atomic<uint32_t> g_l11FastCalls{0};
 std::atomic<uint32_t> g_l11Fallbacks{0};
 std::atomic<int64_t>  g_l11Ticks{0};
 
-HRESULT __stdcall hookSwiffCreateTexFromMem(
+PR_HOOK_ALIGN HRESULT __stdcall hookSwiffCreateTexFromMem(
     void* pDevice, const void* pSrcData, UINT SrcDataSize, void** ppTexture) {
     const int64_t t0 = qpcNow();
     if (g_fnCreateTexFromMemEx && pDevice && pSrcData && SrcDataSize > 0 && ppTexture) {

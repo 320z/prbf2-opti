@@ -162,7 +162,7 @@ ContainerIndex& getOrBuildIndex(NameTreeContainer* self) {
     return it->second;
 }
 
-bool __fastcall hookInsert(NameTreeContainer* self, void* /*edx*/, void* sys, void* obj, const char* container) {
+PR_HOOK_ALIGN bool __fastcall hookInsert(NameTreeContainer* self, void* /*edx*/, void* sys, void* obj, const char* container) {
     if (!obj) return false;
     const char* name = getObjectName(obj);
     if (!name) return false;
@@ -228,7 +228,7 @@ void* searchChildren(NameTreeContainer* self, void* sys, const char* path) {
     return nullptr;
 }
 
-void* __fastcall hookFindObject(NameTreeContainer* self, void* /*edx*/, void* sys, const char* path) {
+PR_HOOK_ALIGN void* __fastcall hookFindObject(NameTreeContainer* self, void* /*edx*/, void* sys, const char* path) {
     if (!path) return nullptr;
     if (self->m_children) {
         if (!self->m_name) {
@@ -253,7 +253,7 @@ void* __fastcall hookFindObject(NameTreeContainer* self, void* /*edx*/, void* sy
     return nullptr;
 }
 
-bool __fastcall hookEraseObject(NameTreeContainer* self, void* /*edx*/, void* sys, void* obj) {
+PR_HOOK_ALIGN bool __fastcall hookEraseObject(NameTreeContainer* self, void* /*edx*/, void* sys, void* obj) {
     bool ok = g_origEraseObj(reinterpret_cast<NameTreeNode*>(self), sys, obj);
     if (ok) {
         auto it = g_containers.find(self);
@@ -262,7 +262,7 @@ bool __fastcall hookEraseObject(NameTreeContainer* self, void* /*edx*/, void* sy
     return ok;
 }
 
-bool __fastcall hookEraseNode(NameTreeContainer* self, void* /*edx*/, void* sys, NameTreeNode* target) {
+PR_HOOK_ALIGN bool __fastcall hookEraseNode(NameTreeContainer* self, void* /*edx*/, void* sys, NameTreeNode* target) {
     bool ok = g_origEraseNode(reinterpret_cast<NameTreeNode*>(self), sys, target);
     if (ok) {
         auto it = g_containers.find(self);
@@ -271,22 +271,22 @@ bool __fastcall hookEraseNode(NameTreeContainer* self, void* /*edx*/, void* sys,
     return ok;
 }
 
-bool __fastcall hookContainerClose(NameTreeContainer* self, void* /*edx*/, void* sys) {
+PR_HOOK_ALIGN bool __fastcall hookContainerClose(NameTreeContainer* self, void* /*edx*/, void* sys) {
     g_containers.erase(self);
     return g_origContainerClose(reinterpret_cast<NameTreeNode*>(self), sys);
 }
 
-bool __fastcall hookRootClose(NameTreeContainer* self, void* /*edx*/, void* sys) {
+PR_HOOK_ALIGN bool __fastcall hookRootClose(NameTreeContainer* self, void* /*edx*/, void* sys) {
     g_containers.erase(self);
     return g_origRootClose(reinterpret_cast<NameTreeNode*>(self), sys);
 }
 
-void* __fastcall hookContainerDtor(NameTreeContainer* self, void* /*edx*/, uint32_t flags) {
+PR_HOOK_ALIGN void* __fastcall hookContainerDtor(NameTreeContainer* self, void* /*edx*/, uint32_t flags) {
     g_containers.erase(self);
     return g_origContainerDtor(reinterpret_cast<NameTreeNode*>(self), flags);
 }
 
-void* __fastcall hookRootDtor(NameTreeContainer* self, void* /*edx*/, uint32_t flags) {
+PR_HOOK_ALIGN void* __fastcall hookRootDtor(NameTreeContainer* self, void* /*edx*/, uint32_t flags) {
     g_containers.erase(self);
     return g_origRootDtor(reinterpret_cast<NameTreeNode*>(self), flags);
 }
@@ -303,7 +303,7 @@ std::string toLowerKey(const char* s) {
     return out;
 }
 
-uint32_t __fastcall hookLoadTexture(void* self, void* /*edx*/, const char* name, bool menuPath) {
+PR_HOOK_ALIGN uint32_t __fastcall hookLoadTexture(void* self, void* /*edx*/, const char* name, bool menuPath) {
     if (name && *name) {
         std::string key = toLowerKey(name);
         auto& map = g_texCache[self];
@@ -320,7 +320,7 @@ uint32_t __fastcall hookLoadTexture(void* self, void* /*edx*/, const char* name,
     return g_origLoadTex(self, name, menuPath);
 }
 
-void __fastcall hookReleaseTexture(void* self, void* /*edx*/, uint32_t handle) {
+PR_HOOK_ALIGN void __fastcall hookReleaseTexture(void* self, void* /*edx*/, uint32_t handle) {
     auto sit = g_texCache.find(self);
     if (sit != g_texCache.end()) {
         for (auto it = sit->second.begin(); it != sit->second.end(); ) {
@@ -334,7 +334,7 @@ void __fastcall hookReleaseTexture(void* self, void* /*edx*/, uint32_t handle) {
     g_origReleaseTex(self, handle);
 }
 
-bool __fastcall hookRef2Close(void* self, void* /*edx*/) {
+PR_HOOK_ALIGN bool __fastcall hookRef2Close(void* self, void* /*edx*/) {
     g_cachedQuadDrawer = nullptr;
     g_texCache.erase(self);
     return g_origRef2Close(self);
@@ -364,7 +364,7 @@ void* resolveQuadDrawer() {
     return qd;
 }
 
-void __fastcall hookRef2PreRender(void* self, void* /*edx*/) {
+PR_HOOK_ALIGN void __fastcall hookRef2PreRender(void* self, void* /*edx*/) {
     if (g_fnPreRenderHelper1) g_fnPreRenderHelper1(self);
     if (g_fnPreRenderHelper2) g_fnPreRenderHelper2(self);
 
@@ -384,7 +384,7 @@ void __fastcall hookRef2PreRender(void* self, void* /*edx*/) {
     }
 }
 
-void __fastcall hookRef2PostRender(void* self, void* /*edx*/) {
+PR_HOOK_ALIGN void __fastcall hookRef2PostRender(void* self, void* /*edx*/) {
     void* qd = resolveQuadDrawer();
     if (qd) {
         void** qdVt = *reinterpret_cast<void***>(qd);
@@ -405,7 +405,7 @@ void __fastcall hookRef2PostRender(void* self, void* /*edx*/) {
 // H3: Eliminate 4x/f std::string + std::map::find in BF2HudManager::update
 // ---------------------------------------------------------------------------
 template <size_t FieldOffset>
-uint8_t __cdecl fastGetHudBool() {
+PR_HOOK_ALIGN uint8_t __cdecl fastGetHudBool() {
     void* layer = *reinterpret_cast<void**>(g_exeBase + proffsets::exe::kGlobal_HudInfoLayer);
     if (!layer || *reinterpret_cast<void**>(layer) != g_vtHudInfoLayer) {
         return 0u;
@@ -436,7 +436,7 @@ bool patchCall33(uintptr_t siteAddr, const uint8_t* expected, void* target) {
 // ---------------------------------------------------------------------------
 // H4: Iterative SplitNode/Bf2SplitNode walker + inline CullNode/ShowCond fast skip
 // ---------------------------------------------------------------------------
-void __fastcall hookSplitNodeRender(void* self, void* /*edx*/,
+PR_HOOK_ALIGN void __fastcall hookSplitNodeRender(void* self, void* /*edx*/,
                                     void* a0, void* a1, void* a2, void* a3, void* ctx) {
     void* stack[128];
     int top = 0;
@@ -477,7 +477,7 @@ void __fastcall hookSplitNodeRender(void* self, void* /*edx*/,
     g_hudRndCullSkip += rndCullSkip;
 }
 
-uint8_t __fastcall hookSplitNodeUpdate(void* self, void* /*edx*/,
+PR_HOOK_ALIGN uint8_t __fastcall hookSplitNodeUpdate(void* self, void* /*edx*/,
                                        void* a0, void* a1, void* a2, float dt) {
     void* stack[128];
     int top = 0;

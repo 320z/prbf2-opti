@@ -426,7 +426,7 @@ inline void insertSortedFlatEntry(uint32_t id, void* obj) {
     }
 }
 
-void __attribute__((thiscall)) hookAddObjectToUpdate(void* objMgr, void* obj) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookAddObjectToUpdate(void* objMgr, void* obj) {
     g_origAddToUpdate(objMgr, obj);
     if (!obj || objMgr != g_trackedObjMgr || g_flatDirty) return;
 
@@ -460,7 +460,7 @@ inline void erasePendingMidAdd(uint32_t id) {
         g_pendingMidAdds.end());
 }
 
-void __attribute__((thiscall)) hookRemoveObjectFromUpdate(void* objMgr, void* obj) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookRemoveObjectFromUpdate(void* objMgr, void* obj) {
     const bool inLoop = (static_cast<const uint8_t*>(objMgr)[0x30] != 0);
     g_origRemFromUpdate(objMgr, obj);
     if (!obj || objMgr != g_trackedObjMgr || g_flatDirty) return;
@@ -470,7 +470,7 @@ void __attribute__((thiscall)) hookRemoveObjectFromUpdate(void* objMgr, void* ob
     tombstoneById(id);
 }
 
-void __attribute__((thiscall)) hookUnregisterObject(void* objMgr, void* obj) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookUnregisterObject(void* objMgr, void* obj) {
     if (obj && objMgr == g_trackedObjMgr && !g_flatDirty) {
         const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x10);
         erasePendingMidAdd(id);
@@ -479,7 +479,7 @@ void __attribute__((thiscall)) hookUnregisterObject(void* objMgr, void* obj) {
     g_origUnregister(objMgr, obj);
 }
 
-void __attribute__((thiscall)) hookDeleteAllRegisteredObjects(void* objMgr) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookDeleteAllRegisteredObjects(void* objMgr) {
     g_flatUpdate.clear();
     g_ebMeta.clear();
     g_nonEbIndices.clear();
@@ -491,7 +491,7 @@ void __attribute__((thiscall)) hookDeleteAllRegisteredObjects(void* objMgr) {
     g_origDeleteAllReg(objMgr);
 }
 
-void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, float dt, uint32_t type, uint32_t flags) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookUpdateObjects(void* objMgr, float dt, uint32_t type, uint32_t flags) {
     // Server path: always delegate verbatim to retail
     void* gameLogic = g_gameLogicPtr ? *g_gameLogicPtr : nullptr;
     if (gameLogic) {
@@ -768,7 +768,7 @@ void rebuildFlatPhysNodes(void* mgr) {
     ++g_statPhysRebuilds;
 }
 
-void __attribute__((thiscall)) hookPhysAdd(void* mgr, void* node) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysAdd(void* mgr, void* node) {
     const uint32_t before = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mgr) + 0x10);
     g_origPhysAdd(mgr, node);
     if (mgr != g_trackedPhysMgr || g_physDirty) return;
@@ -781,7 +781,7 @@ void __attribute__((thiscall)) hookPhysAdd(void* mgr, void* node) {
     }
 }
 
-void __attribute__((thiscall)) hookPhysRem(void* mgr, void* node) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysRem(void* mgr, void* node) {
     const uint32_t before = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mgr) + 0x10);
     g_origPhysRem(mgr, node);
     if (mgr != g_trackedPhysMgr || g_physDirty) return;
@@ -799,7 +799,7 @@ void __attribute__((thiscall)) hookPhysRem(void* mgr, void* node) {
     }
 }
 
-void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt, int unused, void* singleNode) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookPhysUpdate(void* mgr, float dt, int unused, void* singleNode) {
     // Server path: always delegate verbatim to retail
     void* gameLogic = g_gameLogicPtr ? *g_gameLogicPtr : nullptr;
     if (gameLogic) {
@@ -1013,7 +1013,7 @@ void snapshotObjectFast(void* object) {
     }
 }
 
-void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRaw* self, int ticks) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookFrameInterpUpdate(FrameInterpRaw* self, int ticks) {
     if (!self || !self->enabled) return;
 
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;

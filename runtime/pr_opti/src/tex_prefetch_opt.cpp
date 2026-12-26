@@ -159,13 +159,13 @@ public:
           m_pos(0),
           m_trackedBytes(m_data.size()) {}
 
-    static void __fastcall vAddRef(PrefetchMemStream* s, void*) {
+    PR_HOOK_ALIGN static void __fastcall vAddRef(PrefetchMemStream* s, void*) {
         s->m_refCount.fetch_add(1, std::memory_order_relaxed);
     }
-    static int __fastcall vGetRef(PrefetchMemStream* s, void*) {
+    PR_HOOK_ALIGN static int __fastcall vGetRef(PrefetchMemStream* s, void*) {
         return static_cast<int>(s->m_refCount.load(std::memory_order_acquire));
     }
-    static int __fastcall vRelease(PrefetchMemStream* s, void*) {
+    PR_HOOK_ALIGN static int __fastcall vRelease(PrefetchMemStream* s, void*) {
         LONG r = s->m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
         if (r <= 0) {
             size_t bytes = s->m_trackedBytes;
@@ -175,10 +175,10 @@ public:
         }
         return static_cast<int>(r);
     }
-    static void* __fastcall vQueryInterface(PrefetchMemStream* s, void*, uint32_t /*iid*/) {
+    PR_HOOK_ALIGN static void* __fastcall vQueryInterface(PrefetchMemStream* s, void*, uint32_t /*iid*/) {
         return s;
     }
-    static uint32_t __fastcall vRead(PrefetchMemStream* s, void*, void* dst, uint32_t n) {
+    PR_HOOK_ALIGN static uint32_t __fastcall vRead(PrefetchMemStream* s, void*, void* dst, uint32_t n) {
         if (!dst || n == 0 || s->m_pos >= s->m_data.size()) return 0;
         size_t avail = s->m_data.size() - s->m_pos;
         size_t toCopy = (n < avail) ? static_cast<size_t>(n) : avail;
@@ -186,30 +186,30 @@ public:
         s->m_pos += toCopy;
         return static_cast<uint32_t>(toCopy);
     }
-    static uint32_t __fastcall vWrite(PrefetchMemStream*, void*, const void*, uint32_t) {
+    PR_HOOK_ALIGN static uint32_t __fastcall vWrite(PrefetchMemStream*, void*, const void*, uint32_t) {
         return 0;
     }
-    static int __fastcall vSkip(PrefetchMemStream* s, void*, uint32_t n) {
+    PR_HOOK_ALIGN static int __fastcall vSkip(PrefetchMemStream* s, void*, uint32_t n) {
         if (s->m_pos >= s->m_data.size()) return static_cast<int>(s->m_pos);
         size_t avail = s->m_data.size() - s->m_pos;
         size_t delta = (static_cast<size_t>(n) < avail) ? static_cast<size_t>(n) : avail;
         s->m_pos += delta;
         return static_cast<int>(s->m_pos);
     }
-    static int __fastcall vGetAvailableBytes(PrefetchMemStream* s, void*) {
+    PR_HOOK_ALIGN static int __fastcall vGetAvailableBytes(PrefetchMemStream* s, void*) {
         return static_cast<int>(s->m_data.size() - s->m_pos);
     }
-    static void* __fastcall vClone(PrefetchMemStream*, void*) {
+    PR_HOOK_ALIGN static void* __fastcall vClone(PrefetchMemStream*, void*) {
         return nullptr;
     }
-    static bool __fastcall vCanRead(PrefetchMemStream*, void*) {
+    PR_HOOK_ALIGN static bool __fastcall vCanRead(PrefetchMemStream*, void*) {
         return true;
     }
-    static bool __fastcall vCanWrite(PrefetchMemStream*, void*) {
+    PR_HOOK_ALIGN static bool __fastcall vCanWrite(PrefetchMemStream*, void*) {
         return false;
     }
-    static void __fastcall vFlushWrite(PrefetchMemStream*, void*) {}
-    static int __fastcall vSeek(PrefetchMemStream* s, void*, int origin, int offset) {
+    PR_HOOK_ALIGN static void __fastcall vFlushWrite(PrefetchMemStream*, void*) {}
+    PR_HOOK_ALIGN static int __fastcall vSeek(PrefetchMemStream* s, void*, int origin, int offset) {
         int64_t base = 0;
         if (origin == 0) base = 0;
         else if (origin == 1) base = static_cast<int64_t>(s->m_pos);
@@ -221,10 +221,10 @@ public:
         s->m_pos = static_cast<size_t>(target);
         return static_cast<int>(s->m_pos);
     }
-    static int __fastcall vGetPosition(PrefetchMemStream* s, void*) {
+    PR_HOOK_ALIGN static int __fastcall vGetPosition(PrefetchMemStream* s, void*) {
         return static_cast<int>(s->m_pos);
     }
-    static int __fastcall vGetSize(PrefetchMemStream* s, void*) {
+    PR_HOOK_ALIGN static int __fastcall vGetSize(PrefetchMemStream* s, void*) {
         return static_cast<int>(s->m_data.size());
     }
 
@@ -408,7 +408,7 @@ bool inflateJob(const PrefetchJob& job, std::unordered_map<std::string, HANDLE>&
     return (rc == Z_STREAM_END && zs.total_out == job.uncompSize);
 }
 
-DWORD WINAPI prefetchWorkerProc(LPVOID /*param*/) {
+PR_HOOK_ALIGN DWORD WINAPI prefetchWorkerProc(LPVOID /*param*/) {
     std::unordered_map<std::string, HANDLE> handles;
     std::vector<uint8_t> compBuf;
     compBuf.reserve(256 * 1024);
@@ -565,7 +565,7 @@ void runPrefetchScope(const std::vector<PendingFile>& pending, ActiveScope scope
 // ---------------------------------------------------------------------------
 // Scope 1: BfSound::handleEvent(5, 3) parallel .wav/.ogg prefetch
 // ---------------------------------------------------------------------------
-void __fastcall hookSoundHandleEvent(void* self, void* /*edx*/, int cat, int id, void* a3, void* a4) {
+PR_HOOK_ALIGN void __fastcall hookSoundHandleEvent(void* self, void* /*edx*/, int cat, int id, void* a3, void* a4) {
     if (!g_origSoundHandleEvent) return;
     if (cat != 5 || id != 3 || g_prefetchActive.load(std::memory_order_acquire)) {
         g_origSoundHandleEvent(self, cat, id, a3, a4);
@@ -599,7 +599,7 @@ void __fastcall hookSoundHandleEvent(void* self, void* /*edx*/, int cat, int id,
 // ---------------------------------------------------------------------------
 // Scope 2: GeometryTemplateManager::loadUsedTemplates parallel mesh prefetch
 // ---------------------------------------------------------------------------
-void __fastcall hookGeomLoadUsed(void* gtm, void* /*edx*/) {
+PR_HOOK_ALIGN void __fastcall hookGeomLoadUsed(void* gtm, void* /*edx*/) {
     if (!gtm || !g_origGeomLoadUsed) return;
     if (g_prefetchActive.load(std::memory_order_acquire)) {
         g_origGeomLoadUsed(gtm);
@@ -732,7 +732,7 @@ void collectTexSweepPending(void* texMgr, bool pass2, std::vector<PendingFile>& 
     });
 }
 
-void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
+PR_HOOK_ALIGN void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
     if (!texMgr || !g_origSweepPostLoad) return;
     std::vector<PendingFile> pending;
     collectTexSweepPending(texMgr, false, pending);
@@ -746,7 +746,7 @@ void __fastcall hookSweepPostLoad(void* texMgr, void* /*edx*/) {
     flushLoadOptCaches();
 }
 
-void __fastcall hookSweepPass2(void* texMgr, void* /*edx*/) {
+PR_HOOK_ALIGN void __fastcall hookSweepPass2(void* texMgr, void* /*edx*/) {
     if (!texMgr || !g_origSweepPass2) return;
     auto* tmBytes = reinterpret_cast<uint8_t*>(texMgr);
     if (tmBytes[proffsets::renddx9::kTexMgr_NeedPass2Off] == 0) {

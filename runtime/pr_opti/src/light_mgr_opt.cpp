@@ -95,7 +95,7 @@ inline float bilinearLerp(float a, float b, float c, float d, float fx, float fz
 
 // Fast inline bilinear sampler for LightManager::sampleSimpleShadowMap (+0x2C4)
 // Eliminates 8x CRT std::floor() + 4x virtual texel calls per query.
-float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* self, float x, float z) {
+PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* self, float x, float z) {
     if (g_logEnabled) g_statSampleShadowCalls.fetch_add(1u, std::memory_order_relaxed);
     const auto* lm = static_cast<const uint8_t*>(self);
     const uint8_t* map = *reinterpret_cast<const uint8_t* const*>(lm + 0x190);
@@ -131,7 +131,7 @@ float __attribute__((thiscall)) hookSampleSimpleShadowMap(void* self, float x, f
 }
 
 // Fast inline bilinear sampler for LightManager::sampleSimpleShadowMapIO (+0x2C8)
-float __attribute__((thiscall)) hookSampleSimpleShadowMapIO(void* self, float x, float z) {
+PR_HOOK_ALIGN float __attribute__((thiscall)) hookSampleSimpleShadowMapIO(void* self, float x, float z) {
     if (g_logEnabled) g_statSampleShadowIOCalls.fetch_add(1u, std::memory_order_relaxed);
     const auto* lm = static_cast<const uint8_t*>(self);
     const uint32_t* words = *reinterpret_cast<const uint32_t* const*>(lm + 0x184);
@@ -165,7 +165,7 @@ float __attribute__((thiscall)) hookSampleSimpleShadowMapIO(void* self, float x,
     return bilinearLerp(a, b, c, d, g.fx, g.fz);
 }
 
-void __attribute__((thiscall)) hookGatherLightsForGeometry(
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookGatherLightsForGeometry(
     void* self,
     void* geometry,
     VC71Vector<void*>* out,

@@ -671,7 +671,7 @@ inline bool startsWithRcon(const char* p, size_t len) {
            toLowerAscii(p[2]) == 'o' && toLowerAscii(p[3]) == 'n' && p[4] == ' ';
 }
 
-void __fastcall hookExecuteLine(
+PR_HOOK_ALIGN void __fastcall hookExecuteLine(
     void* self, void* /*edx*/, const VC71String* cmd, VC71String* out,
     bool outputToConsole, bool outputError, bool addToHistory,
     bool suppressEcho, bool fullAccess) {

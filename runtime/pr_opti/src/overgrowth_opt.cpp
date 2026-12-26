@@ -1491,7 +1491,7 @@ void ogCullWorkerSlice(uint32_t begin, uint32_t end, uint32_t workerIdx, void* r
 // Hooked OverGrowth::render
 // ---------------------------------------------------------------------------
 
-void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* view, float time) {
+PR_HOOK_ALIGN void __attribute__((thiscall)) hookOverGrowthRender(OverGrowthRaw* self, void* view, float time) {
     const int64_t t0 = g_logEnabled ? qpcNow() : 0;
     if (!self || self->pathLen == 0) return;
 

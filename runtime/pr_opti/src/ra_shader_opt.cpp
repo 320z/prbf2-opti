@@ -124,7 +124,7 @@ static std::vector<WalkDefSortKey> g_walkDefSortBuf;
 // RaShader vtable hooks
 // ---------------------------------------------------------------------------
 
-static uint32_t __attribute__((thiscall)) hookRaShaderBegin(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
+static PR_HOOK_ALIGN uint32_t __attribute__((thiscall)) hookRaShaderBegin(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
     if (!g_lightMgrAttached) tryAttachLightManagerHook();
     g_activePlan = nullptr;
     g_pendingShader = nullptr;
@@ -145,7 +145,7 @@ static uint32_t __attribute__((thiscall)) hookRaShaderBegin(RaShaderRaw* self, R
     return passes;
 }
 
-static void __attribute__((thiscall)) hookRaShaderEnd(RaShaderRaw* self) {
+static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRaShaderEnd(RaShaderRaw* self) {
     using namespace proffsets::renddx9;
     // Restore any texture stages bypassed directly onto D3D9 so StateManager's mirror stays 100% in sync.
     if (g_directTexTouchedMask != 0 && self && self->device && g_stateManagerPtr && *g_stateManagerPtr) {
@@ -168,7 +168,7 @@ static void __attribute__((thiscall)) hookRaShaderEnd(RaShaderRaw* self) {
     g_origEnd(self);
 }
 
-static void __attribute__((thiscall)) hookRaShaderApplyTemplate(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
+static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRaShaderApplyTemplate(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
     if (g_pendingShader == self && entry) {
         g_pendingShader = nullptr;
         g_activePlan = getOrCompilePlan(self, entry);
@@ -190,7 +190,7 @@ static void __attribute__((thiscall)) hookRaShaderApplyTemplate(RaShaderRaw* sel
     g_origApplyTemplate(self, entry);
 }
 
-static void __attribute__((thiscall)) hookRaShaderApplyInstance(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
+static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRaShaderApplyInstance(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
     if (g_pendingShader == self && entry) {
         g_pendingShader = nullptr;
         g_activePlan = getOrCompilePlan(self, entry);
@@ -210,7 +210,7 @@ static void __attribute__((thiscall)) hookRaShaderApplyInstance(RaShaderRaw* sel
     g_origApplyInstance(self, entry);
 }
 
-static void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
+static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRaShaderDraw(RaShaderRaw* self, RenderQueueEntryRaw* entry) {
     if (!(g_activePlan && g_activePlan->canBypass && g_activePlan->shader == self && entry &&
           g_stateManagerPtr && *g_stateManagerPtr && g_stateMgrPreDraw)) {
         g_origDraw(self, entry);
@@ -451,7 +451,7 @@ static inline bool canUseFastRaSlots(void** shVtbl, const RaShaderRaw* shader) {
 // O(N) RenderQueue::drawWalkNear replacement
 // ---------------------------------------------------------------------------
 
-static void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
+static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkNear(void* rawSelf) {
     using namespace proffsets::renddx9;
     const int64_t t0 = qpcNowRa();
     auto* q = static_cast<uint8_t*>(rawSelf);
@@ -646,7 +646,7 @@ static inline void applyTransparentPassStates(void* sm) {
     g_lastRsValid[0] = g_lastRsValid[1] = g_lastRsValid[2] = g_lastRsValid[3] = false;
 }
 
-static void __attribute__((thiscall)) hookRenderQueueDrawWalkDefault(void* rawSelf) {
+static PR_HOOK_ALIGN void __attribute__((thiscall)) hookRenderQueueDrawWalkDefault(void* rawSelf) {
     using namespace proffsets::renddx9;
     auto* q = static_cast<uint8_t*>(rawSelf);
     if (!q || !g_raBeginPass || !g_raEndPass || !g_stateManagerPtr || !*g_stateManagerPtr) {
