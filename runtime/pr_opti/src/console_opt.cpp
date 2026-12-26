@@ -73,29 +73,38 @@ FnStrAssignCStr g_fnStrAssignCStr = nullptr;
 FnStrAppendStr g_fnStrAppendStr = nullptr;
 
 // Multi-entry O(1) mirror of ConsoleObjects+0x0C (std::multimap<VC71String, ConsoleObject*, _stricmp>).
-// Flat open-addressed FNV-1a hash table + contiguous lowercase key arena + contiguous obj pointer list.
+// 8B open-addressed slot table + compact entry array + contiguous lowercase key arena + obj list.
 // Key is lowercased (objectName + methodName) with NO dot, matching retail ConsoleObjects.
-struct CoBucket {
-    uint64_t hash;     // FNV-1a 64-bit hash of lowercased key
-    uint32_t keyOff;   // offset into keyArena
-    uint32_t objStart; // offset into objs
-    uint32_t objCount; // number of ConsoleObject* entries (0 == empty slot)
-    uint16_t keyLen;   // length in bytes (1..511)
+constexpr uint32_t kCoEmptySlot = 0xFFFFFFFFu;
+
+struct CoSlot {
+    uint32_t hashTag  = 0u;
+    uint32_t entryIdx = kCoEmptySlot;
+};
+static_assert(sizeof(CoSlot) == 8, "CoSlot must be 8 bytes");
+
+struct CoEntry {
+    uint64_t hash     = 0u; // FNV-1a 64-bit hash of lowercased key
+    uint32_t keyOff   = 0u; // offset into keyArena
+    uint32_t objStart = 0u; // offset into objs
+    uint32_t objCount = 0u; // number of ConsoleObject* entries
+    uint16_t keyLen   = 0u; // length in bytes (1..511)
+    uint16_t pad      = 0u;
 };
 
 struct FlatCoIndex {
-    std::vector<CoBucket> buckets;
+    std::vector<CoSlot>  slots;
+    std::vector<CoEntry> entries;
     size_t mask = 0;
-    std::vector<char> keyArena;
+    std::vector<char>  keyArena;
     std::vector<void*> objs;
-    uint32_t keyCount = 0;
 
     void clear() {
-        buckets.clear();
+        slots.clear();
+        entries.clear();
         mask = 0;
         keyArena.clear();
         objs.clear();
-        keyCount = 0;
     }
 };
 
@@ -249,6 +258,9 @@ bool ensureConsoleObjIndex() {
         return true;
     }
     if (!head || mapSize > 200000u) return false;
+    const auto* mapHead = reinterpret_cast<const Vc71MapHead*>(
+        mb + proffsets::exe::kConsoleObjects_MapHeadOff - offsetof(Vc71MapHead, head));
+    if (!isReadable(mapHead, sizeof(Vc71MapHead))) return false;
 
     g_coIndex.clear();
     if (mapSize == 0) {
@@ -262,91 +274,81 @@ bool ensureConsoleObjIndex() {
     const uint32_t maxNodes = mapSize + 16u;
     const size_t tableCap = nextPow2(static_cast<size_t>(maxNodes) * 2u);
     const size_t mask = tableCap - 1u;
-    g_coIndex.buckets.assign(tableCap, CoBucket{});
+    g_coIndex.slots.assign(tableCap, CoSlot{});
+    g_coIndex.entries.reserve(mapSize);
     g_coIndex.mask = mask;
     if (g_coIndex.keyArena.capacity() < static_cast<size_t>(mapSize) * 16u) {
         g_coIndex.keyArena.reserve(static_cast<size_t>(mapSize) * 16u);
     }
 
     struct TempEntry {
-        uint32_t slotIdx;
+        uint32_t entryIdx;
         void* co;
     };
     std::vector<TempEntry> temp;
     temp.reserve(mapSize);
 
-    // In-order iterative traversal of VC7.1 RB-tree:
-    // node+0x00=_Left, +0x04=_Parent, +0x08=_Right, +0x0C=VC71String key, +0x28=ConsoleObject*, +0x2D=_Isnil
-    std::vector<uint8_t*> stack;
-    stack.reserve(64);
-    auto* cur = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(head) + 0x04);
-    uint32_t visited = 0;
-
-    while ((cur && cur[0x2D] == 0) || !stack.empty()) {
-        while (cur && cur[0x2D] == 0) {
-            if (++visited > maxNodes) {
-                g_coIndex.clear();
-                g_indexedMapSize = 0xFFFFFFFFu;
-                return false;
-            }
-            stack.push_back(cur);
-            cur = *reinterpret_cast<uint8_t**>(cur + 0x00);
-        }
-        cur = stack.back();
-        stack.pop_back();
-
+    // In-order iterative traversal via shared walkVc71Tree (node+0x0C=VC71String key, +0x28=ConsoleObject*)
+    walkVc71Tree(mapHead, maxNodes, [&](Vc71TreeNode* node) {
+        auto* cur = reinterpret_cast<uint8_t*>(node);
         const auto* keyStr = reinterpret_cast<const VC71String*>(cur + 0x0C);
         void* co = *reinterpret_cast<void**>(cur + 0x28);
-        if (co && keyStr->size > 0 && keyStr->size < 512u) {
-            const char* ks = keyStr->c_str();
-            if (ks) {
-                const size_t n = keyStr->size;
-                char lowerBuf[512];
-                for (size_t i = 0; i < n; ++i) {
-                    lowerBuf[i] = static_cast<char>(toLowerAscii(ks[i]));
-                }
-                const uint64_t h = hashLower(lowerBuf, n);
-                size_t idx = static_cast<size_t>(h) & mask;
-                for (;;) {
-                    CoBucket& b = g_coIndex.buckets[idx];
-                    if (b.objCount == 0) {
-                        const uint32_t keyOff = static_cast<uint32_t>(g_coIndex.keyArena.size());
-                        g_coIndex.keyArena.insert(g_coIndex.keyArena.end(), lowerBuf, lowerBuf + n);
-                        b.hash = h;
-                        b.keyOff = keyOff;
-                        b.objStart = 0;
-                        b.objCount = 1u;
-                        b.keyLen = static_cast<uint16_t>(n);
-                        ++g_coIndex.keyCount;
-                        break;
-                    }
-                    if (b.hash == h && b.keyLen == n &&
-                        std::memcmp(g_coIndex.keyArena.data() + b.keyOff, lowerBuf, n) == 0) {
-                        ++b.objCount;
-                        break;
-                    }
-                    idx = (idx + 1u) & mask;
-                }
-                temp.push_back(TempEntry{static_cast<uint32_t>(idx), co});
-            }
-        }
+        if (!co) return;
 
-        cur = *reinterpret_cast<uint8_t**>(cur + 0x08);
-    }
+        const char* ks = nullptr;
+        size_t n = 0u;
+        if (!readVc71StringView(keyStr, ks, n) || n == 0u || n >= 512u) return;
+
+        char lowerBuf[512];
+        for (size_t i = 0; i < n; ++i) {
+            lowerBuf[i] = static_cast<char>(toLowerAscii(ks[i]));
+        }
+        const uint64_t h = hashLower(lowerBuf, n);
+        const uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
+        size_t idx = static_cast<size_t>(h) & mask;
+        uint32_t entryIdx = kCoEmptySlot;
+        for (;;) {
+            CoSlot& s = g_coIndex.slots[idx];
+            if (s.entryIdx == kCoEmptySlot) {
+                const uint32_t keyOff = static_cast<uint32_t>(g_coIndex.keyArena.size());
+                g_coIndex.keyArena.insert(g_coIndex.keyArena.end(), lowerBuf, lowerBuf + n);
+                entryIdx = static_cast<uint32_t>(g_coIndex.entries.size());
+                CoEntry e;
+                e.hash     = h;
+                e.keyOff   = keyOff;
+                e.objStart = 0u;
+                e.objCount = 1u;
+                e.keyLen   = static_cast<uint16_t>(n);
+                e.pad      = 0u;
+                g_coIndex.entries.push_back(e);
+                s = CoSlot{tag, entryIdx};
+                break;
+            }
+            if (s.hashTag == tag) {
+                CoEntry& e = g_coIndex.entries[s.entryIdx];
+                if (e.hash == h && e.keyLen == n &&
+                    std::memcmp(g_coIndex.keyArena.data() + e.keyOff, lowerBuf, n) == 0) {
+                    ++e.objCount;
+                    entryIdx = s.entryIdx;
+                    break;
+                }
+            }
+            idx = (idx + 1u) & mask;
+        }
+        temp.push_back(TempEntry{entryIdx, co});
+    });
 
     // Compact per-key ConsoleObject* lists into a single contiguous array, preserving in-order order.
     uint32_t offset = 0;
-    for (auto& b : g_coIndex.buckets) {
-        if (b.objCount != 0) {
-            b.objStart = offset;
-            offset += b.objCount;
-            b.objCount = 0;
-        }
+    for (CoEntry& e : g_coIndex.entries) {
+        e.objStart = offset;
+        offset += e.objCount;
+        e.objCount = 0u;
     }
     g_coIndex.objs.resize(offset);
-    for (const auto& e : temp) {
-        CoBucket& b = g_coIndex.buckets[e.slotIdx];
-        g_coIndex.objs[b.objStart + b.objCount++] = e.co;
+    for (const TempEntry& te : temp) {
+        CoEntry& e = g_coIndex.entries[te.entryIdx];
+        g_coIndex.objs[e.objStart + e.objCount++] = te.co;
     }
 
     g_indexedMgr = mgr;
@@ -361,20 +363,24 @@ void* findActiveInIndex(const char* obj, size_t objLen, const char* meth, size_t
     const size_t totalLen = objLen + methLen;
     if (totalLen == 0 || totalLen >= 512u) return nullptr;
     const uint64_t h = hashLowerConcat(obj, objLen, meth, methLen);
+    const uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
     size_t idx = static_cast<size_t>(h) & g_coIndex.mask;
     for (;;) {
-        const CoBucket& b = g_coIndex.buckets[idx];
-        if (b.objCount == 0) return nullptr;
-        if (b.hash == h && b.keyLen == totalLen &&
-            ieqConcat(obj, objLen, meth, methLen, g_coIndex.keyArena.data() + b.keyOff, b.keyLen)) {
-            void* const* objPtr = g_coIndex.objs.data() + b.objStart;
-            for (uint32_t i = 0; i < b.objCount; ++i) {
-                void* co = objPtr[i];
-                void** coVt = *reinterpret_cast<void***>(co);
-                auto fnIsActive = reinterpret_cast<FnCoGetBool>(coVt[0x2C / 4]);
-                if (fnIsActive(co)) return co;
+        const CoSlot& s = g_coIndex.slots[idx];
+        if (s.entryIdx == kCoEmptySlot) return nullptr;
+        if (s.hashTag == tag) {
+            const CoEntry& e = g_coIndex.entries[s.entryIdx];
+            if (e.hash == h && e.keyLen == totalLen &&
+                ieqConcat(obj, objLen, meth, methLen, g_coIndex.keyArena.data() + e.keyOff, e.keyLen)) {
+                void* const* objPtr = g_coIndex.objs.data() + e.objStart;
+                for (uint32_t i = 0; i < e.objCount; ++i) {
+                    void* co = objPtr[i];
+                    void** coVt = *reinterpret_cast<void***>(co);
+                    auto fnIsActive = reinterpret_cast<FnCoGetBool>(coVt[0x2C / 4]);
+                    if (fnIsActive(co)) return co;
+                }
+                return nullptr;
             }
-            return nullptr;
         }
         idx = (idx + 1u) & g_coIndex.mask;
     }
@@ -572,108 +578,163 @@ CtrlResult tryHandleControlFlow(
         return CtrlResult::NotHandled;
     };
 
+    const unsigned char c0 = (kwLen > 0u) ? toLowerAscii(line[0]) : 0u;
+
     if (inNormalState) {
-        if (ieqLit(line, kwLen, "beginrem", 8))         return tryBeginRem();
-        if (ieqLit(line, kwLen, "beginnoexecution", 16)) return tryBeginNoExec();
-        if (ieqLit(line, kwLen, "return", 6)) {
-            if (levelDepth > 0) {
-                lvl[proffsets::exe::kConsoleLevel_ReturningOff] = 1;
-                return doneCtrl();
-            }
-            return CtrlResult::NotHandled;
-        }
-        if (ieqLit(line, kwLen, "endif", 5))  return tryEndIfPop();
-        if (ieqLit(line, kwLen, "else", 4))   return tryElse();
-        if (ieqLit(line, kwLen, "if", 2)) {
-            if (g_fnPushLevel) {
-                bool condVal = false;
-                if (tryEvalCondTokens(self, line, len, kwLen, frame, condVal) && g_fnPushLevel(self)) {
-                    auto* newLvl = reinterpret_cast<uint8_t*>(
-                        *reinterpret_cast<void**>(selfBytes + proffsets::exe::kOldConsole_CurLevelOff));
-                    newLvl[proffsets::exe::kConsoleLevel_ExecutingOff] = condVal ? 1 : 0;
-                    newLvl[proffsets::exe::kConsoleLevel_IfOpenOff] = 1;
-                    newLvl[proffsets::exe::kConsoleLevel_HadTrueOff] = condVal ? 1 : 0;
-                    return doneCtrl();
+        switch (kwLen) {
+            case 2:
+                if (c0 == 'i' && toLowerAscii(line[1]) == 'f') {
+                    if (g_fnPushLevel) {
+                        bool condVal = false;
+                        if (tryEvalCondTokens(self, line, len, kwLen, frame, condVal) && g_fnPushLevel(self)) {
+                            auto* newLvl = reinterpret_cast<uint8_t*>(
+                                *reinterpret_cast<void**>(selfBytes + proffsets::exe::kOldConsole_CurLevelOff));
+                            newLvl[proffsets::exe::kConsoleLevel_ExecutingOff] = condVal ? 1 : 0;
+                            newLvl[proffsets::exe::kConsoleLevel_IfOpenOff] = 1;
+                            newLvl[proffsets::exe::kConsoleLevel_HadTrueOff] = condVal ? 1 : 0;
+                            return doneCtrl();
+                        }
+                    }
+                    return CtrlResult::NotHandled;
                 }
-            }
-            return CtrlResult::NotHandled;
+                break;
+            case 4:
+                if (c0 == 'e' && ieqLit(line, 4, "else", 4)) return tryElse();
+                break;
+            case 5:
+                if (c0 == 'e' && ieqLit(line, 5, "endif", 5)) return tryEndIfPop();
+                break;
+            case 6:
+                if (c0 == 'r' && ieqLit(line, 6, "return", 6)) {
+                    if (levelDepth > 0) {
+                        lvl[proffsets::exe::kConsoleLevel_ReturningOff] = 1;
+                        return doneCtrl();
+                    }
+                    return CtrlResult::NotHandled;
+                }
+                if (c0 == 'e' && ieqLit(line, 6, "elseif", 6)) return tryElseIf();
+                break;
+            case 8:
+                if (c0 == 'b' && ieqLit(line, 8, "beginrem", 8)) return tryBeginRem();
+                break;
+            case 16:
+                if (c0 == 'b' && ieqLit(line, 16, "beginnoexecution", 16)) return tryBeginNoExec();
+                break;
+            default:
+                break;
         }
-        if (ieqLit(line, kwLen, "elseif", 6)) return tryElseIf();
         return CtrlResult::NotHandled;
     }
 
     // Non-normal level state: handle block boundaries directly in C++
     if (*remDepth > 0) {
-        if (ieqLit(line, kwLen, "endrem", 6)) {
+        if (kwLen == 6 && c0 == 'e' && ieqLit(line, 6, "endrem", 6)) {
             --(*remDepth);
             return doneCtrl();
         }
-        if (ieqLit(line, kwLen, "beginrem", 8)) {
+        if (kwLen == 8 && c0 == 'b' && ieqLit(line, 8, "beginrem", 8)) {
             return tryBeginRem();
         }
         return doneSkip();
     }
 
     if (*noExec > 0) {
-        if (ieqLit(line, kwLen, "endnoexecution", 14)) {
-            --(*noExec);
-            return doneCtrl();
+        switch (kwLen) {
+            case 6:
+                if (c0 == 'e' && ieqLit(line, 6, "endrem", 6)) return CtrlResult::NotHandled;
+                break;
+            case 8:
+                if (c0 == 'b' && ieqLit(line, 8, "beginrem", 8)) return tryBeginRem();
+                break;
+            case 14:
+                if (c0 == 'e' && ieqLit(line, 14, "endnoexecution", 14)) {
+                    --(*noExec);
+                    return doneCtrl();
+                }
+                break;
+            case 16:
+                if (c0 == 'b' && ieqLit(line, 16, "beginnoexecution", 16)) return tryBeginNoExec();
+                break;
+            default:
+                break;
         }
-        if (ieqLit(line, kwLen, "beginnoexecution", 16)) {
-            return tryBeginNoExec();
-        }
-        if (ieqLit(line, kwLen, "beginrem", 8)) {
-            return tryBeginRem();
-        }
-        if (!ieqLit(line, kwLen, "endrem", 6)) {
-            return doneSkip();
-        }
-        return CtrlResult::NotHandled;
+        return doneSkip();
     }
 
     // ifSkipping (IfOpenOff != 0 && ExecutingOff == 0)
     auto* nestedIf = reinterpret_cast<int32_t*>(lvl + proffsets::exe::kConsoleLevel_NestedIfOff);
-    if (ieqLit(line, kwLen, "beginrem", 8)) {
-        CtrlResult r = tryBeginRem();
-        if (r != CtrlResult::NotHandled) return r;
-    } else if (ieqLit(line, kwLen, "beginnoexecution", 16)) {
-        CtrlResult r = tryBeginNoExec();
-        if (r != CtrlResult::NotHandled) return r;
-    } else if (ieqLit(line, kwLen, "if", 2)) {
-        ++(*nestedIf);
-        return doneCtrl();
-    } else if (ieqLit(line, kwLen, "endif", 5)) {
-        if (*nestedIf > 0) {
-            --(*nestedIf);
-            return doneCtrl();
-        }
-        CtrlResult r = tryEndIfPop();
-        if (r != CtrlResult::NotHandled) return r;
-    } else if (ieqLit(line, kwLen, "else", 4)) {
-        if (*nestedIf == 0) {
-            CtrlResult r = tryElse();
-            if (r != CtrlResult::NotHandled) return r;
-        }
-    } else if (ieqLit(line, kwLen, "elseif", 6)) {
-        if (*nestedIf == 0) {
-            CtrlResult r = tryElseIf();
-            if (r != CtrlResult::NotHandled) return r;
-        }
+    switch (kwLen) {
+        case 2:
+            if (c0 == 'i' && toLowerAscii(line[1]) == 'f') {
+                ++(*nestedIf);
+                return doneCtrl();
+            }
+            break;
+        case 4:
+            if (c0 == 'e' && ieqLit(line, 4, "else", 4)) {
+                if (*nestedIf == 0) {
+                    CtrlResult r = tryElse();
+                    if (r != CtrlResult::NotHandled) return r;
+                }
+                return CtrlResult::NotHandled;
+            }
+            break;
+        case 5:
+            if (c0 == 'e' && ieqLit(line, 5, "endif", 5)) {
+                if (*nestedIf > 0) {
+                    --(*nestedIf);
+                    return doneCtrl();
+                }
+                CtrlResult r = tryEndIfPop();
+                if (r != CtrlResult::NotHandled) return r;
+                return CtrlResult::NotHandled;
+            }
+            break;
+        case 6:
+            if (c0 == 'e') {
+                if (ieqLit(line, 6, "elseif", 6)) {
+                    if (*nestedIf == 0) {
+                        CtrlResult r = tryElseIf();
+                        if (r != CtrlResult::NotHandled) return r;
+                    }
+                    return CtrlResult::NotHandled;
+                }
+                if (ieqLit(line, 6, "endrem", 6)) {
+                    return CtrlResult::NotHandled;
+                }
+            }
+            break;
+        case 8:
+            if (c0 == 'b' && ieqLit(line, 8, "beginrem", 8)) {
+                CtrlResult r = tryBeginRem();
+                if (r != CtrlResult::NotHandled) return r;
+            }
+            break;
+        case 14:
+            if (c0 == 'e' && ieqLit(line, 14, "endnoexecution", 14)) {
+                return CtrlResult::NotHandled;
+            }
+            break;
+        case 16:
+            if (c0 == 'b' && ieqLit(line, 16, "beginnoexecution", 16)) {
+                CtrlResult r = tryBeginNoExec();
+                if (r != CtrlResult::NotHandled) return r;
+            }
+            break;
+        default:
+            break;
     }
-
-    if (!ieqLit(line, kwLen, "elseif", 6) && !ieqLit(line, kwLen, "else", 4) &&
-        !ieqLit(line, kwLen, "endif", 5) && !ieqLit(line, kwLen, "endrem", 6) &&
-        !ieqLit(line, kwLen, "endnoexecution", 14)) {
-        return doneSkip();
-    }
-    return CtrlResult::NotHandled;
+    return doneSkip();
 }
 
 // Try to execute a single trimmed line via the zero-alloc fast path (level is normal).
 // Returns true if handled completely; false means caller must fall back to handleCommand/executeLine.
 bool tryFastDispatchLine(
     void* self, const char* line, size_t len,
-    VC71String* out, bool outputError, bool fullAccess, ScratchFrame& frame) {
+    VC71String* out, bool outputError, bool fullAccess, ScratchFrame& frame,
+    bool& outRedirectChecked, bool& outHasRedirect) {
+    outRedirectChecked = false;
+    outHasRedirect = false;
     if (len == 0 || len >= 1020) return false;
 
     auto* selfBytes = reinterpret_cast<uint8_t*>(self);
@@ -706,7 +767,9 @@ bool tryFastDispatchLine(
 
     size_t objLen = static_cast<size_t>(dot - line);
     size_t methLen = tokLen - objLen - 1;
+    outRedirectChecked = true;
     if (std::memchr(line, '>', len) != nullptr) {
+        outHasRedirect = true;
         ++g_fbOther;
         return false;
     }
@@ -872,9 +935,13 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
     auto cmdHook = reinterpret_cast<FnCmdHook>(
         *reinterpret_cast<void**>(selfBytes + proffsets::exe::kOldConsole_CmdHookOff));
 
+    const size_t totalLen = cmd->size;
+    if (totalLen == 0u) return;
     const char* data = cmd->c_str();
-    size_t totalLen = cmd->size;
-    if (!data || totalLen == 0) return;
+    if (!data || totalLen > (16u * 1024u * 1024u)) {
+        g_origExecLine(self, cmd, out, outputToConsole, outputError, addToHistory, suppressEcho, fullAccess);
+        return;
+    }
 
     RecDepthGuard depthGuard(g_recDepth);
     ScratchFrame& frame = g_frames[depthGuard.idx];
@@ -926,6 +993,8 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
             continue;
         }
 
+        bool redirectChecked = false;
+        bool hasRedirect = false;
         void* lvl = *reinterpret_cast<void**>(selfBytes + proffsets::exe::kOldConsole_CurLevelOff);
         if (lvl) {
             auto* lb = reinterpret_cast<uint8_t*>(lvl);
@@ -943,7 +1012,8 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
 
             if (*remDepth == 0 && *noExec == 0 && !whileRec && !ifSkipping) {
                 const int64_t t0 = g_logEnabled ? qpcNow() : 0;
-                if (tryFastDispatchLine(self, lp, len, out, outputError, fullAccess, frame)) {
+                if (tryFastDispatchLine(self, lp, len, out, outputError, fullAccess, frame,
+                                        redirectChecked, hasRedirect)) {
                     if (g_logEnabled) g_fastTicks += qpcNow() - t0;
                     continue;
                 }
@@ -973,8 +1043,9 @@ PR_HOOK_ALIGN void __fastcall hookExecuteLine(
         // Fast fallback: invoke OldConsole::handleCommand directly (skips executeLine's 2 istringstreams!).
         ++g_fallbacks;
         const int64_t t0 = g_logEnabled ? qpcNow() : 0;
-        if (canDirectHandleCmd && g_fnHandleCmd &&
-            std::memchr(lp, '>', len) == nullptr && !startsWithRcon(lp, len)) {
+        if (canDirectHandleCmd && g_fnHandleCmd && !hasRedirect &&
+            (redirectChecked || std::memchr(lp, '>', len) == nullptr) &&
+            !startsWithRcon(lp, len)) {
             assignVc71(frame.singleLine, lp, len);
             clearVc71(frame.resStr);
             int rc = g_fnHandleCmd(self, &frame.singleLine, &frame.resStr, callerAccess);
@@ -1070,7 +1141,8 @@ void installConsoleOptHooks(HMODULE exeMod, const Config& cfg, ConsoleOptLogFn l
     }
     g_origExecLine = reinterpret_cast<FnExecLine>(origExec);
 
-    g_coIndex.buckets.reserve(4096);
+    g_coIndex.slots.reserve(4096);
+    g_coIndex.entries.reserve(2048);
     g_coIndex.keyArena.reserve(4096u * 20u);
     g_coIndex.objs.reserve(4096);
     g_installed = true;
@@ -1095,7 +1167,7 @@ void logConsoleOptStats(ConsoleOptLogFn logFn) {
           static_cast<double>(g_fbTicks) * toMs,
           static_cast<unsigned long long>(g_cacheHits),
           static_cast<unsigned long long>(g_cacheMisses),
-          static_cast<unsigned>(g_coIndex.keyCount),
+          static_cast<unsigned>(g_coIndex.entries.size()),
           g_indexRebuilds);
     logFn("L6 fallback reasons: flag=%llu comp=%llu hook=%llu level=%llu(null=%llu,while=%llu,if=%llu) noDot=%llu(if=%llu,run=%llu,var=%llu) var=%llu co=%llu other=%llu",
           static_cast<unsigned long long>(g_fbFlag),

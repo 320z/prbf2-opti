@@ -1041,9 +1041,7 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
         MaterialDipParams dip{};
         if (!fetchMaterialDip(mat, matVtbl, dip)) continue;
 
-        // Bypass isolated singleton buckets while instVsBound == false to avoid bind+restore overhead;
-        // preserve instancing for singletons reached while instVsBound == true.
-        if (range.eligible && g_activePlan == callPlan && (range.count >= 2u || instVsBound)) {
+        if (range.eligible && g_activePlan == callPlan) {
             IDirect3DVertexDeclaration9* origDecl =
                 *reinterpret_cast<IDirect3DVertexDeclaration9**>(smBase + kStateMgr_CurVDeclOff);
             uint8_t instStream = 0;

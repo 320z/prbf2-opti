@@ -281,7 +281,17 @@ struct StreamHash128 {
 
     void update(const void* data, size_t len) {
         const auto* p = static_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < len; ++i) {
+        size_t i = 0u;
+        while (i + 8u <= len) {
+            uint64_t w = 0u;
+            std::memcpy(&w, p + i, 8u);
+            a ^= w;
+            a *= 1099511628211ULL;
+            b ^= w + 0x9E3779B97F4A7C15ULL + (b << 6) + (b >> 2);
+            b *= 0x100000001B3ULL;
+            i += 8u;
+        }
+        for (; i < len; ++i) {
             a ^= p[i];
             a *= 1099511628211ULL;
             b ^= static_cast<uint64_t>(p[i]) + 0x9E3779B97F4A7C15ULL + (b << 6) + (b >> 2);
@@ -300,6 +310,30 @@ struct StreamHash128 {
     }
     Hash128 finish() const { return Hash128{a, b}; }
 };
+
+uint32_t g_crc32Table[256];
+INIT_ONCE g_crc32Once = INIT_ONCE_STATIC_INIT;
+
+PR_HOOK_ALIGN BOOL CALLBACK initCrc32Table(PINIT_ONCE, PVOID, PVOID*) {
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; ++b) {
+            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        }
+        g_crc32Table[i] = c;
+    }
+    return TRUE;
+}
+
+uint32_t computeCrc32(const uint8_t* data, size_t len) noexcept {
+    InitOnceExecuteOnce(&g_crc32Once, &initCrc32Table, nullptr, nullptr);
+
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; ++i) {
+        crc = g_crc32Table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
 
 inline uint64_t fnv1a64(const void* data, size_t len) {
     uint64_t h = 14695981039346656037ULL;
@@ -346,9 +380,11 @@ inline uint64_t hashIncludeKey(int32_t includeType, std::string_view name) {
 }
 
 constexpr uint32_t kFxCacheMagic = 0x58465250u; // 'PRFX'
-constexpr uint32_t kFxCacheVersion = 1u;
+constexpr uint32_t kFxCacheVersion = 2u;
 constexpr uint32_t kFxCacheMaxEntries = 4096u;
 constexpr size_t   kFxCacheMaxTotalBytes = 64u * 1024u * 1024u;
+constexpr size_t   kFxCacheMaxFilePayload = kFxCacheMaxTotalBytes + 16u * 1024u * 1024u;
+constexpr const char* kFxCacheFileName = "pr_opti_fx_cache_v2.bin";
 
 CRITICAL_SECTION g_fxCacheCs;
 bool g_fxCacheCsInit = false;
@@ -447,62 +483,139 @@ bool dirExists(const std::string& p) {
     return (a != INVALID_FILE_ATTRIBUTES) && ((a & FILE_ATTRIBUTE_DIRECTORY) != 0);
 }
 
+std::string tryBuildCachePath(const std::string& docsDir) {
+    if (docsDir.empty()) return {};
+    static const char* const kSubDirs[2] = {
+        "\\ProjectReality\\mods\\bf2",
+        "\\Battlefield 2\\mods\\bf2",
+    };
+    for (const char* sub : kSubDirs) {
+        std::string base = docsDir + sub;
+        if (dirExists(base)) {
+            std::string cacheDir = base + "\\cache";
+            CreateDirectoryA(cacheDir.c_str(), nullptr);
+            if (dirExists(cacheDir)) {
+                return cacheDir + "\\" + kFxCacheFileName;
+            }
+        }
+    }
+    return {};
+}
+
 std::string resolveFxCachePath(const char* fallbackDir) {
+    using FnSHGetFolderPathA = HRESULT(WINAPI*)(HWND, int, HANDLE, DWORD, LPSTR);
+    HMODULE shell32 = GetModuleHandleA("shell32.dll");
+    if (shell32) {
+        auto fnGetFolder = reinterpret_cast<FnSHGetFolderPathA>(
+            reinterpret_cast<void*>(GetProcAddress(shell32, "SHGetFolderPathA")));
+        if (fnGetFolder) {
+            constexpr int kCsidlPersonal = 0x0005;
+            constexpr DWORD kShgfpTypeCurrent = 0u;
+            char docsPath[MAX_PATH] = {};
+            if (SUCCEEDED(fnGetFolder(nullptr, kCsidlPersonal, nullptr, kShgfpTypeCurrent, docsPath)) &&
+                docsPath[0] != '\0') {
+                std::string p = tryBuildCachePath(docsPath);
+                if (!p.empty()) return p;
+            }
+        }
+    }
     const char* userProfile = std::getenv("USERPROFILE");
     if (userProfile && userProfile[0]) {
-        std::string prBase = std::string(userProfile) + "\\Documents\\ProjectReality\\mods\\bf2";
-        if (dirExists(prBase)) {
-            std::string cacheDir = prBase + "\\cache";
-            CreateDirectoryA(cacheDir.c_str(), nullptr);
-            if (dirExists(cacheDir)) {
-                return cacheDir + "\\pr_opti_fx_cache_v1.bin";
-            }
-        }
-        std::string bf2Base = std::string(userProfile) + "\\Documents\\Battlefield 2\\mods\\bf2";
-        if (dirExists(bf2Base)) {
-            std::string cacheDir = bf2Base + "\\cache";
-            CreateDirectoryA(cacheDir.c_str(), nullptr);
-            if (dirExists(cacheDir)) {
-                return cacheDir + "\\pr_opti_fx_cache_v1.bin";
-            }
-        }
+        std::string p = tryBuildCachePath(std::string(userProfile) + "\\Documents");
+        if (!p.empty()) return p;
     }
     if (fallbackDir && fallbackDir[0]) {
-        return std::string(fallbackDir) + "\\pr_opti_fx_cache_v1.bin";
+        return std::string(fallbackDir) + "\\" + kFxCacheFileName;
     }
-    return "pr_opti_fx_cache_v1.bin";
+    return kFxCacheFileName;
+}
+
+bool readAllHandle(HANDLE h, uint8_t* dst, size_t len) noexcept {
+    size_t done = 0u;
+    while (done < len) {
+        const size_t rem = len - done;
+        const DWORD chunk = (rem > 0x40000000u) ? 0x40000000u : static_cast<DWORD>(rem);
+        DWORD got = 0u;
+        if (!ReadFile(h, dst + done, chunk, &got, nullptr) || got == 0u) return false;
+        done += got;
+    }
+    return true;
+}
+
+bool writeAllHandle(HANDLE h, const uint8_t* src, size_t len) noexcept {
+    size_t done = 0u;
+    while (done < len) {
+        const size_t rem = len - done;
+        const DWORD chunk = (rem > 0x40000000u) ? 0x40000000u : static_cast<DWORD>(rem);
+        DWORD written = 0u;
+        if (!WriteFile(h, src + done, chunk, &written, nullptr) || written == 0u) return false;
+        done += written;
+    }
+    return true;
 }
 
 void loadFxCacheFromDisk(LoadOptLogFn logFn) {
     if (g_fxCachePath.empty()) return;
-    std::FILE* fp = std::fopen(g_fxCachePath.c_str(), "rb");
-    if (!fp) return;
+    HANDLE h = CreateFileA(g_fxCachePath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
 
-    uint32_t hdr[5] = {};
-    if (std::fread(hdr, sizeof(uint32_t), 5, fp) != 5) {
-        std::fclose(fp);
+    LARGE_INTEGER fsize{};
+    if (!GetFileSizeEx(h, &fsize) || fsize.QuadPart < static_cast<LONGLONG>(sizeof(uint32_t) * 6u)) {
+        CloseHandle(h);
         return;
     }
+
+    uint32_t hdr[6] = {};
+    if (!readAllHandle(h, reinterpret_cast<uint8_t*>(hdr), sizeof(hdr))) {
+        CloseHandle(h);
+        return;
+    }
+    const uint64_t payloadSize64 = static_cast<uint64_t>(fsize.QuadPart) - sizeof(hdr);
     if (hdr[0] != kFxCacheMagic || hdr[1] != kFxCacheVersion ||
         hdr[2] != g_d3dxTimestamp || hdr[3] != g_d3dxSizeOfImage ||
-        hdr[4] > kFxCacheMaxEntries) {
-        std::fclose(fp);
+        hdr[4] > kFxCacheMaxEntries || payloadSize64 > kFxCacheMaxFilePayload) {
+        CloseHandle(h);
         if (logFn) {
             logFn("L10 shader_fx_cache: header mismatch/stale (%s), rebuilding", g_fxCachePath.c_str());
         }
         return;
     }
 
-    uint32_t count = hdr[4];
+    const size_t payloadSize = static_cast<size_t>(payloadSize64);
+    std::vector<uint8_t> payload(payloadSize);
+    if (payloadSize > 0u && !readAllHandle(h, payload.data(), payloadSize)) {
+        CloseHandle(h);
+        return;
+    }
+    CloseHandle(h);
+
+    const uint32_t actualCrc = computeCrc32(payload.data(), payloadSize);
+    if (actualCrc != hdr[5]) {
+        if (logFn) {
+            logFn("L10 shader_fx_cache: CRC32 mismatch (%s: got=0x%08X exp=0x%08X), rebuilding",
+                  g_fxCachePath.c_str(), static_cast<unsigned>(actualCrc), static_cast<unsigned>(hdr[5]));
+        }
+        return;
+    }
+
+    const uint32_t count = hdr[4];
     g_fxCache.reserve(count * 2 + 64);
-    uint32_t loaded = 0;
+    uint32_t loaded = 0u;
+    size_t pos = 0u;
+    auto readFromBuf = [&](void* dst, size_t n) noexcept -> bool {
+        if (payloadSize - pos < n) return false;
+        std::memcpy(dst, payload.data() + pos, n);
+        pos += n;
+        return true;
+    };
 
     for (uint32_t i = 0; i < count; ++i) {
         Hash128 key{};
         uint32_t depCount = 0;
-        if (std::fread(&key.lo, sizeof(uint64_t), 1, fp) != 1 ||
-            std::fread(&key.hi, sizeof(uint64_t), 1, fp) != 1 ||
-            std::fread(&depCount, sizeof(uint32_t), 1, fp) != 1 ||
+        if (!readFromBuf(&key.lo, sizeof(uint64_t)) ||
+            !readFromBuf(&key.hi, sizeof(uint64_t)) ||
+            !readFromBuf(&depCount, sizeof(uint32_t)) ||
             depCount > 64u) {
             break;
         }
@@ -512,15 +625,15 @@ void loadFxCacheFromDisk(LoadOptLogFn logFn) {
         for (uint32_t d = 0; d < depCount; ++d) {
             IncludeDep dep;
             uint32_t nameLen = 0;
-            if (std::fread(&dep.includeType, sizeof(int32_t), 1, fp) != 1 ||
-                std::fread(&nameLen, sizeof(uint32_t), 1, fp) != 1 ||
-                nameLen == 0 || nameLen > 512u) {
+            if (!readFromBuf(&dep.includeType, sizeof(int32_t)) ||
+                !readFromBuf(&nameLen, sizeof(uint32_t)) ||
+                nameLen == 0u || nameLen > 512u || payloadSize - pos < nameLen) {
                 ok = false;
                 break;
             }
             dep.name.resize(nameLen);
-            if (std::fread(dep.name.data(), 1, nameLen, fp) != nameLen ||
-                std::fread(&dep.contentHash, sizeof(uint64_t), 1, fp) != 1) {
+            if (!readFromBuf(dep.name.data(), nameLen) ||
+                !readFromBuf(&dep.contentHash, sizeof(uint64_t))) {
                 ok = false;
                 break;
             }
@@ -529,13 +642,14 @@ void loadFxCacheFromDisk(LoadOptLogFn logFn) {
         if (!ok) break;
 
         uint32_t blobSize = 0;
-        if (std::fread(&blobSize, sizeof(uint32_t), 1, fp) != 1 ||
+        if (!readFromBuf(&blobSize, sizeof(uint32_t)) ||
             blobSize < 8u || blobSize > 16u * 1024u * 1024u ||
-            g_fxCacheTotalBlobBytes + blobSize > kFxCacheMaxTotalBytes) {
+            g_fxCacheTotalBlobBytes + blobSize > kFxCacheMaxTotalBytes ||
+            payloadSize - pos < blobSize) {
             break;
         }
         ent->blob.resize(blobSize);
-        if (std::fread(ent->blob.data(), 1, blobSize, fp) != blobSize) {
+        if (!readFromBuf(ent->blob.data(), blobSize)) {
             break;
         }
         if (g_fxCache.emplace(key, std::move(ent)).second) {
@@ -544,7 +658,6 @@ void loadFxCacheFromDisk(LoadOptLogFn logFn) {
         }
     }
 
-    std::fclose(fp);
     g_l10LoadedEntries.store(loaded, std::memory_order_relaxed);
     if (logFn) {
         logFn("L10 shader_fx_cache: loaded %u entries (%.1f KB) from %s",
@@ -561,40 +674,59 @@ void saveFxCacheToDiskLocked() {
     std::snprintf(tmpSuffix, sizeof(tmpSuffix), ".tmp.%lu", static_cast<unsigned long>(GetCurrentProcessId()));
     std::string tmpPath = g_fxCachePath + tmpSuffix;
 
-    std::FILE* fp = std::fopen(tmpPath.c_str(), "wb");
-    if (!fp) return;
+    constexpr size_t kHdrSize = sizeof(uint32_t) * 6u;
+    std::vector<uint8_t> buf;
+    buf.reserve(kHdrSize + g_fxCacheTotalBlobBytes + g_fxCache.size() * 64u);
+    buf.resize(kHdrSize, 0u);
 
-    uint32_t hdr[5] = {
+    auto appendBytes = [&](const void* src, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(src);
+        buf.insert(buf.end(), p, p + n);
+    };
+
+    uint32_t writtenCount = 0u;
+    for (const auto& kv : g_fxCache) {
+        if (!kv.second) continue;
+        const Hash128& key = kv.first;
+        const FxCacheEntry& ent = *kv.second;
+        const uint32_t depCount = static_cast<uint32_t>(ent.deps.size());
+        appendBytes(&key.lo, sizeof(uint64_t));
+        appendBytes(&key.hi, sizeof(uint64_t));
+        appendBytes(&depCount, sizeof(uint32_t));
+        for (const auto& dep : ent.deps) {
+            const uint32_t nameLen = static_cast<uint32_t>(dep.name.size());
+            appendBytes(&dep.includeType, sizeof(int32_t));
+            appendBytes(&nameLen, sizeof(uint32_t));
+            appendBytes(dep.name.data(), nameLen);
+            appendBytes(&dep.contentHash, sizeof(uint64_t));
+        }
+        const uint32_t blobSize = static_cast<uint32_t>(ent.blob.size());
+        appendBytes(&blobSize, sizeof(uint32_t));
+        appendBytes(ent.blob.data(), blobSize);
+        ++writtenCount;
+    }
+
+    const uint32_t crc = computeCrc32(buf.data() + kHdrSize, buf.size() - kHdrSize);
+    const uint32_t hdr[6] = {
         kFxCacheMagic,
         kFxCacheVersion,
         g_d3dxTimestamp,
         g_d3dxSizeOfImage,
-        static_cast<uint32_t>(g_fxCache.size())
+        writtenCount,
+        crc
     };
-    bool ok = (std::fwrite(hdr, sizeof(uint32_t), 5, fp) == 5);
+    std::memcpy(buf.data(), hdr, kHdrSize);
 
-    for (const auto& kv : g_fxCache) {
-        if (!ok) break;
-        if (!kv.second) continue;
-        const Hash128& key = kv.first;
-        const FxCacheEntry& ent = *kv.second;
-        uint32_t depCount = static_cast<uint32_t>(ent.deps.size());
-        ok = ok && (std::fwrite(&key.lo, sizeof(uint64_t), 1, fp) == 1);
-        ok = ok && (std::fwrite(&key.hi, sizeof(uint64_t), 1, fp) == 1);
-        ok = ok && (std::fwrite(&depCount, sizeof(uint32_t), 1, fp) == 1);
-        for (const auto& dep : ent.deps) {
-            uint32_t nameLen = static_cast<uint32_t>(dep.name.size());
-            ok = ok && (std::fwrite(&dep.includeType, sizeof(int32_t), 1, fp) == 1);
-            ok = ok && (std::fwrite(&nameLen, sizeof(uint32_t), 1, fp) == 1);
-            ok = ok && (std::fwrite(dep.name.data(), 1, nameLen, fp) == nameLen);
-            ok = ok && (std::fwrite(&dep.contentHash, sizeof(uint64_t), 1, fp) == 1);
-        }
-        uint32_t blobSize = static_cast<uint32_t>(ent.blob.size());
-        ok = ok && (std::fwrite(&blobSize, sizeof(uint32_t), 1, fp) == 1);
-        ok = ok && (std::fwrite(ent.blob.data(), 1, blobSize, fp) == blobSize);
+    HANDLE h = CreateFileA(tmpPath.c_str(), GENERIC_WRITE, 0u, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    bool ok = writeAllHandle(h, buf.data(), buf.size());
+    if (ok) {
+        ok = (FlushFileBuffers(h) != FALSE);
     }
+    CloseHandle(h);
 
-    if (std::fclose(fp) != 0) ok = false;
     if (ok) {
         if (MoveFileExA(tmpPath.c_str(), g_fxCachePath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             g_fxCacheDirty = false;
@@ -894,28 +1026,30 @@ struct DeferredEffectCompilerShim {
     }
 
     static void* sVtable[64];
-    static bool sVtableInit;
+    static INIT_ONCE sVtableOnce;
+
+    PR_HOOK_ALIGN static BOOL CALLBACK initVtableOnce(PINIT_ONCE, PVOID, PVOID*) {
+        for (int i = 0; i < 64; ++i) {
+            sVtable[i] = reinterpret_cast<void*>(&vStubNotImpl);
+        }
+        sVtable[0x00 / 4] = reinterpret_cast<void*>(&vQueryInterface);
+        sVtable[0x04 / 4] = reinterpret_cast<void*>(&vAddRef);
+        sVtable[0x08 / 4] = reinterpret_cast<void*>(&vRelease);
+        sVtable[0x24 / 4] = reinterpret_cast<void*>(&vGetParameterByName);
+        sVtable[0x68 / 4] = reinterpret_cast<void*>(&vSetInt);
+        sVtable[0xE4 / 4] = reinterpret_cast<void*>(&vSetLiteral);
+        sVtable[0xEC / 4] = reinterpret_cast<void*>(&vCompileEffect);
+        return TRUE;
+    }
 
     static void** getVtable() {
-        if (!sVtableInit) {
-            for (int i = 0; i < 64; ++i) {
-                sVtable[i] = reinterpret_cast<void*>(&vStubNotImpl);
-            }
-            sVtable[0x00 / 4] = reinterpret_cast<void*>(&vQueryInterface);
-            sVtable[0x04 / 4] = reinterpret_cast<void*>(&vAddRef);
-            sVtable[0x08 / 4] = reinterpret_cast<void*>(&vRelease);
-            sVtable[0x24 / 4] = reinterpret_cast<void*>(&vGetParameterByName);
-            sVtable[0x68 / 4] = reinterpret_cast<void*>(&vSetInt);
-            sVtable[0xE4 / 4] = reinterpret_cast<void*>(&vSetLiteral);
-            sVtable[0xEC / 4] = reinterpret_cast<void*>(&vCompileEffect);
-            sVtableInit = true;
-        }
+        InitOnceExecuteOnce(&sVtableOnce, &initVtableOnce, nullptr, nullptr);
         return sVtable;
     }
 };
 
 void* DeferredEffectCompilerShim::sVtable[64] = {};
-bool DeferredEffectCompilerShim::sVtableInit = false;
+INIT_ONCE DeferredEffectCompilerShim::sVtableOnce = INIT_ONCE_STATIC_INIT;
 
 PR_HOOK_ALIGN HRESULT __stdcall hookDiceCreateEffectCompiler(
     const void* pSrcData, UINT SrcDataLen,
@@ -1152,12 +1286,8 @@ using FnD3DXCreateTexFromMemEx = HRESULT(__stdcall*)(
     UINT Format, UINT Pool, DWORD Filter, DWORD MipFilter,
     DWORD ColorKey, D3DXImageInfo* pSrcInfo, void* pPalette, void** ppTexture);
 
-using FnD3DXGetImageInfoFromMem = HRESULT(__stdcall*)(
-    const void* pSrcData, UINT SrcDataSize, D3DXImageInfo* pSrcInfo);
-
 FnD3DXCreateTexFromMem g_origSwiffCreateTexFromMem = nullptr;
 FnD3DXCreateTexFromMemEx g_fnCreateTexFromMemEx = nullptr;
-FnD3DXGetImageInfoFromMem g_fnGetImageInfoFromMem = nullptr;
 
 std::atomic<uint32_t> g_l11FastCalls{0};
 std::atomic<uint32_t> g_l11Fallbacks{0};
@@ -1167,24 +1297,45 @@ PR_HOOK_ALIGN HRESULT __stdcall hookSwiffCreateTexFromMem(
     void* pDevice, const void* pSrcData, UINT SrcDataSize, void** ppTexture) {
     const int64_t t0 = qpcNow();
     if (g_fnCreateTexFromMemEx && pDevice && pSrcData && SrcDataSize > 0 && ppTexture) {
-        constexpr UINT kD3DXDefault = 0xFFFFFFFFu;
-        constexpr UINT kD3DXFromFile = 0xFFFFFFFEu;
-        constexpr UINT kD3DXIffDds = 4u;
-        constexpr DWORD kFilterNone = 1u;
+        // Verified d3dx9.h constants:
+        constexpr UINT kD3DXDefault        = 0xFFFFFFFFu; // (UINT)-1
+        constexpr UINT kD3DXDefaultNonPow2 = 0xFFFFFFFEu; // (UINT)-2
+        constexpr UINT kD3DXFromFile       = 0xFFFFFFFDu; // (UINT)-3
+        constexpr DWORD kFilterNone   = 1u;
         constexpr DWORD kFilterLinear = 3u;
-        constexpr UINT kPoolManaged = 1u;
+        constexpr UINT kPoolManaged   = 1u;
+        constexpr uint32_t kDdsdMipMapCount = 0x20000u;
 
+        // Direct DDS header inspection (522/523 flashmenu/*.png are actually DDS).
         UINT mips = 1u;
-        if (g_fnGetImageInfoFromMem) {
-            D3DXImageInfo info{};
-            if (SUCCEEDED(g_fnGetImageInfoFromMem(pSrcData, SrcDataSize, &info))) {
-                if (info.ImageFileFormat == kD3DXIffDds && info.MipLevels > 1u) {
-                    mips = kD3DXFromFile;
-                }
+        const auto* src = static_cast<const uint8_t*>(pSrcData);
+        if (SrcDataSize >= 128u && std::memcmp(src, "DDS ", 4) == 0) {
+            uint32_t dwSize = 0u;
+            uint32_t dwFlags = 0u;
+            uint32_t dwMipMapCount = 0u;
+            std::memcpy(&dwSize, src + 4, 4);
+            std::memcpy(&dwFlags, src + 8, 4);
+            std::memcpy(&dwMipMapCount, src + 28, 4);
+            if (dwSize == 124u && (dwFlags & kDdsdMipMapCount) != 0u && dwMipMapCount > 1u) {
+                mips = kD3DXFromFile;
             }
         }
 
+        // Fast path: preserve non-pow2 dimensions & native format (avoids DXT5->RGBA32F->pow2->DXT5).
         HRESULT hr = g_fnCreateTexFromMemEx(
+            pDevice, pSrcData, SrcDataSize,
+            kD3DXDefaultNonPow2, kD3DXDefaultNonPow2, mips,
+            0u, 0u /* D3DFMT_UNKNOWN */, kPoolManaged,
+            kFilterNone, kFilterNone,
+            0u, nullptr, nullptr, ppTexture);
+        if (SUCCEEDED(hr) && *ppTexture) {
+            g_l11FastCalls.fetch_add(1, std::memory_order_relaxed);
+            g_l11Ticks.fetch_add(qpcNow() - t0, std::memory_order_relaxed);
+            return hr;
+        }
+
+        // Fallback to pow2 dimensions + linear filter if device rejects non-pow2 textures.
+        hr = g_fnCreateTexFromMemEx(
             pDevice, pSrcData, SrcDataSize,
             kD3DXDefault, kD3DXDefault, mips,
             0u, 0u /* D3DFMT_UNKNOWN */, kPoolManaged,
@@ -1211,8 +1362,6 @@ bool installFastUiTexLoad(uintptr_t rendBase, LoadOptLogFn logFn) {
     }
     g_fnCreateTexFromMemEx = reinterpret_cast<FnD3DXCreateTexFromMemEx>(
         reinterpret_cast<void*>(GetProcAddress(d3dxMod, "D3DXCreateTextureFromFileInMemoryEx")));
-    g_fnGetImageInfoFromMem = reinterpret_cast<FnD3DXGetImageInfoFromMem>(
-        reinterpret_cast<void*>(GetProcAddress(d3dxMod, "D3DXGetImageInfoFromFileInMemory")));
     if (!g_fnCreateTexFromMemEx) {
         if (logFn) logFn("L11 fast_ui_tex_load: D3DXCreateTextureFromFileInMemoryEx export missing");
         return false;

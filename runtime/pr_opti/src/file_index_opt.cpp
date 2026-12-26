@@ -5,8 +5,6 @@
 #include <cstring>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "lifecycle.h"
@@ -117,11 +115,143 @@ struct ArcExclGuard {
 void* g_fileMgr = nullptr;
 ArchiveSnapshot* g_snapshot = nullptr; // protected by g_arcRwLock
 
+// Flat arena-backed open-addressed loose-file cache keyed by (normHash, std::string_view).
+// Eliminates per-lookup std::string allocations and replaces 4 std::unordered_* containers.
+constexpr uint32_t kLooseEmptySlot = 0xFFFFFFFFu;
+constexpr size_t   kLooseMaxEntries = 65536u;
+
+enum class LooseLookup : uint8_t {
+    NotFound = 0,
+    Miss     = 1,
+    Hit      = 2,
+};
+
+struct FlatLooseCache {
+    struct Slot {
+        uint32_t hashTag  = 0u;
+        uint32_t entryIdx = kLooseEmptySlot;
+    };
+    struct Entry {
+        uint64_t hash   = 0u;
+        uint32_t keyOff = 0u;
+        uint32_t valOff = 0u;
+        uint16_t keyLen = 0u;
+        uint16_t valLen = 0u;
+        uint8_t  isHit  = 0u;
+        uint8_t  pad[3] = {};
+    };
+
+    std::vector<Slot>  slots;
+    std::vector<Entry> entries;
+    std::vector<char>  keyArena;
+    std::vector<char>  valArena;
+
+    void clear() noexcept {
+        slots.clear();
+        entries.clear();
+        keyArena.clear();
+        valArena.clear();
+    }
+
+    static uint32_t tagOf(uint64_t h) noexcept {
+        return static_cast<uint32_t>(h ^ (h >> 32));
+    }
+
+    void grow() {
+        const size_t newCap = slots.empty() ? 512u : (slots.size() * 2u);
+        slots.assign(newCap, Slot{});
+        const uint32_t mask = static_cast<uint32_t>(newCap - 1u);
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(entries.size()); ++i) {
+            const uint64_t h = entries[i].hash;
+            const uint32_t tag = tagOf(h);
+            uint32_t idx = static_cast<uint32_t>(h) & mask;
+            while (slots[idx].entryIdx != kLooseEmptySlot) idx = (idx + 1u) & mask;
+            slots[idx] = Slot{tag, i};
+        }
+    }
+
+    LooseLookup find(std::string_view key, uint64_t h,
+                     char* outVal = nullptr, size_t outCap = 0u, size_t* outLen = nullptr) const noexcept {
+        if (slots.empty() || entries.empty()) return LooseLookup::NotFound;
+        const uint32_t mask = static_cast<uint32_t>(slots.size() - 1u);
+        const uint32_t tag = tagOf(h);
+        uint32_t idx = static_cast<uint32_t>(h) & mask;
+        for (;;) {
+            const Slot& s = slots[idx];
+            if (s.entryIdx == kLooseEmptySlot) return LooseLookup::NotFound;
+            if (s.hashTag == tag) {
+                const Entry& e = entries[s.entryIdx];
+                if (e.hash == h && e.keyLen == key.size() &&
+                    (e.keyLen == 0u || std::memcmp(keyArena.data() + e.keyOff, key.data(), e.keyLen) == 0)) {
+                    if (!e.isHit) return LooseLookup::Miss;
+                    if (outVal && e.valLen + 1u <= outCap) {
+                        if (e.valLen > 0u) std::memcpy(outVal, valArena.data() + e.valOff, e.valLen);
+                        outVal[e.valLen] = '\0';
+                        if (outLen) *outLen = e.valLen;
+                        return LooseLookup::Hit;
+                    }
+                    return LooseLookup::NotFound;
+                }
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    void insert(std::string_view key, uint64_t h, bool isHit, std::string_view val) {
+        if (entries.size() >= kLooseMaxEntries || key.size() > 65535u || val.size() > 65535u) return;
+        if (slots.empty() || entries.size() * 20u >= slots.size() * 13u) {
+            grow();
+        }
+        const uint32_t mask = static_cast<uint32_t>(slots.size() - 1u);
+        const uint32_t tag = tagOf(h);
+        uint32_t idx = static_cast<uint32_t>(h) & mask;
+        for (;;) {
+            Slot& s = slots[idx];
+            if (s.entryIdx == kLooseEmptySlot) {
+                const uint32_t keyOff = static_cast<uint32_t>(keyArena.size());
+                if (!key.empty()) keyArena.insert(keyArena.end(), key.data(), key.data() + key.size());
+                uint32_t valOff = 0u;
+                if (isHit && !val.empty()) {
+                    valOff = static_cast<uint32_t>(valArena.size());
+                    valArena.insert(valArena.end(), val.data(), val.data() + val.size());
+                }
+                const uint32_t ei = static_cast<uint32_t>(entries.size());
+                Entry e;
+                e.hash   = h;
+                e.keyOff = keyOff;
+                e.valOff = valOff;
+                e.keyLen = static_cast<uint16_t>(key.size());
+                e.valLen = isHit ? static_cast<uint16_t>(val.size()) : 0u;
+                e.isHit  = isHit ? 1u : 0u;
+                entries.push_back(e);
+                s = Slot{tag, ei};
+                return;
+            }
+            if (s.hashTag == tag) {
+                Entry& e = entries[s.entryIdx];
+                if (e.hash == h && e.keyLen == key.size() &&
+                    (e.keyLen == 0u || std::memcmp(keyArena.data() + e.keyOff, key.data(), e.keyLen) == 0)) {
+                    if (isHit && !e.isHit) {
+                        uint32_t valOff = 0u;
+                        if (!val.empty()) {
+                            valOff = static_cast<uint32_t>(valArena.size());
+                            valArena.insert(valArena.end(), val.data(), val.data() + val.size());
+                        }
+                        e.valOff = valOff;
+                        e.valLen = static_cast<uint16_t>(val.size());
+                        e.isHit  = 1u;
+                    }
+                    return;
+                }
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+};
+
 // Lazy loose-file caches (only touched on archive MISS or loose-only lookup)
-std::unordered_set<std::string> g_looseMissCache;
-std::unordered_map<std::string, std::string> g_looseHitCache;
-std::unordered_set<std::string> g_looseOnlyMissCache;
-std::unordered_map<std::string, std::string> g_looseOnlyHitCache;
+FlatLooseCache g_looseCache;
+FlatLooseCache g_looseOnlyCache;
 
 std::atomic<uint64_t> g_rebuilds{0};
 std::atomic<uint64_t> g_indexedEntries{0};
@@ -172,6 +302,12 @@ bool normalizeVirtualPath(const char* raw, size_t len, NormPathBuf& out, bool& c
 
     char* dst = out.data;
     size_t w = 0u;
+    bool hasColon = false;
+    bool hasAt = false;
+    bool hasDotDot = false;
+    bool hasM = false;
+    bool hasB = false;
+    unsigned char prev = 0u;
     for (size_t i = 0u; i < len; ++i) {
         unsigned char c = static_cast<unsigned char>(raw[i]);
         if (c == '\\') c = '/';
@@ -179,23 +315,29 @@ bool normalizeVirtualPath(const char* raw, size_t len, NormPathBuf& out, bool& c
         if (c == '/' && w > 0u && dst[w - 1u] == '/') continue;
         if (w + 1u >= cap) return false;
         dst[w++] = static_cast<char>(c);
+        if (c == ':') hasColon = true;
+        else if (c == '@') hasAt = true;
+        else if (c == '.' && prev == '.') hasDotDot = true;
+        else if (c == 'm') hasM = true;
+        else if (c == 'b') hasB = true;
+        prev = c;
     }
     dst[w] = '\0';
 
     std::string_view sv(dst, w);
 
     // Special macros / absolute / drive-letter / bf2content paths: let original FileManager handle
-    if (sv.find("@home@") != std::string_view::npos ||
-        sv.find("@root@") != std::string_view::npos ||
-        sv.find("bf2content") != std::string_view::npos ||
-        sv.find(':') != std::string_view::npos) {
+    if (hasColon ||
+        (hasAt && (sv.find("@home@") != std::string_view::npos ||
+                   sv.find("@root@") != std::string_view::npos)) ||
+        (hasB && sv.find("bf2content") != std::string_view::npos)) {
         canUseArchive = false;
         out.len = w;
         return true;
     }
 
     // Match FileManager::stripModPath: strip prefix before "shaders" when "mods/" is present
-    if (sv.find("mods/") != std::string_view::npos) {
+    if (hasM && sv.find("mods/") != std::string_view::npos) {
         const size_t s = sv.find("shaders");
         if (s != std::string_view::npos && s > 0u) {
             w -= s;
@@ -222,8 +364,8 @@ bool normalizeVirtualPath(const char* raw, size_t len, NormPathBuf& out, bool& c
     }
 
     // Resolve ".." segments in-place (zero allocation for <= 64 segments)
-    sv = std::string_view(dst, w);
-    if (sv.find("..") != std::string_view::npos) {
+    if (hasDotDot) {
+        sv = std::string_view(dst, w);
         constexpr size_t kMaxInlineSegs = 64u;
         size_t segStartsInline[kMaxInlineSegs];
         size_t segLensInline[kMaxInlineSegs];
@@ -306,10 +448,8 @@ void growSnapshotTable(ArchiveSnapshot& snap) {
 
 void clearLooseCaches() {
     EnterCriticalSection(&g_looseCs);
-    g_looseMissCache.clear();
-    g_looseHitCache.clear();
-    g_looseOnlyMissCache.clear();
-    g_looseOnlyHitCache.clear();
+    g_looseCache.clear();
+    g_looseOnlyCache.clear();
     ++g_looseEpoch;
     LeaveCriticalSection(&g_looseCs);
 }
@@ -590,12 +730,10 @@ PR_HOOK_ALIGN void* __fastcall hookOpen(void* self, void* /*edx*/, const VC71Str
 
     bool negHit = false;
     uint64_t epoch = 0u;
-    std::string missKey;
     if (canArc) {
-        missKey.assign(normView.data(), normView.size());
         EnterCriticalSection(&g_looseCs);
         epoch = g_looseEpoch;
-        if (g_looseMissCache.find(missKey) != g_looseMissCache.end()) {
+        if (g_looseCache.find(normView, normHash) == LooseLookup::Miss) {
             negHit = true;
         }
         LeaveCriticalSection(&g_looseCs);
@@ -611,8 +749,8 @@ PR_HOOK_ALIGN void* __fastcall hookOpen(void* self, void* /*edx*/, const VC71Str
     void* res = g_origOpen(self, name, mode, access, a6);
     if (!res && canArc) {
         EnterCriticalSection(&g_looseCs);
-        if (g_looseEpoch == epoch && g_looseMissCache.size() < 65536u) {
-            g_looseMissCache.insert(std::move(missKey));
+        if (g_looseEpoch == epoch) {
+            g_looseCache.insert(normView, normHash, false, {});
         }
         LeaveCriticalSection(&g_looseCs);
     }
@@ -641,8 +779,9 @@ PR_HOOK_ALIGN bool __fastcall hookFileExists(void* self, void* /*edx*/, const VC
     }
 
     const std::string_view normView = norm.view();
+    uint64_t normHash = 0u;
     if (canArc) {
-        const uint64_t normHash = fnv1a64(normView.data(), normView.size());
+        normHash = fnv1a64(normView.data(), normView.size());
         ArcSharedGuard arcGuard;
         ArchiveSnapshot* snap = ensureSnapshotShared(self, arcGuard);
         if (snap && snap->find(normView, normHash) != nullptr) {
@@ -653,12 +792,10 @@ PR_HOOK_ALIGN bool __fastcall hookFileExists(void* self, void* /*edx*/, const VC
 
     bool negHit = false;
     uint64_t epoch = 0u;
-    std::string missKey;
     if (canArc) {
-        missKey.assign(normView.data(), normView.size());
         EnterCriticalSection(&g_looseCs);
         epoch = g_looseEpoch;
-        if (g_looseMissCache.find(missKey) != g_looseMissCache.end()) {
+        if (g_looseCache.find(normView, normHash) == LooseLookup::Miss) {
             negHit = true;
         }
         LeaveCriticalSection(&g_looseCs);
@@ -673,8 +810,8 @@ PR_HOOK_ALIGN bool __fastcall hookFileExists(void* self, void* /*edx*/, const VC
     bool exists = g_origFileExists(self, name);
     if (!exists && canArc) {
         EnterCriticalSection(&g_looseCs);
-        if (g_looseEpoch == epoch && g_looseMissCache.size() < 65536u) {
-            g_looseMissCache.insert(std::move(missKey));
+        if (g_looseEpoch == epoch) {
+            g_looseCache.insert(normView, normHash, false, {});
         }
         LeaveCriticalSection(&g_looseCs);
     }
@@ -704,8 +841,8 @@ PR_HOOK_ALIGN VC71String* __fastcall hookGetFilePath(
     }
 
     const std::string_view normView = norm.view();
+    const uint64_t normHash = fnv1a64(normView.data(), normView.size());
     if (!ignoreArchives) {
-        const uint64_t normHash = fnv1a64(normView.data(), normView.size());
         ArcSharedGuard arcGuard;
         ArchiveSnapshot* snap = ensureSnapshotShared(self, arcGuard);
         if (snap && snap->find(normView, normHash) != nullptr) {
@@ -715,45 +852,25 @@ PR_HOOK_ALIGN VC71String* __fastcall hookGetFilePath(
         }
     }
 
-    bool negHit = false;
-    bool looseHit = false;
-    std::string resolved;
+    LooseLookup lk = LooseLookup::NotFound;
+    char resolvedBuf[1024];
+    size_t resolvedLen = 0u;
     uint64_t epoch = 0u;
-    std::string key(normView.data(), normView.size());
     {
         EnterCriticalSection(&g_looseCs);
         epoch = g_looseEpoch;
-        if (ignoreArchives) {
-            if (g_looseOnlyMissCache.find(key) != g_looseOnlyMissCache.end()) {
-                negHit = true;
-            } else {
-                auto lit = g_looseOnlyHitCache.find(key);
-                if (lit != g_looseOnlyHitCache.end()) {
-                    resolved = lit->second;
-                    looseHit = true;
-                }
-            }
-        } else {
-            if (g_looseMissCache.find(key) != g_looseMissCache.end()) {
-                negHit = true;
-            } else {
-                auto lit = g_looseHitCache.find(key);
-                if (lit != g_looseHitCache.end()) {
-                    resolved = lit->second;
-                    looseHit = true;
-                }
-            }
-        }
+        FlatLooseCache& cache = ignoreArchives ? g_looseOnlyCache : g_looseCache;
+        lk = cache.find(normView, normHash, resolvedBuf, sizeof(resolvedBuf), &resolvedLen);
         LeaveCriticalSection(&g_looseCs);
     }
 
-    if (negHit) {
+    if (lk == LooseLookup::Miss) {
         g_fnStrCtor(outRet);
         g_pathNegHits.fetch_add(1, std::memory_order_relaxed);
         return outRet;
     }
-    if (looseHit) {
-        g_fnStrCtorCStr(outRet, resolved.c_str());
+    if (lk == LooseLookup::Hit) {
+        g_fnStrCtorCStr(outRet, resolvedBuf);
         g_pathLooseHits.fetch_add(1, std::memory_order_relaxed);
         return outRet;
     }
@@ -764,17 +881,18 @@ PR_HOOK_ALIGN VC71String* __fastcall hookGetFilePath(
         if (ret->size == 0u) {
             EnterCriticalSection(&g_looseCs);
             if (g_looseEpoch == epoch) {
-                auto& missSet = ignoreArchives ? g_looseOnlyMissCache : g_looseMissCache;
-                if (missSet.size() < 65536u) missSet.insert(std::move(key));
+                FlatLooseCache& cache = ignoreArchives ? g_looseOnlyCache : g_looseCache;
+                cache.insert(normView, normHash, false, {});
             }
             LeaveCriticalSection(&g_looseCs);
         } else if (ret->size < 1024u) {
-            std::string diskPath;
-            if (readVc71StdString(ret, diskPath) && !diskPath.empty()) {
+            const char* diskPtr = nullptr;
+            size_t diskLen = 0u;
+            if (readVc71StringView(ret, diskPtr, diskLen) && diskLen > 0u) {
                 EnterCriticalSection(&g_looseCs);
                 if (g_looseEpoch == epoch) {
-                    auto& hitMap = ignoreArchives ? g_looseOnlyHitCache : g_looseHitCache;
-                    if (hitMap.size() < 65536u) hitMap.emplace(std::move(key), std::move(diskPath));
+                    FlatLooseCache& cache = ignoreArchives ? g_looseOnlyCache : g_looseCache;
+                    cache.insert(normView, normHash, true, std::string_view(diskPtr, diskLen));
                 }
                 LeaveCriticalSection(&g_looseCs);
             }
@@ -809,14 +927,12 @@ PR_HOOK_ALIGN bool __fastcall hookWriteFile(void* self, void* /*edx*/, const VC7
 }
 PR_HOOK_ALIGN void* __fastcall hookMountArchive(void* self, void* /*edx*/, const VC71String* arcName, const VC71String* mountPath, bool cc) {
     ArcExclGuard arcGuard;
-    invalidateAll();
     void* r = g_origMountArchive(self, arcName, mountPath, cc);
     invalidateAll();
     return r;
 }
 PR_HOOK_ALIGN bool __fastcall hookUnmountArchive(void* self, void* /*edx*/, const VC71String* name) {
     ArcExclGuard arcGuard;
-    invalidateAll();
     bool r = g_origUnmountArchive(self, name);
     invalidateAll();
     return r;
@@ -824,7 +940,6 @@ PR_HOOK_ALIGN bool __fastcall hookUnmountArchive(void* self, void* /*edx*/, cons
 PR_HOOK_ALIGN void __fastcall hookUnmountAll(void* self, void* /*edx*/) {
     {
         ArcExclGuard arcGuard;
-        invalidateAll();
         g_origUnmountAll(self);
         invalidateAll();
     }

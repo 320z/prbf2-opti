@@ -201,6 +201,7 @@ enum class JobState : uint8_t {
 
 struct PrefetchSlot {
     JobState state = JobState::Pending;
+    size_t trackedBytes = 0u;
     RawBuffer data;
 };
 
@@ -230,6 +231,11 @@ std::atomic<size_t> g_nextJobIdx{0};
 std::atomic<uint8_t> g_activeScope{0};
 std::atomic<uint32_t> g_activeRemaining{0};
 std::atomic<uint32_t> g_handleEpoch{1};
+std::atomic<uint32_t> g_probeReaders{0};
+std::atomic<uint32_t> g_readyWaiters{0};
+std::atomic<uint32_t> g_spaceWaiters{0};
+std::atomic<uint32_t> g_batchSeq{0};
+std::atomic<bool> g_soundHintsFull{false};
 
 CRITICAL_SECTION g_cs;
 CONDITION_VARIABLE g_cvReady;
@@ -244,8 +250,6 @@ int g_startedWorkers = 0;
 bool g_workersStarted = false;
 bool g_shutdownRequested = false;
 bool g_batchActive = false;
-uint32_t g_batchSeq = 0u;
-uint32_t g_scopeEpoch = 0u;
 int g_workersRunning = 0;
 
 // Sound path hints recorded by L6 during .con/.tweak loading before BfSound::handleEvent(5, 3)
@@ -272,28 +276,50 @@ std::atomic<uint64_t> g_soundHits{0};
 std::atomic<uint64_t> g_geomHits{0};
 std::atomic<uint64_t> g_texHits{0};
 
-void releaseInflightBytes(size_t n, uint32_t scopeEpoch) {
-    if (n == 0u || !g_syncInit || !g_prefetchActive.load(std::memory_order_acquire)) return;
-    EnterCriticalSection(&g_cs);
-    if (g_prefetchActive.load(std::memory_order_acquire) && g_scopeEpoch == scopeEpoch) {
-        if (g_inflightBytes >= n) g_inflightBytes -= n;
-        else g_inflightBytes = 0u;
+inline void wakeReadyWaitersLocked() noexcept {
+    if (g_readyWaiters.load(std::memory_order_relaxed) > 0u) {
+        WakeAllConditionVariable(&g_cvReady);
+    }
+}
+
+inline void wakeSpaceWaitersLocked() noexcept {
+    if (g_spaceWaiters.load(std::memory_order_relaxed) > 0u) {
         WakeAllConditionVariable(&g_cvSpace);
     }
+}
+
+void releaseInflightBytesLocked(size_t n) noexcept {
+    if (n == 0u) return;
+    if (g_inflightBytes >= n) g_inflightBytes -= n;
+    else g_inflightBytes = 0u;
+    wakeSpaceWaitersLocked();
+}
+
+void releaseInflightBytes(size_t n) noexcept {
+    if (n == 0u || !g_syncInit) return;
+    EnterCriticalSection(&g_cs);
+    releaseInflightBytesLocked(n);
     LeaveCriticalSection(&g_cs);
+}
+
+void drainProbeReaders() noexcept {
+    uint32_t spins = 0u;
+    while (g_probeReaders.load(std::memory_order_acquire) != 0u) {
+        if (++spins < 64u) YieldProcessor();
+        else SwitchToThread();
+    }
 }
 
 // Lightweight INonlinearStream implementation matching PRBF2.exe vtable layout (+0x00 .. +0x38).
 // Owned by engine callers; releases its buffer immediately on final release().
 class PrefetchMemStream {
 public:
-    PrefetchMemStream(RawBuffer&& buf, uint32_t scopeEpoch) noexcept
+    explicit PrefetchMemStream(RawBuffer&& buf) noexcept
         : m_vptr(kVtable),
           m_refCount(1),
           m_data(std::move(buf)),
           m_pos(0u),
-          m_trackedBytes(m_data.size()),
-          m_scopeEpoch(scopeEpoch) {}
+          m_trackedBytes(m_data.size()) {}
 
     PR_HOOK_ALIGN static void __fastcall vAddRef(PrefetchMemStream* s, void*) {
         s->m_refCount.fetch_add(1, std::memory_order_relaxed);
@@ -305,9 +331,8 @@ public:
         LONG r = s->m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
         if (r <= 0) {
             const size_t bytes = s->m_trackedBytes;
-            const uint32_t epoch = s->m_scopeEpoch;
             delete s;
-            releaseInflightBytes(bytes, epoch);
+            releaseInflightBytes(bytes);
             return 0;
         }
         return static_cast<int>(r);
@@ -373,7 +398,6 @@ private:
     RawBuffer m_data;
     size_t m_pos;
     size_t m_trackedBytes;
-    uint32_t m_scopeEpoch;
 };
 
 void* PrefetchMemStream::kVtable[15] = {
@@ -477,37 +501,74 @@ struct WorkerHandles {
     }
 };
 
-// Parses a mounted ZIP's central directory lazily and writes offsets directly into
-// matching entries inside the unified ArchiveSnapshot (zero duplicate string keys).
-void parseZipCentralDirectoryIntoSnapshot(ArchiveSnapshot* snap, uint16_t zipId) {
-    if (!snap || zipId >= snap->archives.size()) return;
+// Parses a mounted ZIP's central directory lazily on workers with zero disk I/O under cdLock.
+// Writes parsed offsets directly into matching entries inside the unified ArchiveSnapshot.
+// cdState: 0 = unparsed, 1 = parsed, 2 = failed, 3 = parsing.
+bool ensureZipCdParsed(ArchiveSnapshot* snap, uint16_t zipId) {
+    if (!snap || zipId >= snap->archives.size()) return false;
 
-    AcquireSRWLockExclusive(&snap->cdLock);
-    ZipArchiveInfo& zinfo = snap->archives[zipId];
-    if (zinfo.cdState != 0u) {
+    std::string zipPath;
+    std::string mountStr;
+
+    for (;;) {
+        const uint8_t fastState = __atomic_load_n(&snap->archives[zipId].cdState, __ATOMIC_ACQUIRE);
+        if (fastState == 1u) return true;
+        if (fastState == 2u) return false;
+
+        if (fastState == 3u) {
+            if (g_cancel.load(std::memory_order_relaxed)) return false;
+            Sleep(1);
+            continue;
+        }
+
+        AcquireSRWLockExclusive(&snap->cdLock);
+        ZipArchiveInfo& zinfo = snap->archives[zipId];
+        const uint8_t curState = zinfo.cdState;
+        if (curState == 1u) {
+            ReleaseSRWLockExclusive(&snap->cdLock);
+            return true;
+        }
+        if (curState == 2u) {
+            ReleaseSRWLockExclusive(&snap->cdLock);
+            return false;
+        }
+        if (curState == 3u) {
+            ReleaseSRWLockExclusive(&snap->cdLock);
+            if (g_cancel.load(std::memory_order_relaxed)) return false;
+            Sleep(1);
+            continue;
+        }
+        if (zinfo.zipPath.empty()) {
+            __atomic_store_n(&zinfo.cdState, static_cast<uint8_t>(2u), __ATOMIC_RELEASE);
+            ReleaseSRWLockExclusive(&snap->cdLock);
+            return false;
+        }
+        zipPath = zinfo.zipPath;
+        mountStr.assign(snap->mountPrefix(zinfo));
+        __atomic_store_n(&zinfo.cdState, static_cast<uint8_t>(3u), __ATOMIC_RELEASE);
         ReleaseSRWLockExclusive(&snap->cdLock);
-        return;
-    }
-    if (zinfo.zipPath.empty()) {
-        zinfo.cdState = 2u;
-        ReleaseSRWLockExclusive(&snap->cdLock);
-        return;
+        break;
     }
 
-    HANDLE h = CreateFileA(zinfo.zipPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    auto setCdState = [&](uint8_t st) {
+        AcquireSRWLockExclusive(&snap->cdLock);
+        __atomic_store_n(&snap->archives[zipId].cdState, st, __ATOMIC_RELEASE);
+        ReleaseSRWLockExclusive(&snap->cdLock);
+    };
+
+    // Disk I/O and Central Directory parsing completely outside cdLock.
+    HANDLE h = CreateFileA(zipPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        zinfo.cdState = 2u;
-        ReleaseSRWLockExclusive(&snap->cdLock);
-        return;
+        setCdState(2u);
+        return false;
     }
 
     LARGE_INTEGER fsize{};
     if (!GetFileSizeEx(h, &fsize) || fsize.QuadPart < 22) {
         CloseHandle(h);
-        zinfo.cdState = 2u;
-        ReleaseSRWLockExclusive(&snap->cdLock);
-        return;
+        setCdState(2u);
+        return false;
     }
 
     const uint64_t tailLen = (fsize.QuadPart > 65557) ? 65557u : static_cast<uint64_t>(fsize.QuadPart);
@@ -516,9 +577,8 @@ void parseZipCentralDirectoryIntoSnapshot(ArchiveSnapshot* snap, uint16_t zipId)
     if (!tail.allocExact(static_cast<size_t>(tailLen)) ||
         !readAt(h, tailOff, tail.data(), static_cast<uint32_t>(tailLen))) {
         CloseHandle(h);
-        zinfo.cdState = 2u;
-        ReleaseSRWLockExclusive(&snap->cdLock);
-        return;
+        setCdState(2u);
+        return false;
     }
 
     // Locate EOCD signature 0x06054B50 from end
@@ -535,36 +595,47 @@ void parseZipCentralDirectoryIntoSnapshot(ArchiveSnapshot* snap, uint16_t zipId)
     }
     if (eocdIdx < 0) {
         CloseHandle(h);
-        zinfo.cdState = 2u;
-        ReleaseSRWLockExclusive(&snap->cdLock);
-        return;
+        setCdState(2u);
+        return false;
     }
 
+    const uint16_t totalEntries = rd16(td + eocdIdx + 10);
     const uint32_t cdSize = rd32(td + eocdIdx + 12);
     const uint32_t cdOff = rd32(td + eocdIdx + 16);
-    if (cdSize == 0u || static_cast<uint64_t>(cdOff) + cdSize > static_cast<uint64_t>(fsize.QuadPart)) {
+    // Reject ZIP64 sentinels and malformed EOCD bounds.
+    if (totalEntries == 0xFFFFu || cdSize == 0xFFFFFFFFu || cdOff == 0xFFFFFFFFu ||
+        cdSize == 0u || static_cast<uint64_t>(cdOff) + cdSize > static_cast<uint64_t>(fsize.QuadPart)) {
         CloseHandle(h);
-        zinfo.cdState = 2u;
-        ReleaseSRWLockExclusive(&snap->cdLock);
-        return;
+        setCdState(2u);
+        return false;
     }
 
     RawBuffer cd;
     if (!cd.allocExact(cdSize) || !readAt(h, cdOff, cd.data(), cdSize)) {
         CloseHandle(h);
-        zinfo.cdState = 2u;
-        ReleaseSRWLockExclusive(&snap->cdLock);
-        return;
+        setCdState(2u);
+        return false;
     }
     CloseHandle(h);
 
-    const std::string_view mount = snap->mountPrefix(zinfo);
+    struct ParsedCdEntry {
+        uint32_t entryIdx;
+        uint32_t localOff;
+        uint32_t compSize;
+        uint32_t uncompSize;
+        uint16_t method;
+    };
+    std::vector<ParsedCdEntry> parsed;
+    parsed.reserve(totalEntries < 16384u ? totalEntries : 16384u);
+
+    const std::string_view mount(mountStr);
     char fullStack[1024];
     std::string fullHeap;
     const uint8_t* cdData = cd.data();
     size_t pos = 0u;
     while (pos + 46u <= cdSize) {
         if (rd32(cdData + pos) != 0x02014B50u) break;
+        const uint16_t gpFlags = rd16(cdData + pos + 8);
         const uint16_t method = rd16(cdData + pos + 10);
         const uint32_t compSize = rd32(cdData + pos + 20);
         const uint32_t uncompSize = rd32(cdData + pos + 24);
@@ -572,9 +643,12 @@ void parseZipCentralDirectoryIntoSnapshot(ArchiveSnapshot* snap, uint16_t zipId)
         const uint16_t extraLen = rd16(cdData + pos + 30);
         const uint16_t commentLen = rd16(cdData + pos + 32);
         const uint32_t localOff = rd32(cdData + pos + 42);
-        if (pos + 46u + nameLen > cdSize) break;
+        if (pos + 46u + nameLen + extraLen + commentLen > cdSize) break;
 
-        if (uncompSize > 0u && uncompSize <= 32u * 1024u * 1024u && (method == 0u || method == 8u)) {
+        // Skip encrypted entries (bit 0) and ZIP64 0xFFFFFFFF sentinel fields.
+        if ((gpFlags & 1u) == 0u &&
+            compSize != 0xFFFFFFFFu && uncompSize != 0xFFFFFFFFu && localOff != 0xFFFFFFFFu &&
+            uncompSize > 0u && uncompSize <= 32u * 1024u * 1024u && (method == 0u || method == 8u)) {
             const size_t maxFull = mount.size() + static_cast<size_t>(nameLen) + 1u;
             char* fullBuf = fullStack;
             size_t fullCap = sizeof(fullStack);
@@ -593,21 +667,29 @@ void parseZipCentralDirectoryIntoSnapshot(ArchiveSnapshot* snap, uint16_t zipId)
                 fullLen > mount.size() && fullBuf[fullLen - 1u] != '/') {
                 const std::string_view sv(fullBuf, fullLen);
                 const uint64_t hash = fnv1a64(sv.data(), sv.size());
-                ArchiveEntry* e = snap->findMutable(sv, hash);
+                // Safe outside cdLock: slots, nameArena, hash, nameOff, nameLen, and zipId are immutable.
+                const uint32_t ei = snap->findIndex(sv, hash);
                 // Only update entries owned by this zipId (preserve first-wins mount shadowing).
-                if (e && e->zipId == zipId) {
-                    e->localHeaderOff = localOff;
-                    e->compSize = compSize;
-                    e->uncompSize = uncompSize;
-                    e->method = method;
+                if (ei != ArchiveHashSlot::kEmptySlot && snap->entries[ei].zipId == zipId) {
+                    parsed.push_back(ParsedCdEntry{ei, localOff, compSize, uncompSize, method});
                 }
             }
         }
         pos += 46u + nameLen + extraLen + commentLen;
     }
 
-    zinfo.cdState = 1u;
+    // Commit parsed offsets under a brief exclusive cdLock.
+    AcquireSRWLockExclusive(&snap->cdLock);
+    for (const ParsedCdEntry& pe : parsed) {
+        ArchiveEntry& e = snap->entries[pe.entryIdx];
+        e.localHeaderOff = pe.localOff;
+        e.compSize = pe.compSize;
+        e.uncompSize = pe.uncompSize;
+        e.method = pe.method;
+    }
+    __atomic_store_n(&snap->archives[zipId].cdState, static_cast<uint8_t>(1u), __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&snap->cdLock);
+    return true;
 }
 
 bool inflateJob(const ArchiveSnapshot* snap, const ArchiveEntry& entry,
@@ -622,6 +704,7 @@ bool inflateJob(const ArchiveSnapshot* snap, const ArchiveEntry& entry,
     uint8_t lfh[30];
     if (!readAt(h, entry.localHeaderOff, lfh, 30u)) return false;
     if (rd32(lfh) != 0x04034B50u) return false;
+    if ((rd16(lfh + 6) & 1u) != 0u) return false; // encrypted local entry guard
     const uint16_t nameLen = rd16(lfh + 26);
     const uint16_t extraLen = rd16(lfh + 28);
     const uint64_t dataOff = static_cast<uint64_t>(entry.localHeaderOff) + 30u + nameLen + extraLen;
@@ -688,8 +771,9 @@ PR_HOOK_ALIGN DWORD WINAPI prefetchWorkerProc(LPVOID /*param*/) {
                 if (zsOk) inflateEnd(&zs);
                 return 0;
             }
-            if (g_batchActive && g_batchSeq != localBatchSeq && !g_cancel.load(std::memory_order_relaxed)) {
-                myBatchSeq = g_batchSeq;
+            if (g_batchActive && g_batchSeq.load(std::memory_order_relaxed) != localBatchSeq &&
+                !g_cancel.load(std::memory_order_relaxed)) {
+                myBatchSeq = g_batchSeq.load(std::memory_order_relaxed);
                 localBatchSeq = myBatchSeq;
                 snap = g_activeSnapshot;
                 jobCount = g_jobs.size();
@@ -710,48 +794,94 @@ PR_HOOK_ALIGN DWORD WINAPI prefetchWorkerProc(LPVOID /*param*/) {
             if (idx >= jobCount) break;
 
             const uint32_t entryIdx = g_jobs[idx];
-            const ArchiveEntry& entry = snap->entries[entryIdx];
+            const uint16_t zipId = snap->entries[entryIdx].zipId;
+
+            // Lazily parse this archive's ZIP CD off cdLock on the worker thread.
+            if (!ensureZipCdParsed(snap, zipId)) {
+                EnterCriticalSection(&g_cs);
+                if (g_batchSeq.load(std::memory_order_relaxed) == myBatchSeq &&
+                    g_slots[idx].state == JobState::Pending) {
+                    g_slots[idx].state = JobState::Failed;
+                    const uint32_t rem = g_activeRemaining.load(std::memory_order_relaxed);
+                    if (rem > 0u) g_activeRemaining.store(rem - 1u, std::memory_order_relaxed);
+                    wakeReadyWaitersLocked();
+                }
+                LeaveCriticalSection(&g_cs);
+                continue;
+            }
+
+            // Copy entry fields after acquire-observed cdState == 1.
+            const ArchiveEntry localEntry = snap->entries[entryIdx];
+            if (!localEntry.hasCdMeta() || localEntry.uncompSize == 0u ||
+                localEntry.uncompSize > 32u * 1024u * 1024u ||
+                (localEntry.method != 0u && localEntry.method != 8u)) {
+                EnterCriticalSection(&g_cs);
+                if (g_batchSeq.load(std::memory_order_relaxed) == myBatchSeq &&
+                    g_slots[idx].state == JobState::Pending) {
+                    g_slots[idx].state = JobState::Failed;
+                    const uint32_t rem = g_activeRemaining.load(std::memory_order_relaxed);
+                    if (rem > 0u) g_activeRemaining.store(rem - 1u, std::memory_order_relaxed);
+                    wakeReadyWaitersLocked();
+                }
+                LeaveCriticalSection(&g_cs);
+                continue;
+            }
+
+            const size_t compReserve =
+                (localEntry.method == 8u && localEntry.compSize <= 64u * 1024u * 1024u)
+                    ? static_cast<size_t>(localEntry.compSize)
+                    : 0u;
+            const size_t uncompReserve = static_cast<size_t>(localEntry.uncompSize);
+            const size_t totalReserve = uncompReserve + compReserve;
 
             EnterCriticalSection(&g_cs);
-            while (!g_cancel.load(std::memory_order_relaxed) &&
-                   g_batchSeq == myBatchSeq &&
-                   g_inflightBytes + entry.uncompSize > kMaxInflightBytes &&
-                   g_inflightBytes > 0u) {
-                SleepConditionVariableCS(&g_cvSpace, &g_cs, 20);
+            if (g_inflightBytes + totalReserve > kMaxInflightBytes && g_inflightBytes > 0u) {
+                g_spaceWaiters.fetch_add(1u, std::memory_order_relaxed);
+                while (!g_cancel.load(std::memory_order_relaxed) &&
+                       g_batchSeq.load(std::memory_order_relaxed) == myBatchSeq &&
+                       g_inflightBytes + totalReserve > kMaxInflightBytes &&
+                       g_inflightBytes > 0u) {
+                    SleepConditionVariableCS(&g_cvSpace, &g_cs, 20);
+                }
+                g_spaceWaiters.fetch_sub(1u, std::memory_order_relaxed);
             }
             if (g_cancel.load(std::memory_order_relaxed) ||
-                g_batchSeq != myBatchSeq ||
+                g_batchSeq.load(std::memory_order_relaxed) != myBatchSeq ||
                 g_slots[idx].state != JobState::Pending) {
                 LeaveCriticalSection(&g_cs);
                 continue;
             }
             g_slots[idx].state = JobState::InProgress;
-            g_inflightBytes += entry.uncompSize;
+            g_inflightBytes += totalReserve;
             LeaveCriticalSection(&g_cs);
 
             RawBuffer outBuf;
-            const bool ok = inflateJob(snap, entry, handles, compBuf, outBuf, zs, zsOk);
+            const bool ok = inflateJob(snap, localEntry, handles, compBuf, outBuf, zs, zsOk);
             compBuf.shrinkToMax(kMaxRetainedCompBufBytes);
 
             EnterCriticalSection(&g_cs);
             if (ok && !g_cancel.load(std::memory_order_relaxed) &&
-                g_batchSeq == myBatchSeq &&
+                g_batchSeq.load(std::memory_order_relaxed) == myBatchSeq &&
                 g_slots[idx].state == JobState::InProgress) {
+                // Release temporary compressed buffer reservation immediately;
+                // uncompressed bytes remain tracked until taken & freed by PrefetchMemStream.
+                releaseInflightBytesLocked(compReserve);
+                g_slots[idx].trackedBytes = outBuf.size();
                 g_slots[idx].data = std::move(outBuf);
                 g_slots[idx].state = JobState::Ready;
                 g_inflatedOk.fetch_add(1, std::memory_order_relaxed);
             } else {
-                if (g_batchSeq == myBatchSeq && g_slots[idx].state == JobState::InProgress) {
+                if (g_batchSeq.load(std::memory_order_relaxed) == myBatchSeq &&
+                    g_slots[idx].state == JobState::InProgress) {
                     g_slots[idx].state = JobState::Failed;
+                    g_slots[idx].trackedBytes = 0u;
                     const uint32_t rem = g_activeRemaining.load(std::memory_order_relaxed);
                     if (rem > 0u) g_activeRemaining.store(rem - 1u, std::memory_order_relaxed);
                 }
-                if (g_inflightBytes >= entry.uncompSize) g_inflightBytes -= entry.uncompSize;
-                else g_inflightBytes = 0u;
-                WakeAllConditionVariable(&g_cvSpace);
+                releaseInflightBytesLocked(totalReserve);
                 if (!ok) g_inflatedFail.fetch_add(1, std::memory_order_relaxed);
             }
-            WakeAllConditionVariable(&g_cvReady);
+            wakeReadyWaitersLocked();
             LeaveCriticalSection(&g_cs);
         }
 
@@ -769,7 +899,8 @@ void ensureWorkersStarted() {
     if (nw > kMaxPrefetchWorkers) nw = kMaxPrefetchWorkers;
     int started = 0;
     for (int i = 0; i < nw; ++i) {
-        HANDLE t = CreateThread(nullptr, 0, &prefetchWorkerProc, nullptr, 0, nullptr);
+        HANDLE t = CreateThread(nullptr, 256u * 1024u, &prefetchWorkerProc, nullptr,
+                                STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
         if (t) g_workerHandles[started++] = t;
     }
     g_startedWorkers = started;
@@ -789,25 +920,7 @@ void runPrefetchScope(ArchiveSnapshot* snap, const std::vector<uint32_t>& pendin
         return;
     }
 
-    // Lazily parse ZIP central directories once per referenced zipId directly into the unified snapshot.
     const size_t numZips = snap->archives.size();
-    uint8_t seenStack[256];
-    std::vector<uint8_t> seenHeap;
-    uint8_t* seenZip = seenStack;
-    if (numZips > sizeof(seenStack)) {
-        seenHeap.assign(numZips, 0u);
-        seenZip = seenHeap.data();
-    } else if (numZips > 0u) {
-        std::memset(seenStack, 0, numZips);
-    }
-    for (uint32_t entryIdx : pending) {
-        const uint16_t zid = snap->entries[entryIdx].zipId;
-        if (zid < numZips && !seenZip[zid]) {
-            seenZip[zid] = 1u;
-            parseZipCentralDirectoryIntoSnapshot(snap, zid);
-        }
-    }
-
     const size_t tblCap = nextPow2((pending.size() * 20u + 12u) / 13u + 16u);
     const uint32_t mask = static_cast<uint32_t>(tblCap - 1u);
 
@@ -816,9 +929,13 @@ void runPrefetchScope(ArchiveSnapshot* snap, const std::vector<uint32_t>& pendin
     g_jobs.reserve(pending.size());
     g_pathToJobSlots.assign(tblCap, PathToJobSlot{});
 
+    // Build jobs directly; ZIP central directories are parsed lazily on worker threads off cdLock.
     for (uint32_t entryIdx : pending) {
         const ArchiveEntry& e = snap->entries[entryIdx];
-        if (!e.hasCdMeta()) continue;
+        if (e.zipId < numZips &&
+            __atomic_load_n(&snap->archives[e.zipId].cdState, __ATOMIC_ACQUIRE) == 2u) {
+            continue;
+        }
         const uint32_t tag = ArchiveSnapshot::hashTagOf(e.hash);
         uint32_t idx = static_cast<uint32_t>(e.hash) & mask;
         bool dup = false;
@@ -857,12 +974,11 @@ void runPrefetchScope(ArchiveSnapshot* snap, const std::vector<uint32_t>& pendin
     g_slots.clear();
     g_slots.resize(jobCount);
     g_activeSnapshot = snap;
-    g_inflightBytes = 0u;
+    // Preserve cross-batch live PrefetchMemStream byte accounting (do NOT reset g_inflightBytes to 0).
     g_nextJobIdx.store(0u, std::memory_order_relaxed);
     g_activeRemaining.store(static_cast<uint32_t>(jobCount), std::memory_order_relaxed);
     g_cancel.store(false, std::memory_order_relaxed);
-    ++g_batchSeq;
-    ++g_scopeEpoch;
+    g_batchSeq.fetch_add(1u, std::memory_order_relaxed);
     g_batchActive = true;
     g_activeScope.store(static_cast<uint8_t>(scope), std::memory_order_relaxed);
     g_prefetchActive.store(true, std::memory_order_release);
@@ -873,24 +989,34 @@ void runPrefetchScope(ArchiveSnapshot* snap, const std::vector<uint32_t>& pendin
     // Run unmodified retail loader on the main thread
     body();
 
-    // Cancel remaining jobs, wait for persistent workers to go idle, and drop unused buffers.
-    g_prefetchActive.store(false, std::memory_order_release);
+    // Cancel remaining jobs, drain lock-free probe readers, wait for workers, and drop unused buffers.
+    g_prefetchActive.store(false, std::memory_order_seq_cst);
     g_activeScope.store(static_cast<uint8_t>(ActiveScope::None), std::memory_order_relaxed);
     g_cancel.store(true, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    drainProbeReaders();
 
     EnterCriticalSection(&g_cs);
     g_batchActive = false;
-    WakeAllConditionVariable(&g_cvSpace);
-    WakeAllConditionVariable(&g_cvReady);
+    wakeSpaceWaitersLocked();
+    wakeReadyWaitersLocked();
     WakeAllConditionVariable(&g_cvWork);
     while (g_workersRunning > 0) {
         SleepConditionVariableCS(&g_cvDone, &g_cs, 20);
     }
+    // Release VA budget only for unconsumed Ready buffers; live PrefetchMemStreams release their own.
+    size_t unusedBytes = 0u;
+    for (PrefetchSlot& slot : g_slots) {
+        if (slot.state == JobState::Ready) {
+            unusedBytes += slot.trackedBytes;
+            slot.trackedBytes = 0u;
+        }
+    }
+    releaseInflightBytesLocked(unusedBytes);
     g_slots.clear();
     g_jobs.clear();
     g_pathToJobSlots.clear();
     g_activeSnapshot = nullptr;
-    g_inflightBytes = 0u;
     g_activeRemaining.store(0u, std::memory_order_relaxed);
     LeaveCriticalSection(&g_cs);
 }
@@ -908,6 +1034,7 @@ PR_HOOK_ALIGN void __fastcall hookSoundHandleEvent(void* self, void* /*edx*/, in
     SoundHintSet hints;
     EnterCriticalSection(&g_cs);
     hints.swap(g_soundHints);
+    g_soundHintsFull.store(false, std::memory_order_relaxed);
     LeaveCriticalSection(&g_cs);
 
     ArchiveSnapshot* snap = acquireArchiveSnapshot();
@@ -1144,13 +1271,19 @@ PR_HOOK_ALIGN void __fastcall hookSweepPass2(void* texMgr, void* /*edx*/) {
 
 void recordSoundPrefetchHint(const char* path, size_t len) {
     if (!g_installed || !path || len < 5u || len > 512u) return;
+    if (g_soundHintsFull.load(std::memory_order_relaxed)) return;
     char normBuf[513];
     size_t normLen = 0u;
     if (!normalizeSlashLower(path, len, normBuf, sizeof(normBuf), normLen) || normLen == 0u) return;
     const std::string_view sv(normBuf, normLen);
     const uint64_t h = fnv1a64(sv.data(), sv.size());
     EnterCriticalSection(&g_cs);
-    g_soundHints.insert(sv, h);
+    if (!g_soundHintsFull.load(std::memory_order_relaxed)) {
+        g_soundHints.insert(sv, h);
+        if (g_soundHints.size() >= kMaxSoundHints) {
+            g_soundHintsFull.store(true, std::memory_order_relaxed);
+        }
+    }
     LeaveCriticalSection(&g_cs);
 }
 
@@ -1159,6 +1292,7 @@ void invalidatePrefetchCdCache() {
     g_handleEpoch.fetch_add(1u, std::memory_order_release);
     EnterCriticalSection(&g_cs);
     g_soundHints.clear();
+    g_soundHintsFull.store(false, std::memory_order_relaxed);
     WakeAllConditionVariable(&g_cvWork);
     LeaveCriticalSection(&g_cs);
 }
@@ -1168,8 +1302,10 @@ void shutdownTexPrefetch() {
     HANDLE toJoin[kMaxPrefetchWorkers] = {};
     int count = 0;
 
-    g_prefetchActive.store(false, std::memory_order_release);
+    g_prefetchActive.store(false, std::memory_order_seq_cst);
     g_cancel.store(true, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    drainProbeReaders();
     EnterCriticalSection(&g_cs);
     g_shutdownRequested = true;
     g_batchActive = false;
@@ -1182,8 +1318,8 @@ void shutdownTexPrefetch() {
         g_startedWorkers = 0;
         g_workersStarted = false;
     }
-    WakeAllConditionVariable(&g_cvSpace);
-    WakeAllConditionVariable(&g_cvReady);
+    wakeSpaceWaitersLocked();
+    wakeReadyWaitersLocked();
     WakeAllConditionVariable(&g_cvWork);
     LeaveCriticalSection(&g_cs);
 
@@ -1212,52 +1348,64 @@ void* tryTakePrefetchedTextureStream(std::string_view normPath, uint64_t normHas
         return nullptr;
     }
 
+    // Lock-free probe of immutable g_pathToJobSlots / g_jobs / g_activeSnapshot.
+    // g_probeReaders prevents runPrefetchScope teardown from clearing tables while probing.
+    g_probeReaders.fetch_add(1u, std::memory_order_seq_cst);
+    if (!g_prefetchActive.load(std::memory_order_seq_cst)) {
+        g_probeReaders.fetch_sub(1u, std::memory_order_release);
+        return nullptr;
+    }
+
+    const uint32_t probedBatchSeq = g_batchSeq.load(std::memory_order_relaxed);
+    uint32_t jobIdx = kEmptySlot;
+    if (g_activeSnapshot && !g_pathToJobSlots.empty()) {
+        const uint32_t mask = static_cast<uint32_t>(g_pathToJobSlots.size() - 1u);
+        const uint32_t tag = ArchiveSnapshot::hashTagOf(normHash);
+        uint32_t slotIdx = static_cast<uint32_t>(normHash) & mask;
+        for (;;) {
+            const PathToJobSlot& ps = g_pathToJobSlots[slotIdx];
+            if (ps.jobIdx == kEmptySlot) break;
+            if (ps.hashTag == tag) {
+                const ArchiveEntry& e = g_activeSnapshot->entries[g_jobs[ps.jobIdx]];
+                if (e.hash == normHash && e.nameLen == normPath.size() &&
+                    std::memcmp(g_activeSnapshot->nameArena.data() + e.nameOff, normPath.data(), e.nameLen) == 0) {
+                    jobIdx = ps.jobIdx;
+                    break;
+                }
+            }
+            slotIdx = (slotIdx + 1u) & mask;
+        }
+    }
+    g_probeReaders.fetch_sub(1u, std::memory_order_release);
+
+    if (jobIdx == kEmptySlot) {
+        return nullptr;
+    }
+
     RawBuffer buf;
-    uint32_t streamEpoch = 0u;
     EnterCriticalSection(&g_cs);
     if (!g_prefetchActive.load(std::memory_order_acquire) ||
-        !g_activeSnapshot || g_pathToJobSlots.empty()) {
+        g_batchSeq.load(std::memory_order_relaxed) != probedBatchSeq ||
+        jobIdx >= g_slots.size()) {
         LeaveCriticalSection(&g_cs);
         return nullptr;
     }
 
-    const uint32_t mask = static_cast<uint32_t>(g_pathToJobSlots.size() - 1u);
-    const uint32_t tag = ArchiveSnapshot::hashTagOf(normHash);
-    uint32_t slotIdx = static_cast<uint32_t>(normHash) & mask;
-    uint32_t jobIdx = kEmptySlot;
-    for (;;) {
-        const PathToJobSlot& ps = g_pathToJobSlots[slotIdx];
-        if (ps.jobIdx == kEmptySlot) break;
-        if (ps.hashTag == tag) {
-            const ArchiveEntry& e = g_activeSnapshot->entries[g_jobs[ps.jobIdx]];
-            if (e.hash == normHash && e.nameLen == normPath.size() &&
-                std::memcmp(g_activeSnapshot->nameArena.data() + e.nameOff, normPath.data(), e.nameLen) == 0) {
-                jobIdx = ps.jobIdx;
-                break;
-            }
-        }
-        slotIdx = (slotIdx + 1u) & mask;
-    }
-
-    if (jobIdx == kEmptySlot || jobIdx >= g_slots.size()) {
-        LeaveCriticalSection(&g_cs);
-        return nullptr;
-    }
-
-    const uint32_t myBatchSeq = g_batchSeq;
-    streamEpoch = g_scopeEpoch;
     PrefetchSlot& slot = g_slots[jobIdx];
     if (slot.state == JobState::InProgress) {
         g_streamWaits.fetch_add(1, std::memory_order_relaxed);
+        g_readyWaiters.fetch_add(1u, std::memory_order_relaxed);
         while (slot.state == JobState::InProgress &&
-               g_batchSeq == myBatchSeq &&
+               g_batchSeq.load(std::memory_order_relaxed) == probedBatchSeq &&
                !g_cancel.load(std::memory_order_relaxed)) {
             SleepConditionVariableCS(&g_cvReady, &g_cs, 20);
         }
+        g_readyWaiters.fetch_sub(1u, std::memory_order_relaxed);
     }
-    if (g_batchSeq == myBatchSeq) {
+    if (g_batchSeq.load(std::memory_order_relaxed) == probedBatchSeq) {
         if (slot.state == JobState::Ready) {
             buf = std::move(slot.data);
+            slot.trackedBytes = 0u; // ownership transferred to PrefetchMemStream
             slot.state = JobState::Taken;
             const uint32_t rem = g_activeRemaining.load(std::memory_order_relaxed);
             if (rem > 0u) g_activeRemaining.store(rem - 1u, std::memory_order_relaxed);
@@ -1277,7 +1425,7 @@ void* tryTakePrefetchedTextureStream(std::string_view normPath, uint64_t normHas
     if (sc == static_cast<uint8_t>(ActiveScope::Sound)) g_soundHits.fetch_add(1, std::memory_order_relaxed);
     else if (sc == static_cast<uint8_t>(ActiveScope::Geom)) g_geomHits.fetch_add(1, std::memory_order_relaxed);
     else if (sc == static_cast<uint8_t>(ActiveScope::Tex)) g_texHits.fetch_add(1, std::memory_order_relaxed);
-    return new PrefetchMemStream(std::move(buf), streamEpoch);
+    return new PrefetchMemStream(std::move(buf));
 }
 
 bool installTexPrefetchHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg, TexPrefetchLogFn logFn) {

@@ -606,7 +606,9 @@ void traverseFlatBinRootOnly(const FlatBinCache& cache, const FrustumSSE& frustu
 // Occluder arena types & declarations (od_occluders.cpp)
 // ---------------------------------------------------------------------------
 
-struct alignas(16) OccluderPlaneSoA4 {
+// Kept naturally 4-byte aligned because std::vector on x86-32 only guarantees 8-byte alignment;
+// readers already use _mm_loadu_ps.
+struct OccluderPlaneSoA4 {
     float nx[4];
     float ny[4];
     float nz[4];
