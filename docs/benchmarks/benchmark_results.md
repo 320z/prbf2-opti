@@ -299,3 +299,25 @@ Call-level batched `SetStreamSourceFreq` hardware instancing (`runtime/pr_opti/s
 | | **`instancing=1`** | **328.3 (+3.5%)** | **210.8 (+5.7%)** | **179.2 (+6.9%)** | **4.74 (-5.4%)** | **1.66 (-6.4%)** | **1.27 (-15.6%)** | **710 (-61.8%)** | **990.1 (-16.6%)** |
 
 - **Visual & Shader Verification:** `MAE = 0.000` (bit-for-bit identical screenshots on both `omaha_beach` and `donbas`), `vsBuilt = 10/14/7`, `vsFail = 0`, `fallbacks = 0`, `constWrites` slashed `-82.9%` to `-84.3%`. Gains above are measured under DXVK (fast lockless CS); native Windows D3D9 drivers with higher per-draw-call CPU overhead benefit even more from the `-62%` to `-72%` draw-call reduction.
+
+---
+
+## 11. Phases A–E Runtime Refactor & 3-Map A/B (`1920×1080`, Wine 11.23 + DXVK 3.2.1, 1,800 Frames)
+
+5-phase refactor, bugfix, codegen, load-time, and modularization campaign on `runtime/pr_opti` (`70ef48b` → `430ee2c`: commits `f3b0449`, `9a43c98`, `7a19fa4`, `0683f44`, `430ee2c`):
+
+- **Binary Footprint (`pr_opti.dll`):** **`1.1M (1,065 KB) → 804K (822 KB, -22.7%)`**; `.data` `134.5 → 3.3 KB`; `.tls` `14.5 KB → 28 B`; `.eh_frame` `95.7 → 55.6 KB`; `.rdata` `50.1 → 39.5 KB`; `cmpxchg8b` `83 → 44`; `and $-8,%esp` `69 → 3`; `guard.o = 0`; **`0` raw `VirtualProtect(` calls** in `runtime/pr_opti/src/`; `pr_qol.dll` `511 → 491K`.
+- **Modular TU Layout:** Top 5 monoliths (`4,089 / 3,052 / 2,399 / 2,219 / 1,813` LoC) split across **29 focused `.cpp` files** (max `1,360` LoC), sharing `pr_engine_abi.h`, `pr_math_sse.h`, `pr_patch.h`, and `pr_vc71.h`. `DirectOp` shrunk `88 → 32 B` (`drawWalkNear` `13.5 → 7.1 KB`, frame `664 → 216 B`, `0` allocs).
+
+### Same-Clock-State A/B (`ab_base_*` [`70ef48b`] → `ref_phaseE_*_r2` [`430ee2c`], `--no-overlay --cpu-profile --load-profile`, `shots=0`)
+
+| Map (Hotzone) | Run | Avg FPS | 1% Low | 0.1% Low | Frame (ms) | CPU Submit (ms) | GPU (ms) | `drawWalkNear` (ms) | `enqueue` / `cullPrep` / `OverGrowth` (ms) | `OldConsole::run` (ms) | Load (s) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`fallujah_west`** *(INS 64)* | `ab_base_fallujah` | 239.8 | 132.6 | 79.7 | 4.170 | 2.642 | 2.486 | 1,924.9 | 0.420 / 0.372 / 0.086 | 6,600 | 19.66 |
+| | **`ref_phaseE_fallujah_r2`** | **240.9 (+0.5%)** | **135.5 (+2.2%)** | **113.5 (+42.3%)** | **4.151 (-0.5%)** | **2.608 (-1.3%)** | 2.480 | **1,862.1 (-3.3%)** | **0.407 / 0.369 / 0.083** | **6,469 (-2.0%)** | 19.73 |
+| **`vadso_city`** *(CQ 64)* | `ab_base_vadso` | 270.7 | 142.6 | 117.6 | 3.695 | 2.083 | 1.812 | 1,750.6 | 0.370 / 0.358 / 0.067 | 7,241 | 20.50 |
+| | **`ref_phaseE_vadso_r2`** | **272.1 (+0.5%)** | **157.6 (+10.5%)** | **130.0 (+10.6%)** | **3.675 (-0.5%)** | **2.055 (-1.3%)** | 1.798 | 1,754.8 | **0.349 / 0.355 / 0.066** | **7,145 (-1.3%)** | 20.66 |
+| **`ascheberg`** *(CQ 32)* | `ab_base_ascheberg` | 273.5 | 116.1 | 109.5 | 3.656 | 2.267 | 1.862 | 1,042.0 | 0.546 / 0.259 / 0.126 | 7,260 | 21.40 |
+| | **`ref_phaseE_ascheberg_r2`** | **276.4 (+1.1%)** | 110.3 | 97.4 | **3.618 (-1.0%)** | **2.229 (-1.7%)** | 2.192 | **991.5 (-4.8%)** | 0.551 / **0.239 / 0.119** | 7,289 | 21.82 |
+
+- **Notes:** A mid-session host clock/power-state shift at `04:44:00` lifted both baseline and candidate FPS by ~35%; baseline DLLs (`70ef48b`) were rebuilt and re-run in the same clock state (`ab_base_*`) for strict apples-to-apples comparison. Screenshot parity verified on matching-state `ref_phaseE_*` runs (`MAE`: Fallujah `0.000/0.000/0.157`, Vadso `0.002/0.001/0.001`, Ascheberg `0.004/0.089/0.044`); `L7v2` `fail=0` on all runs (Ascheberg waits `85 → 45`). Tests: `cargo test` **15/15**, `offline/tests` **49/49 (18 skipped)**.
