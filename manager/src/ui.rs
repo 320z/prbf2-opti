@@ -2649,8 +2649,8 @@ impl ManagerApp {
                         changed |= setting_toggle(
                             ui,
                             &mut self.qol_cfg.fix_remote_soldier_interp,
-                            "Smooth remote soldier yaw & 360-deg seam fix",
-                            "Eliminates jerky turning and angle-wrap snaps on remote infantry.",
+                            "Smooth remote soldier yaw, floor-sink & warp-snap fix",
+                            "Fixes remote infantry turning seams, stationary floor-sinking, and ring-underflow warp snaps.",
                             "fix_remote_soldier_interp",
                         );
                         row_spacer(ui);
@@ -2660,6 +2660,22 @@ impl ManagerApp {
                             "Fix remote turret extrapolation ring-index & wrap",
                             "Fixes remote vehicle turret snapping across the 360-degree seam.",
                             "fix_remote_turret_interp",
+                        );
+                        row_spacer(ui);
+                        changed |= setting_toggle(
+                            ui,
+                            &mut self.qol_cfg.fix_remote_vehicle_interp,
+                            "Smooth remote vehicle extrapolation & warp-snap fix",
+                            "Fixes vehicle ring-underflow forward warps, rotational extrapolation, velocity spikes, and overshoot settle.",
+                            "fix_remote_vehicle_interp",
+                        );
+                        row_spacer(ui);
+                        changed |= setting_toggle(
+                            ui,
+                            &mut self.qol_cfg.fix_remote_projectile_interp,
+                            "Fix remote projectile warp snaps & bracket rejection",
+                            "Clamps projectile ring underflow, fixes lag-spike bracket rejection, and guards bunched-packet spikes.",
+                            "fix_remote_projectile_interp",
                         );
                     },
                 );

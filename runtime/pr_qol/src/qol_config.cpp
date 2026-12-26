@@ -101,6 +101,8 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "net_qos_priority") cfg.netQosPriority = parseBool(v);
     else if (k == "fix_remote_soldier_interp") cfg.fixRemoteSoldierInterp = parseBool(v);
     else if (k == "fix_remote_turret_interp") cfg.fixRemoteTurretInterp = parseBool(v);
+    else if (k == "fix_remote_vehicle_interp") cfg.fixRemoteVehicleInterp = parseBool(v);
+    else if (k == "fix_remote_projectile_interp") cfg.fixRemoteProjectileInterp = parseBool(v);
     else if (k == "frame_pacer") cfg.framePacer = parseBool(v);
     else if (k == "pacer_mode") {
         std::string l = toLower(trim(v));

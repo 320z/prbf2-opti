@@ -26,6 +26,8 @@ pub struct PrQolConfig {
     pub net_qos_priority: bool,
     pub fix_remote_soldier_interp: bool,
     pub fix_remote_turret_interp: bool,
+    pub fix_remote_vehicle_interp: bool,
+    pub fix_remote_projectile_interp: bool,
 
     // Phase 3: Hybrid frame pacer & display latency
     pub frame_pacer: bool,
@@ -109,6 +111,8 @@ impl PrQolConfig {
             net_qos_priority: false,
             fix_remote_soldier_interp: true,
             fix_remote_turret_interp: true,
+            fix_remote_vehicle_interp: true,
+            fix_remote_projectile_interp: true,
             frame_pacer: true,
             pacer_mode: 0,
             fps_cap_game: 0,
@@ -245,6 +249,8 @@ impl PrQolConfig {
                 "net_qos_priority" => cfg.net_qos_priority = parse_bool(v),
                 "fix_remote_soldier_interp" => cfg.fix_remote_soldier_interp = parse_bool(v),
                 "fix_remote_turret_interp" => cfg.fix_remote_turret_interp = parse_bool(v),
+                "fix_remote_vehicle_interp" => cfg.fix_remote_vehicle_interp = parse_bool(v),
+                "fix_remote_projectile_interp" => cfg.fix_remote_projectile_interp = parse_bool(v),
                 "frame_pacer" => cfg.frame_pacer = parse_bool(v),
                 "pacer_mode" => {
                     cfg.pacer_mode = parse_pacer_mode(v, cfg.pacer_mode);
@@ -405,8 +411,16 @@ impl PrQolConfig {
             b(self.fix_remote_soldier_interp)
         ));
         out.push_str(&format!(
-            "fix_remote_turret_interp = {}\n\n",
+            "fix_remote_turret_interp = {}\n",
             b(self.fix_remote_turret_interp)
+        ));
+        out.push_str(&format!(
+            "fix_remote_vehicle_interp = {}\n",
+            b(self.fix_remote_vehicle_interp)
+        ));
+        out.push_str(&format!(
+            "fix_remote_projectile_interp = {}\n\n",
+            b(self.fix_remote_projectile_interp)
         ));
 
         out.push_str("; Phase 3: Hybrid frame pacer & display latency\n");
@@ -618,6 +632,8 @@ mod tests {
         cfg.net_qos_priority = true;
         cfg.fix_remote_soldier_interp = false;
         cfg.fix_remote_turret_interp = false;
+        cfg.fix_remote_vehicle_interp = false;
+        cfg.fix_remote_projectile_interp = false;
         cfg.fix_interp_time_precision = false;
         cfg.fix_joystick_freeze = false;
         cfg.fix_global_time_precision = false;

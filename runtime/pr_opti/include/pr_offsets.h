@@ -345,6 +345,7 @@ constexpr uintptr_t kFn_GameClient_SetConnType     = 0x0D3F00; // 0x004D3F00
 constexpr uintptr_t kGlobal_NetworkManager         = 0x60398C; // 0x00A0398C (NetworkManager*)
 constexpr uintptr_t kNetMgr_InterpTimeOff          = 0x50;     // uint32_t m_interpolationTime
 constexpr uintptr_t kNetMgr_ExtrapTimeOff          = 0x54;     // uint32_t m_extrapolationTime
+constexpr uintptr_t kNetMgr_GlobalPredModeOff      = 0x58;     // uint32_t m_globalPredictionMode (2 = disabled)
 constexpr uintptr_t kPatch_MainLoop_SpinStart      = 0x00CB88; // 0x0040CB88 (lockFPS block in BF2Engine::mainLoop)
 constexpr uintptr_t kPatch_MainLoop_SpinLoop       = 0x00CBD0; // 0x0040CBD0 (busy-wait loop)
 constexpr uintptr_t kPatch_MainLoop_SpinEnd        = 0x00CBE8; // 0x0040CBE8 (post-wait)
@@ -373,6 +374,10 @@ constexpr uintptr_t kFn_Soldier_UpdateTransform    = 0x1A7410; // 0x005A7410 (__
 constexpr uintptr_t kFn_Soldier_UpdateCamTransform = 0x1A8630; // 0x005A8630 (__thiscall void(Soldier*))
 constexpr uintptr_t kFn_RotBundleNet_Predict       = 0x231C80; // 0x00631C80 (__thiscall void(INetworkableObject*, float now))
 constexpr uintptr_t kFn_RotBundle_SetState         = 0x26CFF0; // 0x0066CFF0 (__thiscall void(RotationalBundle*))
+constexpr uintptr_t kFn_SimpleObjNet_Predict       = 0x22F7D0; // 0x0062F7D0 (__thiscall void(INetworkableObject*, float now))
+constexpr uintptr_t kFn_SetSleepinessRecursive     = 0x2E9330; // 0x006E9330 (__fastcall void(IObject*, int sleepiness))
+constexpr uintptr_t kFn_ProjNet_Predict            = 0x237120; // 0x00637120 (__thiscall void(INetworkableObject*, float now))
+constexpr uintptr_t kPatch_ProjNet_PreBracketDt    = 0x237691; // 0x00637691 (0f 8a 14 01 00 00 -> nop bogus newest-prev<500 check)
 constexpr uintptr_t kPatch_GameCtrl_AcquireLoop    = 0x2D6DE9; // 0x006D6DE9 (3d 1e 00 07 80 74 f0 -> nop je at +5)
 
 } // namespace exe
