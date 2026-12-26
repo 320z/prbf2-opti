@@ -483,10 +483,24 @@ impl ManagerApp {
                     None => fetch_manifest(&source)?,
                 };
                 let payload = stage_payload(&source, &manifest)?;
+                // For bulk installs (PR Opti + optional components), gracefully clamp optional
+                // DLLs to those actually present in the staged payload (e.g. if triggered before
+                // the manifest finished loading or against a local dir without BF2OpenAL.dll).
+                let mut effective = components;
+                if components.opti && components.qol && !payload.dll_bytes.contains_key(DLL_PR_QOL)
+                {
+                    effective.qol = false;
+                }
+                if components.opti
+                    && components.openal
+                    && !payload.dll_bytes.contains_key(DLL_BF2_OPENAL)
+                {
+                    effective.openal = false;
+                }
                 install_components(
                     &game_dir,
                     &payload,
-                    components,
+                    effective,
                     &manifest.compatible_targets,
                     allow_unverified,
                 )
@@ -972,7 +986,7 @@ impl ManagerApp {
             .manifest
             .as_ref()
             .map(|m| m.runtime.files.contains_key(DLL_BF2_OPENAL))
-            .unwrap_or(false);
+            .unwrap_or(true);
 
         let opti_health = self
             .report
@@ -1076,16 +1090,16 @@ impl ManagerApp {
                     oal_txt
                 };
                 let oal_desc = if !oal_installed && !openal_available {
-                    "BF2OpenAL.dll (OpenAL Soft 1.25.2 + HRTF + EAX 3/5) — build runtime/openal/build_openal.sh for local install."
+                    "BF2OpenAL.dll (OpenAL Soft 1.25.2 — cuts audio frametime spikes, adds HRTF & EAX 3/5) — build runtime/openal/build_openal.sh for local install."
                 } else {
-                    "BF2OpenAL.dll (OpenAL Soft 1.25.2 + EAX 3.0/5.0 + binaural HRTF + hot-plug; backs up stock Creative DLL)."
+                    "BF2OpenAL.dll (OpenAL Soft 1.25.2 — cuts audio frametime spikes, adds EAX 3.0/5.0, binaural HRTF & hot-plug; backs up stock Creative DLL)."
                 };
                 let mut install_oal = false;
                 let mut uninstall_oal = false;
                 component_row(
                     ui,
                     ACCENT_PURPLE,
-                    "OpenAL Soft 3D Audio + HRTF (Optional)",
+                    "OpenAL Soft 3D Audio + HRTF (Recommended)",
                     oal_desc,
                     &oal_status_display,
                     oal_bg,
@@ -2245,7 +2259,7 @@ impl ManagerApp {
                                                     ui.add_space(4.0);
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new("Stock Creative 2005 BF2OpenAL.dll detected — install OpenAL Soft on the Install tab to enable HRTF & peak limiter.")
+                                                            RichText::new("Stock Creative 2005 BF2OpenAL.dll detected — install OpenAL Soft on the Install tab to reduce audio frametime spikes and enable HRTF & peak limiter.")
                                                                 .size(11.5)
                                                                 .color(Color32::from_rgb(214, 198, 248)),
                                                         )

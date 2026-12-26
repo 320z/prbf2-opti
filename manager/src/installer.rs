@@ -324,7 +324,11 @@ pub fn install_payload(
     install_components(
         game_dir,
         payload,
-        InstallComponents::BOTH,
+        InstallComponents {
+            opti: true,
+            qol: payload.dll_bytes.contains_key(DLL_PR_QOL),
+            openal: payload.dll_bytes.contains_key(DLL_BF2_OPENAL),
+        },
         manifest_targets,
         allow_unverified_game,
     )
@@ -1170,6 +1174,58 @@ mod tests {
         uninstall_components(&dir, InstallComponents::OPENAL_ONLY, false).unwrap();
         assert_eq!(fs::read(dir.join("BF2OpenAL.dll")).unwrap(), b"stock-creative-openal");
         assert!(!dir.join(BACKUP_DIR_NAME).join(OPENAL_BACKUP_NAME).exists());
+        assert!(load_state(&dir).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_install_payload_includes_openal_and_uninstall_restores_both() {
+        let dir = make_temp_dir("full_default_with_openal");
+        fs::write(dir.join("PRBF2.exe"), b"fake-exe").unwrap();
+        fs::write(dir.join("RendDX9.dll"), b"fake-rend").unwrap();
+        fs::write(dir.join("Memory.dll"), b"stock-memory-bytes").unwrap();
+        fs::write(dir.join("BF2OpenAL.dll"), b"stock-creative-openal").unwrap();
+
+        let mut dll_bytes = BTreeMap::new();
+        let mut dll_hashes = BTreeMap::new();
+        for (name, content) in [
+            (DLL_PR_OPTI, b"opti-v1".as_slice()),
+            (DLL_PR_QOL, b"qol-v041".as_slice()),
+            (DLL_MEMORY, b"new-memory-v1".as_slice()),
+            (DLL_D3D9, b"loader-d3d9-PR_OPTI_REAL_D3D9".as_slice()),
+            (DLL_BF2_OPENAL, b"openal-soft-1.25.2-alcResetDeviceSOFT".as_slice()),
+        ] {
+            dll_bytes.insert(name.to_string(), content.to_vec());
+            dll_hashes.insert(name.to_string(), sha256_bytes(content));
+        }
+
+        let payload = StagedPayload {
+            version: "1.2.1".to_string(),
+            qol_version: Some("0.4.1".to_string()),
+            source_desc: "test".to_string(),
+            dll_bytes,
+            dll_hashes,
+        };
+
+        install_payload(&dir, &payload, &[], true).unwrap();
+        assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"new-memory-v1");
+        assert_eq!(
+            fs::read(dir.join("BF2OpenAL.dll")).unwrap(),
+            b"openal-soft-1.25.2-alcResetDeviceSOFT"
+        );
+        assert!(dir.join(BACKUP_DIR_NAME).join(MEMORY_BACKUP_NAME).is_file());
+        assert!(dir.join(BACKUP_DIR_NAME).join(OPENAL_BACKUP_NAME).is_file());
+
+        let rep = inspect_install(&dir, None);
+        assert!(matches!(rep.opti_health, ComponentHealth::UpToDate { .. }));
+        assert!(matches!(rep.qol_health, ComponentHealth::UpToDate { .. }));
+        assert!(matches!(rep.openal_health, ComponentHealth::UpToDate { .. }));
+
+        uninstall_runtime(&dir, true).unwrap();
+        assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"stock-memory-bytes");
+        assert_eq!(fs::read(dir.join("BF2OpenAL.dll")).unwrap(), b"stock-creative-openal");
+        assert!(!dir.join(BACKUP_DIR_NAME).exists());
         assert!(load_state(&dir).is_none());
 
         let _ = fs::remove_dir_all(&dir);

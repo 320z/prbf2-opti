@@ -1,10 +1,10 @@
 # PR Opti Manager (`manager/`)
 
-Lightweight multiplatform (Windows + Linux) Rust + `egui` installer, updater, and configurator (`v0.2.2`) for the **PR:BF2** runtime DLLs (`pr_opti.dll`, `pr_qol.dll`, `Memory.dll`, `d3d9.dll`, and optional OpenAL Soft 1.25.2 `BF2OpenAL.dll`).
+Lightweight multiplatform (Windows + Linux) Rust + `egui` installer, updater, and configurator (`v0.2.2`) for the **PR:BF2** runtime DLLs (`pr_opti.dll`, `pr_qol.dll`, `Memory.dll`, `d3d9.dll`, and OpenAL Soft 1.25.2 `BF2OpenAL.dll`).
 
 ## Features
 - **Independent PR Opti, PR QoL & OpenAL Soft management:**
-  - Install, update, repair, or uninstall **PR Opti** (`pr_opti.dll` + `Memory.dll` + `d3d9.dll`), **PR QoL** (`pr_qol.dll` + `d3d9.dll`), and **OpenAL Soft 1.25.2** (`BF2OpenAL.dll`) together or independently, with separate version and SHA-256 build tracking.
+  - Install, update, repair, or uninstall **PR Opti** (`pr_opti.dll` + `Memory.dll` + `d3d9.dll`), **PR QoL** (`pr_qol.dll` + `d3d9.dll`), and **OpenAL Soft 1.25.2** (`BF2OpenAL.dll`) together (default) or independently, with separate version and SHA-256 build tracking (`--no-openal` opts out on CLI).
   - Automatically backs up retail `Memory.dll` and `BF2OpenAL.dll` into `.pr_opti_backup/` and restores them cleanly on uninstall/restore.
   - Verifies `PRBF2.exe` & `RendDX9.dll` SHA-256 compatibility before installing.
   - Detects existing third-party `d3d9.dll` (e.g. DXVK / ReShade), chains it via `d3d9_chain.dll`, and restores it on uninstall.

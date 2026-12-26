@@ -50,7 +50,7 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
     let mut opti_only = false;
     let mut qol_only = false;
     let mut openal_only = false;
-    let mut with_openal = false;
+    let mut openal_override: Option<bool> = None;
 
     let mut i = 2;
     while i < args.len() {
@@ -96,7 +96,8 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             "--opti-only" => opti_only = true,
             "--qol-only" => qol_only = true,
             "--openal-only" => openal_only = true,
-            "--with-openal" => with_openal = true,
+            "--with-openal" => openal_override = Some(true),
+            "--no-openal" => openal_override = Some(false),
             other => {
                 eprintln!("Unknown flag '{}'", other);
                 return CliOutcome::Exit(2);
@@ -135,6 +136,9 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                 println!("Latest PR Opti version: v{}", m.version);
                 if let Some(qv) = m.effective_qol_version() {
                     println!("Latest PR QoL version:  v{}", qv);
+                }
+                if m.runtime.files.contains_key(crate::constants::DLL_BF2_OPENAL) {
+                    println!("Latest OpenAL Soft:     v1.25.2 (BF2OpenAL.dll)");
                 }
                 if let Some(bin) = m.current_platform_manager_binary() {
                     println!(
@@ -240,30 +244,16 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
                     return CliOutcome::Exit(1);
                 }
             };
-            let components = if openal_only && !opti_only && !qol_only {
-                InstallComponents::OPENAL_ONLY
-            } else if opti_only && !qol_only {
-                InstallComponents {
-                    opti: true,
-                    qol: false,
-                    openal: with_openal,
-                }
-            } else if qol_only && !opti_only {
-                InstallComponents {
-                    opti: false,
-                    qol: true,
-                    openal: with_openal,
-                }
-            } else {
-                InstallComponents {
-                    opti: true,
-                    qol: payload.dll_bytes.contains_key(crate::constants::DLL_PR_QOL),
-                    openal: with_openal
-                        && payload
-                            .dll_bytes
-                            .contains_key(crate::constants::DLL_BF2_OPENAL),
-                }
-            };
+            let components = resolve_install_components(
+                opti_only,
+                qol_only,
+                openal_only,
+                openal_override,
+                payload.dll_bytes.contains_key(crate::constants::DLL_PR_QOL),
+                payload
+                    .dll_bytes
+                    .contains_key(crate::constants::DLL_BF2_OPENAL),
+            );
             match install_components(
                 &game_dir,
                 &payload,
@@ -321,7 +311,7 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             }
         }
         "uninstall" => {
-            let components = if openal_only && !opti_only && !qol_only {
+            let mut components = if openal_only && !opti_only && !qol_only {
                 InstallComponents::OPENAL_ONLY
             } else if opti_only && !qol_only {
                 InstallComponents::OPTI_ONLY
@@ -330,6 +320,9 @@ pub fn maybe_run_cli(args: &[String]) -> CliOutcome {
             } else {
                 InstallComponents::ALL
             };
+            if openal_override == Some(false) {
+                components.openal = false;
+            }
             match uninstall_components(&game_dir, components, purge_config) {
                 Ok(lines) => {
                     for line in lines {
@@ -371,7 +364,8 @@ OPTIONS:
   --opti-only             Install/update/uninstall PR Opti (pr_opti.dll + Memory.dll) only
   --qol-only              Install/update/uninstall PR QoL (pr_qol.dll) only
   --openal-only           Install/update/uninstall OpenAL Soft (BF2OpenAL.dll) only
-  --with-openal           Include OpenAL Soft (BF2OpenAL.dll) when installing PR Opti/QoL
+  --with-openal           Include OpenAL Soft (BF2OpenAL.dll) (default on full install; combine with --opti-only/--qol-only)
+  --no-openal             Skip OpenAL Soft (BF2OpenAL.dll) on full install/update/uninstall
   --allow-unverified      Allow installing onto unverified PRBF2.exe / RendDX9.dll
   --purge-config          (uninstall) Also remove .ini and .log files for uninstalled component(s)
   -h, --help              Show this help message
@@ -380,4 +374,92 @@ OPTIONS:
         ver = APP_VERSION,
         repo = DEFAULT_GITHUB_REPO
     );
+}
+
+fn resolve_install_components(
+    opti_only: bool,
+    qol_only: bool,
+    openal_only: bool,
+    openal_override: Option<bool>,
+    has_qol: bool,
+    has_openal: bool,
+) -> InstallComponents {
+    if openal_only && !opti_only && !qol_only {
+        InstallComponents::OPENAL_ONLY
+    } else if opti_only && !qol_only {
+        InstallComponents {
+            opti: true,
+            qol: false,
+            openal: openal_override == Some(true),
+        }
+    } else if qol_only && !opti_only {
+        InstallComponents {
+            opti: false,
+            qol: true,
+            openal: openal_override == Some(true),
+        }
+    } else {
+        InstallComponents {
+            opti: true,
+            qol: has_qol,
+            openal: match openal_override {
+                Some(true) => true,
+                Some(false) => false,
+                None => has_openal,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_install_includes_openal_when_available() {
+        assert_eq!(
+            resolve_install_components(false, false, false, None, true, true),
+            InstallComponents::ALL
+        );
+        assert_eq!(
+            resolve_install_components(false, false, false, None, true, false),
+            InstallComponents::BOTH
+        );
+    }
+
+    #[test]
+    fn no_openal_skips_openal_on_default_install() {
+        assert_eq!(
+            resolve_install_components(false, false, false, Some(false), true, true),
+            InstallComponents::BOTH
+        );
+    }
+
+    #[test]
+    fn component_only_flags_and_with_openal_work() {
+        assert_eq!(
+            resolve_install_components(true, false, false, None, true, true),
+            InstallComponents::OPTI_ONLY
+        );
+        assert_eq!(
+            resolve_install_components(true, false, false, Some(true), true, true),
+            InstallComponents {
+                opti: true,
+                qol: false,
+                openal: true,
+            }
+        );
+        assert_eq!(
+            resolve_install_components(false, true, false, Some(true), true, true),
+            InstallComponents {
+                opti: false,
+                qol: true,
+                openal: true,
+            }
+        );
+        assert_eq!(
+            resolve_install_components(false, false, true, None, true, true),
+            InstallComponents::OPENAL_ONLY
+        );
+    }
 }

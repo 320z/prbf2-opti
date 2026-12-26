@@ -34,7 +34,7 @@ The easiest way to install, configure, update, or cleanly uninstall the runtime 
 
 1. Download `pr-opti-manager-windows-x64.exe` or `pr-opti-manager-linux-x64` from the [GitHub Releases](https://github.com/eonflux7/prbf2-opti/releases) page (or build locally with `bash manager/build.sh`).
 2. Point the manager at your Project Reality installation directory (`PRBF2.exe`).
-3. Install **PR Opti** (`pr_opti.dll` + thread-safe `Memory.dll` + `d3d9.dll` loader), **PR QoL** (`pr_qol.dll`), and optionally **OpenAL Soft** (`BF2OpenAL.dll`) independently.
+3. Install **PR Opti** (`pr_opti.dll` + thread-safe `Memory.dll` + `d3d9.dll` loader), **PR QoL** (`pr_qol.dll`), and **OpenAL Soft** (`BF2OpenAL.dll`, included by default on full installs; toggleable independently or via `--no-openal`).
    - Stock `Memory.dll` and `BF2OpenAL.dll` are automatically backed up to `.pr_opti_backup/` and restored cleanly on uninstall.
    - Any existing third-party `d3d9.dll` (e.g. DXVK / ReShade) is preserved and chained via `d3d9_chain.dll`.
    - On Linux/Wine/Proton, the manager shows the exact `WINEDLLOVERRIDES="d3d9=n,b" %command%` launch option and can configure your prefix `user.reg`.
