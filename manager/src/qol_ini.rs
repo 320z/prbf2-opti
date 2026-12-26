@@ -134,14 +134,14 @@ impl PrQolConfig {
             fix_large_map_jitter: true,
             anisotropy: 16,
             aniso_lod_bias: 0.0,
-            msaa_atoc: true,
-            shadow_map_size: 2048,
-            shadow_stabilize: true,
+            msaa_atoc: false,
+            shadow_map_size: 0,
+            shadow_stabilize: false,
             fix_audio_doppler: true,
             audio_hotplug: true,
             audio_render_listener: true,
             audio_max_voices: 128,
-            audio_hrtf: 1,
+            audio_hrtf: 0,
             audio_hrtf_id: -1,
             audio_limiter: true,
             flash_on_load: true,
@@ -700,6 +700,10 @@ mod tests {
             assert!(!cfg.fix_remote_turret_interp);
             assert!(!cfg.fix_remote_vehicle_interp);
             assert!(!cfg.fix_remote_projectile_interp);
+            assert!(!cfg.msaa_atoc);
+            assert_eq!(cfg.shadow_map_size, 0);
+            assert!(!cfg.shadow_stabilize);
+            assert_eq!(cfg.audio_hrtf, 0);
         }
     }
 }

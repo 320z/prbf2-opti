@@ -94,7 +94,7 @@ bool g_fixAudioDoppler     = true;
 bool g_audioHotplug        = true;
 bool g_audioRenderListener = true;
 int  g_audioMaxVoices      = 128;
-int  g_audioHrtf           = 1;      // 0 = auto/alsoft.ini, 1 = on, 2 = off
+int  g_audioHrtf           = 0;      // 0 = auto/alsoft.ini, 1 = on, 2 = off
 int  g_audioHrtfId         = -1;     // -1 = default/alsoft.ini, >= 0 = ALC_HRTF_ID_SOFT index
 bool g_audioLimiter        = true;
 
