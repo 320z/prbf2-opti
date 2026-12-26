@@ -133,12 +133,30 @@ bool g_dwmFailed = false;
 using FnDemoGetFrameTime = double(__thiscall*)(void* demoPtr, double engineFrameTime);
 using FnDemoShouldLockFps = uint8_t(__thiscall*)(void* demoPtr);
 using FnFrameInterpolate = void(__thiscall*)(void* thisPtr, float exactTime, float prevTickTime);
+using FnFrameSnapshotObj = void(__thiscall*)(void* thisPtr, void* object);
+using FnFrameInterpObj = void(__thiscall*)(void* thisPtr, void* object, float fraction);
+using FnExeOpNew = void*(__cdecl*)(size_t);
+using FnFiPushEntry = void(__thiscall*)(void* entriesVec, const void* entry);
+using FnFiQuatFromMat = void(__thiscall*)(void* quat, const float* mat);
+using FnFiQuatToMat = void(__thiscall*)(const void* quat, float* mat);
+using FnFiQuatSlerp = void(__thiscall*)(void* dst, const void* a, const void* b, float t);
 using FnSetRenderAhead = void(__thiscall*)(void* renderer, uint32_t limit);
 using FnQueryWaitDone = void(__thiscall*)(void* query);
 
 FnDemoGetFrameTime g_origDemoGetFrameTime = nullptr;
 FnDemoShouldLockFps g_origDemoShouldLockFps = nullptr;
 FnFrameInterpolate g_origFrameInterpolate = nullptr;
+FnFrameSnapshotObj g_origSnapshotObj = nullptr;
+FnFrameInterpObj g_origInterpObj = nullptr;
+FnExeOpNew g_fnExeOpNew = nullptr;
+FnFiPushEntry g_fnFiPushEntry = nullptr;
+FnFiQuatFromMat g_fnFiQuatFromMat = nullptr;
+FnFiQuatToMat g_fnFiQuatToMat = nullptr;
+FnFiQuatSlerp g_fnFiQuatSlerp = nullptr;
+const uint32_t* g_cidCamPtr = nullptr;
+const uint32_t* g_cidFreeCamPtr = nullptr;
+const uint32_t* g_cidSoldierPtr = nullptr;
+const uint32_t* g_cidRotBundlePtr = nullptr;
 FnSetRenderAhead g_fnSetRenderAhead = nullptr;
 FnQueryWaitDone g_origQueryWaitDone = nullptr;
 
@@ -147,6 +165,9 @@ std::atomic<uint64_t> g_timerWaits{0};
 std::atomic<uint64_t> g_fenceWaits{0};
 std::atomic<uint64_t> g_fenceYields{0};
 std::atomic<uint64_t> g_interpPrecisionFrames{0};
+std::atomic<uint64_t> g_interpParentSoldierSnaps{0};
+std::atomic<uint64_t> g_interpTeleportsBlocked{0};
+std::atomic<uint64_t> g_interpFastVertKept{0};
 std::atomic<uint64_t> g_reflexSleeps{0};
 std::atomic<uint64_t> g_latentVsyncFrames{0};
 
@@ -544,6 +565,238 @@ void __fastcall hookFrameInterpolate(void* thisPtr, void* /*edx*/, float exactF,
     g_origFrameInterpolate(thisPtr, exactF, prevF);
 }
 
+struct FiMat4 {
+    float m[16];
+};
+
+struct FiQuat {
+    float x, y, z, w;
+};
+
+struct FiEntry {
+    void* object;
+    FiMat4 transform;
+};
+static_assert(sizeof(FiEntry) == 68, "BF2FrameInterpolator::Entry must be 68 bytes");
+
+// BF2FrameInterpolator::snapshotObject (0x0045B1F0): retail only snapshots parented
+// CID_RotationalBundleTemplate, omitting CID_SoldierTemplate even though interpolateObject blends
+// parented soldiers against m_interpolationTransformation (leaving stale world-space matrices on
+// seated soldiers). Snapshot both parented rotational bundles and parented soldiers.
+// Note: pr_opti.dll detours BF2FrameInterpolator::update (0x0045BBB0) without touching 0x0045B1F0
+// and includes the same fix in snapshotObjectFast; this detour covers standalone pr_qol.dll runs.
+void __fastcall hookQolSnapshotObject(void* thisPtr, void* /*edx*/, void* object) {
+    using FnGetPtr = void*(__thiscall*)(void*);
+    using FnGetU32 = uint32_t(__thiscall*)(void*);
+    using FnQueryImpl = void*(__thiscall*)(void*, uint32_t);
+    using FnGetMat = const FiMat4*(__thiscall*)(void*);
+
+    const uint32_t cidCam = g_cidCamPtr ? *g_cidCamPtr : 0;
+    const uint32_t cidFreeCam = g_cidFreeCamPtr ? *g_cidFreeCamPtr : 0;
+    const uint32_t cidSoldier = g_cidSoldierPtr ? *g_cidSoldierPtr : 0;
+    const uint32_t cidRotBundle = g_cidRotBundlePtr ? *g_cidRotBundlePtr : 0;
+
+    for (void* cur = object; cur != nullptr; ) {
+        auto* ob = static_cast<uint8_t*>(cur);
+        void** oVt = *reinterpret_cast<void***>(cur);
+        void* child = reinterpret_cast<FnGetPtr>(oVt[0xEC / 4])(cur);
+        void* sibling = *reinterpret_cast<void* const*>(ob + 0x2C);
+        void* geom = *reinterpret_cast<void* const*>(ob + 0x38);
+        void* tmpl = *reinterpret_cast<void* const*>(ob + 0x14);
+
+        uint32_t classId = 0;
+        bool haveClassId = false;
+        auto getClassId = [&]() -> uint32_t {
+            if (!haveClassId && tmpl) {
+                void** tVt = *reinterpret_cast<void***>(tmpl);
+                classId = reinterpret_cast<FnGetU32>(tVt[0x10 / 4])(tmpl);
+                haveClassId = true;
+            }
+            return classId;
+        };
+
+        if (!child && !sibling && !geom) {
+            const uint32_t cid = getClassId();
+            if (cid != cidCam && cid != cidFreeCam) {
+                return; // matches retail early return
+            }
+        }
+
+        auto ensureInterp = [&]() -> FiMat4* {
+            auto* dst = *reinterpret_cast<FiMat4**>(ob + 0x08);
+            if (!dst && g_fnExeOpNew) {
+                dst = static_cast<FiMat4*>(g_fnExeOpNew(sizeof(FiMat4)));
+                if (dst) {
+                    std::memset(dst, 0, sizeof(FiMat4));
+                    dst->m[0] = dst->m[5] = dst->m[10] = dst->m[15] = 1.0f;
+                }
+                *reinterpret_cast<FiMat4**>(ob + 0x08) = dst;
+            }
+            return dst;
+        };
+
+        void* parent = *reinterpret_cast<void* const*>(ob + 0x28);
+        if (parent) {
+            if (tmpl) {
+                const bool isSoldier = (cidSoldier != 0 && getClassId() == cidSoldier);
+                bool eligible = isSoldier;
+                if (!eligible && cidRotBundle != 0) {
+                    void** tVt = *reinterpret_cast<void***>(tmpl);
+                    eligible = (reinterpret_cast<FnQueryImpl>(tVt[0x4C / 4])(tmpl, cidRotBundle) != nullptr);
+                }
+                if (eligible) {
+                    if (FiMat4* dst = ensureInterp()) {
+                        const FiMat4* rel = reinterpret_cast<FnGetMat>(oVt[0xE4 / 4])(cur);
+                        *dst = *rel;
+                        if (isSoldier) {
+                            g_interpParentSoldierSnaps.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        } else {
+            if (FiMat4* dst = ensureInterp()) {
+                const FiMat4* absMat = reinterpret_cast<FnGetMat>(oVt[0x80 / 4])(cur);
+                *dst = *absMat;
+            }
+        }
+
+        if (child) {
+            hookQolSnapshotObject(thisPtr, nullptr, child);
+        }
+        cur = sibling;
+    }
+}
+
+// BF2FrameInterpolator::interpolateObject (0x0045BFC0): replaces retail's Y-only |dY| < 4.0m
+// teleport guard with a tick-scaled 3D distance guard (25m * clamp(m_ticks, 1, 4)) so fast diving
+// or climbing jets/projectiles stay smooth at full refresh rate while horizontal teleports snap
+// cleanly instead of streaking across the map.
+// Note: pr_opti.dll patches the 4 call sites without touching 0x0045BFC0 and uses the same 3D
+// guard; this detour covers standalone pr_qol.dll runs.
+void __fastcall hookQolInterpolateObject(void* thisPtr, void* /*edx*/, void* object, float fraction) {
+    using FnGetPtr = void*(__thiscall*)(void*);
+    using FnGetU32 = uint32_t(__thiscall*)(void*);
+    using FnQueryImpl = void*(__thiscall*)(void*, uint32_t);
+    using FnGetMat = const FiMat4*(__thiscall*)(void*);
+    using FnSetMat = void(__thiscall*)(void*, const FiMat4*);
+
+    if (!thisPtr || !g_fnFiPushEntry || !g_fnFiQuatFromMat || !g_fnFiQuatSlerp || !g_fnFiQuatToMat) {
+        if (g_origInterpObj) g_origInterpObj(thisPtr, object, fraction);
+        return;
+    }
+
+    auto* selfBytes = static_cast<uint8_t*>(thisPtr);
+    const int32_t rawTicks = *reinterpret_cast<const int32_t*>(selfBytes + 0x04);
+    const int32_t clampedTicks = (rawTicks > 1) ? (rawTicks < 4 ? rawTicks : 4) : 1;
+    const float maxDist = 25.0f * static_cast<float>(clampedTicks);
+    const float maxDistSq = maxDist * maxDist;
+
+    const uint32_t cidCam = g_cidCamPtr ? *g_cidCamPtr : 0;
+    const uint32_t cidFreeCam = g_cidFreeCamPtr ? *g_cidFreeCamPtr : 0;
+    const uint32_t cidSoldier = g_cidSoldierPtr ? *g_cidSoldierPtr : 0;
+    const uint32_t cidRotBundle = g_cidRotBundlePtr ? *g_cidRotBundlePtr : 0;
+
+    for (void* cur = object; cur != nullptr; ) {
+        auto* ob = static_cast<uint8_t*>(cur);
+        void** oVt = *reinterpret_cast<void***>(cur);
+        void* child = reinterpret_cast<FnGetPtr>(oVt[0xEC / 4])(cur);
+        void* sibling = *reinterpret_cast<void* const*>(ob + 0x2C);
+        void* geom = *reinterpret_cast<void* const*>(ob + 0x38);
+        void* tmpl = *reinterpret_cast<void* const*>(ob + 0x14);
+
+        uint32_t classId = 0;
+        if (tmpl) {
+            void** tVt = *reinterpret_cast<void***>(tmpl);
+            classId = reinterpret_cast<FnGetU32>(tVt[0x10 / 4])(tmpl);
+        }
+
+        if (!child && !sibling && !geom && classId != cidCam && classId != cidFreeCam) {
+            return;
+        }
+
+        void* parent = *reinterpret_cast<void* const*>(ob + 0x28);
+        const FiMat4* curMat = nullptr;
+        bool eligible = true;
+        if (parent) {
+            curMat = reinterpret_cast<FnGetMat>(oVt[0xE4 / 4])(cur);
+            if (cidSoldier == 0 || classId != cidSoldier) {
+                eligible = false;
+                if (tmpl && cidRotBundle != 0) {
+                    void** tVt = *reinterpret_cast<void***>(tmpl);
+                    eligible = (reinterpret_cast<FnQueryImpl>(tVt[0x4C / 4])(tmpl, cidRotBundle) != nullptr);
+                }
+            }
+        } else {
+            curMat = reinterpret_cast<FnGetMat>(oVt[0x80 / 4])(cur);
+        }
+
+        if (eligible && curMat) {
+            const FiMat4* prevMat = *reinterpret_cast<const FiMat4* const*>(ob + 0x08);
+            if (prevMat) {
+                const float dx = curMat->m[12] - prevMat->m[12];
+                const float dy = curMat->m[13] - prevMat->m[13];
+                const float dz = curMat->m[14] - prevMat->m[14];
+                const float distSq = dx * dx + dy * dy + dz * dz;
+                const bool pass3d = std::isfinite(distSq) && distSq < maxDistSq;
+                const bool passOldY = std::fabs(dy) < 4.0f;
+                if (!pass3d) {
+                    if (passOldY) {
+                        g_interpTeleportsBlocked.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else {
+                    if (!passOldY) {
+                        g_interpFastVertKept.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (std::memcmp(prevMat, curMat, sizeof(FiMat4)) != 0) {
+                        FiEntry entry{cur, *curMat};
+                        g_fnFiPushEntry(selfBytes + 0x1C, &entry);
+
+                        FiMat4 out;
+                        const float* pm = prevMat->m;
+                        const float* cm = curMat->m;
+                        const bool rotSame =
+                            (pm[0] == cm[0] && pm[1] == cm[1] && pm[2]  == cm[2] &&
+                             pm[4] == cm[4] && pm[5] == cm[5] && pm[6]  == cm[6] &&
+                             pm[8] == cm[8] && pm[9] == cm[9] && pm[10] == cm[10]);
+
+                        if (rotSame) {
+                            out = *curMat;
+                            out.m[12] = pm[12] + (cm[12] - pm[12]) * fraction;
+                            out.m[13] = pm[13] + (cm[13] - pm[13]) * fraction;
+                            out.m[14] = pm[14] + (cm[14] - pm[14]) * fraction;
+                        } else {
+                            std::memset(out.m, 0, sizeof(out.m));
+                            out.m[0] = out.m[5] = out.m[10] = out.m[15] = 1.0f;
+                            FiQuat from{0.0f, 0.0f, 0.0f, 1.0f};
+                            FiQuat to{0.0f, 0.0f, 0.0f, 1.0f};
+                            FiQuat blended{0.0f, 0.0f, 0.0f, 1.0f};
+                            g_fnFiQuatFromMat(&from, pm);
+                            g_fnFiQuatFromMat(&to, cm);
+                            g_fnFiQuatSlerp(&blended, &from, &to, fraction);
+                            g_fnFiQuatToMat(&blended, out.m);
+                            out.m[12] = pm[12] + (cm[12] - pm[12]) * fraction;
+                            out.m[13] = pm[13] + (cm[13] - pm[13]) * fraction;
+                            out.m[14] = pm[14] + (cm[14] - pm[14]) * fraction;
+                        }
+
+                        if (parent) {
+                            reinterpret_cast<FnSetMat>(oVt[0xE8 / 4])(cur, &out);
+                        } else {
+                            reinterpret_cast<FnSetMat>(oVt[0x88 / 4])(cur, &out);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (child) {
+            hookQolInterpolateObject(thisPtr, nullptr, child, fraction);
+        }
+        cur = sibling;
+    }
+}
+
 } // namespace
 
 void installFramePacer(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg, LogFn logFn) {
@@ -664,6 +917,38 @@ void installFramePacer(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& c
             if (logFn) logFn("fix_interp_time_precision: prologue mismatch at %p", target);
         }
     }
+
+    if (exeBase && cfg.fixFrameInterpGuards) {
+        // Assign helper pointers BEFORE activating detours
+        g_fnExeOpNew      = reinterpret_cast<FnExeOpNew>(exeBase + proffsets::exe::kFn_Exe_OpNew);
+        g_fnFiPushEntry   = reinterpret_cast<FnFiPushEntry>(exeBase + proffsets::exe::kFn_FrameInterp_PushEntry);
+        g_fnFiQuatFromMat = reinterpret_cast<FnFiQuatFromMat>(exeBase + proffsets::exe::kFn_Quat_FromMat);
+        g_fnFiQuatToMat   = reinterpret_cast<FnFiQuatToMat>(exeBase + proffsets::exe::kFn_Quat_ToMat);
+        g_fnFiQuatSlerp   = reinterpret_cast<FnFiQuatSlerp>(exeBase + proffsets::exe::kFn_Quat_Slerp);
+        g_cidCamPtr       = reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_CameraTemplate);
+        g_cidFreeCamPtr   = reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_FreeCamTemplate);
+        g_cidSoldierPtr   = reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_SoldierTemplate);
+        g_cidRotBundlePtr = reinterpret_cast<const uint32_t*>(exeBase + proffsets::exe::kGlobal_CID_RotBundleTmpl);
+
+        // BF2FrameInterpolator::snapshotObject (0x0045B1F0): 55 8B EC 56 8B 75 08
+        static const uint8_t kSnapExpected[7] = {0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08};
+        void* snapTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_FrameInterp_SnapshotObj);
+        void* snapTramp = installDetour(snapTarget, reinterpret_cast<const void*>(&hookQolSnapshotObject),
+                                        kSnapExpected, sizeof(kSnapExpected),
+                                        reinterpret_cast<void**>(&g_origSnapshotObj));
+
+        // BF2FrameInterpolator::interpolateObject (0x0045BFC0): 55 8B EC 81 EC F8 00 00 00
+        static const uint8_t kObjExpected[9] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xF8, 0x00, 0x00, 0x00};
+        void* objTarget = reinterpret_cast<void*>(exeBase + proffsets::exe::kFn_FrameInterp_InterpObj);
+        void* objTramp = installDetour(objTarget, reinterpret_cast<const void*>(&hookQolInterpolateObject),
+                                       kObjExpected, sizeof(kObjExpected),
+                                       reinterpret_cast<void**>(&g_origInterpObj));
+
+        if (logFn) {
+            logFn("fix_frame_interp_guards: snapshotObject=%d(%p) interpolateObject=%d(%p)",
+                  snapTramp ? 1 : 0, snapTarget, objTramp ? 1 : 0, objTarget);
+        }
+    }
 }
 
 void shutdownFramePacer(bool underLoaderLock) {
@@ -682,14 +967,17 @@ void shutdownFramePacer(bool underLoaderLock) {
 
 void logFramePacerStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("frame_pacer_stats: paced_frames=%llu timer_waits=%llu reflex_sleeps=%llu latent_vsync_frames=%llu fence_waits=%llu fence_yields=%llu interp_precision_frames=%llu",
+    logFn("frame_pacer_stats: paced_frames=%llu timer_waits=%llu reflex_sleeps=%llu latent_vsync_frames=%llu fence_waits=%llu fence_yields=%llu interp_precision_frames=%llu interp_parent_soldier_snaps=%llu interp_3d_teleports=%llu interp_fast_vert_kept=%llu",
           static_cast<unsigned long long>(g_pacedFrames.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_timerWaits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_reflexSleeps.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_latentVsyncFrames.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_fenceWaits.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_fenceYields.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_interpPrecisionFrames.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_interpPrecisionFrames.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_interpParentSoldierSnaps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_interpTeleportsBlocked.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_interpFastVertKept.load(std::memory_order_relaxed)));
 }
 
 } // namespace prqol

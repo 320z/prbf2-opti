@@ -2194,6 +2194,14 @@ impl ManagerApp {
                             "Prevents float32 clock precision stutter after 2+ hours of continuous play.",
                             "fix_interp_time_precision",
                         );
+                        row_spacer(ui);
+                        changed |= setting_toggle(
+                            ui,
+                            &mut self.qol_cfg.fix_frame_interp_guards,
+                            "3D frame-interp teleport guard & seated-soldier snapshot fix",
+                            "Keeps fast climbing/diving jets smooth, blocks horizontal teleport smears, and anchors seated soldiers.",
+                            "fix_frame_interp_guards",
+                        );
                     },
                 );
 

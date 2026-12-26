@@ -919,6 +919,7 @@ TmplRotCacheEntry g_rotCache[256]{};
 uint64_t g_statFiUpdates = 0;
 uint64_t g_statFiNodes = 0;
 uint64_t g_statFiSnapshots = 0;
+uint64_t g_statFiParentSoldiers = 0;
 int64_t  g_ticksFiTotal = 0;
 
 inline const TmplRotCacheEntry& lookupTmplRot(void* tmpl) {
@@ -955,6 +956,7 @@ void snapshotObjectFast(void* object) {
 
     const uint32_t cidCam = g_cidCamPtr ? *g_cidCamPtr : 0;
     const uint32_t cidFreeCam = g_cidFreeCamPtr ? *g_cidFreeCamPtr : 0;
+    const uint32_t cidSoldier = g_cidSoldierPtr ? *g_cidSoldierPtr : 0;
 
     for (void* cur = object; cur != nullptr; ) {
         ++g_statFiNodes;
@@ -978,11 +980,16 @@ void snapshotObjectFast(void* object) {
 
         void* parent = *reinterpret_cast<void* const*>(ob + 0x28);
         if (parent) {
-            if (tmpl && lookupTmplRot(tmpl).isRotBundle) {
-                if (Mat4* dst = ensureInterpMat(ob)) {
-                    const Mat4* rel = reinterpret_cast<FnGetMat>(oVt[0xE4 / 4])(cur);
-                    copyMat4Sse(dst, rel);
-                    ++g_statFiSnapshots;
+            if (tmpl) {
+                const auto& tc = lookupTmplRot(tmpl);
+                const bool isParentSoldier = (cidSoldier != 0 && tc.classId == cidSoldier);
+                if (tc.isRotBundle || isParentSoldier) {
+                    if (Mat4* dst = ensureInterpMat(ob)) {
+                        const Mat4* rel = reinterpret_cast<FnGetMat>(oVt[0xE4 / 4])(cur);
+                        copyMat4Sse(dst, rel);
+                        ++g_statFiSnapshots;
+                        if (isParentSoldier) ++g_statFiParentSoldiers;
+                    }
                 }
             }
         } else {
@@ -1201,14 +1208,15 @@ void logSimOptStats(SimOptLogFn logFn) {
           g_statUpdTicks ? (static_cast<double>(g_statUpdOtherCall) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdDistSkip) / g_statUpdTicks) : 0.0,
           g_statUpdTicks ? (static_cast<double>(g_statUpdFlag1Skip) / g_statUpdTicks) : 0.0);
-    logFn("sim_opt physNode: ticks=%llu avg=%.3fms/t rebuilds=%llu updated=%.1f/t skipped=%.1f/t | frameInterpUpd: ticks=%llu avg=%.3fms/t nodes=%.1f/t snaps=%.1f/t",
+    logFn("sim_opt physNode: ticks=%llu avg=%.3fms/t rebuilds=%llu updated=%.1f/t skipped=%.1f/t | frameInterpUpd: ticks=%llu avg=%.3fms/t nodes=%.1f/t snaps=%.1f/t parentSoldiers=%llu",
           static_cast<unsigned long long>(g_statPhysTicks), physMsPerTick,
           static_cast<unsigned long long>(g_statPhysRebuilds),
           g_statPhysTicks ? (static_cast<double>(g_statPhysUpdated) / g_statPhysTicks) : 0.0,
           g_statPhysTicks ? (static_cast<double>(g_statPhysSkipped) / g_statPhysTicks) : 0.0,
           static_cast<unsigned long long>(g_statFiUpdates), fiMsPerTick,
           g_statFiUpdates ? (static_cast<double>(g_statFiNodes) / g_statFiUpdates) : 0.0,
-          g_statFiUpdates ? (static_cast<double>(g_statFiSnapshots) / g_statFiUpdates) : 0.0);
+          g_statFiUpdates ? (static_cast<double>(g_statFiSnapshots) / g_statFiUpdates) : 0.0,
+          static_cast<unsigned long long>(g_statFiParentSoldiers));
 }
 
 } // namespace propti

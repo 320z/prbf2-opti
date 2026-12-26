@@ -121,6 +121,7 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     else if (k == "fps_cap_unfocused") cfg.fpsCapUnfocused = std::max(0, parseInt(v, cfg.fpsCapUnfocused));
     else if (k == "render_ahead_limit") cfg.renderAheadLimit = std::clamp(parseInt(v, cfg.renderAheadLimit), 0, 5);
     else if (k == "fix_interp_time_precision") cfg.fixInterpTimePrecision = parseBool(v);
+    else if (k == "fix_frame_interp_guards") cfg.fixFrameInterpGuards = parseBool(v);
     else if (k == "fix_minimap_laa") cfg.fixMinimapLaa = parseBool(v);
     else if (k == "fix_audio_ram") cfg.fixAudioRam = parseBool(v);
     else if (k == "fix_video_fallback") cfg.fixVideoFallback = parseBool(v);

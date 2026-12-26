@@ -37,6 +37,7 @@ pub struct PrQolConfig {
     pub fps_cap_unfocused: i32, // default 0 (opt-in)
     pub render_ahead_limit: i32, // 0 = vanilla (2), 1 = strict 0-queue sync (lowest latency)
     pub fix_interp_time_precision: bool,
+    pub fix_frame_interp_guards: bool,
 
     // Phase 4: Verified retail PR bugfixes & graphics/audio fidelity
     pub fix_minimap_laa: bool,
@@ -120,6 +121,7 @@ impl PrQolConfig {
             fps_cap_unfocused: 0,
             render_ahead_limit: 0,
             fix_interp_time_precision: true,
+            fix_frame_interp_guards: true,
             fix_minimap_laa: true,
             fix_audio_ram: true,
             fix_video_fallback: true,
@@ -276,6 +278,7 @@ impl PrQolConfig {
                     }
                 }
                 "fix_interp_time_precision" => cfg.fix_interp_time_precision = parse_bool(v),
+                "fix_frame_interp_guards" => cfg.fix_frame_interp_guards = parse_bool(v),
                 "fix_minimap_laa" => cfg.fix_minimap_laa = parse_bool(v),
                 "fix_audio_ram" => cfg.fix_audio_ram = parse_bool(v),
                 "fix_video_fallback" => cfg.fix_video_fallback = parse_bool(v),
@@ -437,8 +440,12 @@ impl PrQolConfig {
             self.render_ahead_limit.clamp(0, 5)
         ));
         out.push_str(&format!(
-            "fix_interp_time_precision = {}\n\n",
+            "fix_interp_time_precision = {}\n",
             b(self.fix_interp_time_precision)
+        ));
+        out.push_str(&format!(
+            "fix_frame_interp_guards = {}\n\n",
+            b(self.fix_frame_interp_guards)
         ));
 
         out.push_str("; Phase 4: Verified retail PR bugfixes & graphics/audio fidelity\n");
@@ -635,6 +642,7 @@ mod tests {
         cfg.fix_remote_vehicle_interp = false;
         cfg.fix_remote_projectile_interp = false;
         cfg.fix_interp_time_precision = false;
+        cfg.fix_frame_interp_guards = false;
         cfg.fix_joystick_freeze = false;
         cfg.fix_global_time_precision = false;
         cfg.anisotropy = 8;

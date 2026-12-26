@@ -282,6 +282,8 @@ uint64_t g_statInterpVisited = 0;
 uint64_t g_statInterpSkipSame = 0;
 uint64_t g_statInterpTransOnly = 0;
 uint64_t g_statInterpFullSlerp = 0;
+uint64_t g_statInterp3dTeleports = 0;
+uint64_t g_statInterpFastVertSaved = 0;
 
 struct TmplRotCacheEntry {
     void* tmpl = nullptr;
@@ -357,49 +359,62 @@ void __attribute__((thiscall)) hookFrameInterpObject(FrameInterpRaw* self, void*
 
         if (eligible) {
             const Mat4* previous = *reinterpret_cast<const Mat4* const*>(cb + 0x08);
-            if (previous && std::fabs(currentTransform->m[13] - previous->m[13]) < 4.0f) {
-                ++g_statInterpVisited;
-                if (std::memcmp(previous, currentTransform, sizeof(Mat4)) == 0) {
-                    // Stationary between sim ticks: A -> A interpolation is an exact identity no-op,
-                    // avoiding Quat conversions, setTransformation dirtying, and postRender restore.
-                    ++g_statInterpSkipSame;
+            if (previous) {
+                const float dx = currentTransform->m[12] - previous->m[12];
+                const float dy = currentTransform->m[13] - previous->m[13];
+                const float dz = currentTransform->m[14] - previous->m[14];
+                const int32_t clampedTicks = (self && self->ticks > 1) ? (self->ticks < 4 ? self->ticks : 4) : 1;
+                const float maxDist = 25.0f * static_cast<float>(clampedTicks);
+                const float distSq = dx * dx + dy * dy + dz * dz;
+                const bool pass3d = std::isfinite(distSq) && distSq < maxDist * maxDist;
+                const bool passOldY = std::fabs(dy) < 4.0f;
+                if (!pass3d) {
+                    if (passOldY) ++g_statInterp3dTeleports;
                 } else {
-                    pushInterpEntry(self, cur, *currentTransform);
-
-                    const float* pm = previous->m;
-                    const float* cm = currentTransform->m;
-                    Mat4 out;
-                    const bool rotSame =
-                        (pm[0] == cm[0] && pm[1] == cm[1] && pm[2]  == cm[2] &&
-                         pm[4] == cm[4] && pm[5] == cm[5] && pm[6]  == cm[6] &&
-                         pm[8] == cm[8] && pm[9] == cm[9] && pm[10] == cm[10]);
-
-                    if (rotSame) {
-                        ++g_statInterpTransOnly;
-                        out = *currentTransform;
-                        out.m[12] = pm[12] + (cm[12] - pm[12]) * fraction;
-                        out.m[13] = pm[13] + (cm[13] - pm[13]) * fraction;
-                        out.m[14] = pm[14] + (cm[14] - pm[14]) * fraction;
+                    if (!passOldY) ++g_statInterpFastVertSaved;
+                    ++g_statInterpVisited;
+                    if (std::memcmp(previous, currentTransform, sizeof(Mat4)) == 0) {
+                        // Stationary between sim ticks: A -> A interpolation is an exact identity no-op,
+                        // avoiding Quat conversions, setTransformation dirtying, and postRender restore.
+                        ++g_statInterpSkipSame;
                     } else {
-                        ++g_statInterpFullSlerp;
-                        std::memset(out.m, 0, sizeof(out.m));
-                        out.m[0] = out.m[5] = out.m[10] = out.m[15] = 1.0f;
-                        Quat from{0.0f, 0.0f, 0.0f, 1.0f};
-                        Quat to{0.0f, 0.0f, 0.0f, 1.0f};
-                        Quat blended{0.0f, 0.0f, 0.0f, 1.0f};
-                        g_fnQuatFromMat(&from, previous);
-                        g_fnQuatFromMat(&to, currentTransform);
-                        g_fnQuatSlerp(&blended, &from, &to, fraction);
-                        g_fnQuatToMat(&blended, &out);
-                        out.m[12] = pm[12] + (cm[12] - pm[12]) * fraction;
-                        out.m[13] = pm[13] + (cm[13] - pm[13]) * fraction;
-                        out.m[14] = pm[14] + (cm[14] - pm[14]) * fraction;
-                    }
+                        pushInterpEntry(self, cur, *currentTransform);
 
-                    if (parent) {
-                        reinterpret_cast<FnSetMat>(vtblOf(cur)[0xE8 / 4])(cur, out);
-                    } else {
-                        reinterpret_cast<FnSetMat>(vtblOf(cur)[0x88 / 4])(cur, out);
+                        const float* pm = previous->m;
+                        const float* cm = currentTransform->m;
+                        Mat4 out;
+                        const bool rotSame =
+                            (pm[0] == cm[0] && pm[1] == cm[1] && pm[2]  == cm[2] &&
+                             pm[4] == cm[4] && pm[5] == cm[5] && pm[6]  == cm[6] &&
+                             pm[8] == cm[8] && pm[9] == cm[9] && pm[10] == cm[10]);
+
+                        if (rotSame) {
+                            ++g_statInterpTransOnly;
+                            out = *currentTransform;
+                            out.m[12] = pm[12] + (cm[12] - pm[12]) * fraction;
+                            out.m[13] = pm[13] + (cm[13] - pm[13]) * fraction;
+                            out.m[14] = pm[14] + (cm[14] - pm[14]) * fraction;
+                        } else {
+                            ++g_statInterpFullSlerp;
+                            std::memset(out.m, 0, sizeof(out.m));
+                            out.m[0] = out.m[5] = out.m[10] = out.m[15] = 1.0f;
+                            Quat from{0.0f, 0.0f, 0.0f, 1.0f};
+                            Quat to{0.0f, 0.0f, 0.0f, 1.0f};
+                            Quat blended{0.0f, 0.0f, 0.0f, 1.0f};
+                            g_fnQuatFromMat(&from, previous);
+                            g_fnQuatFromMat(&to, currentTransform);
+                            g_fnQuatSlerp(&blended, &from, &to, fraction);
+                            g_fnQuatToMat(&blended, &out);
+                            out.m[12] = pm[12] + (cm[12] - pm[12]) * fraction;
+                            out.m[13] = pm[13] + (cm[13] - pm[13]) * fraction;
+                            out.m[14] = pm[14] + (cm[14] - pm[14]) * fraction;
+                        }
+
+                        if (parent) {
+                            reinterpret_cast<FnSetMat>(vtblOf(cur)[0xE8 / 4])(cur, out);
+                        } else {
+                            reinterpret_cast<FnSetMat>(vtblOf(cur)[0x88 / 4])(cur, out);
+                        }
                     }
                 }
             }
@@ -2148,7 +2163,7 @@ void logFrameOptStats(LogFn logFn) {
     const double origGsAvg = g_statStreamRun ? (g_ticksOrigGeomStream * origGsMs / g_statStreamRun) : 0.0;
     const double origGsMax = g_maxTicksOrigGeomStream * origGsMs;
     logFn("frame_opt stats: gasClouds(calls=%llu scans=%llu empty=%llu cached=%llu blurs=%llu) "
-          "geomStream(run=%llu skip=%llu origAvg=%.3fms origMax=%.3fms) interpObj(vis=%llu skipSame=%llu transOnly=%llu slerp=%llu) "
+          "geomStream(run=%llu skip=%llu origAvg=%.3fms origMax=%.3fms) interpObj(vis=%llu skipSame=%llu transOnly=%llu slerp=%llu tp3d=%llu fastVert=%llu) "
           "skelExec(calls=%llu bones=%llu cSkip=%llu nlerp=%llu slerp=%llu)",
           static_cast<unsigned long long>(g_statGasCalls),
           static_cast<unsigned long long>(g_statGasScans),
@@ -2162,6 +2177,8 @@ void logFrameOptStats(LogFn logFn) {
           static_cast<unsigned long long>(g_statInterpSkipSame),
           static_cast<unsigned long long>(g_statInterpTransOnly),
           static_cast<unsigned long long>(g_statInterpFullSlerp),
+          static_cast<unsigned long long>(g_statInterp3dTeleports),
+          static_cast<unsigned long long>(g_statInterpFastVertSaved),
           static_cast<unsigned long long>(g_statSkelExecCalls),
           static_cast<unsigned long long>(g_statSkelBones),
           static_cast<unsigned long long>(g_statSkelConstSkip),

@@ -38,6 +38,7 @@ struct QolConfig {
     int fpsCapUnfocused = 0;  // 0 = uncapped / opt-in (e.g. 30)
     int renderAheadLimit = 0; // 0 = engine default (2, overlapped pipelining + polite wait); 1 = strict 0-queue sync (lowest latency)
     bool fixInterpTimePrecision = true; // subtract double exactTime - prevTickTime before float cast (long sessions)
+    bool fixFrameInterpGuards = true;   // 3D tick-scaled teleport guard + parented-soldier snapshot parity in BF2FrameInterpolator
 
     // Phase 4: Verified retail PR bugfixes & graphics/audio fidelity
     bool fixMinimapLaa = true;
