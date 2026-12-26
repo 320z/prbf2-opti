@@ -8,9 +8,9 @@
     "duration_sec": 125.0,
     "height_agl": 24.0,
     "radius": 80.0,
-    "start_azimuth_deg": 240.0,
-    "arc_deg": -75.0,
-    "frustum_combat_score": 2307.6,
+    "start_azimuth_deg": 215.0,
+    "arc_deg": 60.0,
+    "frustum_combat_score": 0.0,
     "smoothed_targets": [
       [
         -1165.5,

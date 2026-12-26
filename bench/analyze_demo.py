@@ -719,9 +719,10 @@ def _look_at_yaw_pitch(eye: tuple[float, float, float], target: tuple[float, flo
     horiz = math.hypot(dx, dz)
     if horiz < 1e-4:
         return (0.0, -45.0)
-    # In BF2 row-major Quat::toMat with q = qz * qx * qy:
-    # positive pitch looks UP, negative pitch looks DOWN (matching fallujah_west.json).
-    yaw_deg = math.degrees(math.atan2(dx, dz))
+    # In BF2 row-major Quat::toMat (v' = v * M, i.e. q^-1 * v * q) with q = qz * qx * qy:
+    # forward = (-sin(yaw)*cos(pitch), +sin(pitch), +cos(yaw)*cos(pitch)) and right.y == 0.
+    # Therefore yaw = atan2(-dx, dz) (not +dx) and positive pitch looks UP / negative looks DOWN.
+    yaw_deg = math.degrees(math.atan2(-dx, dz))
     pitch_deg = math.degrees(math.atan2(dy, horiz))
     return (yaw_deg, pitch_deg)
 
@@ -971,6 +972,7 @@ def main() -> int:
     ap.add_argument("--height-agl", type=float, default=24.0, help="Camera height above combat centroid (default 24m)")
     ap.add_argument("--radius", type=float, default=75.0, help="Camera orbit radius around centroid (default 75m)")
     ap.add_argument("--arc-deg", type=float, default=80.0, help="Slow turn arc in degrees over window (default 80)")
+    ap.add_argument("--start-azimuth", type=float, default=None, help="Optional fixed start azimuth in degrees (eye bearing from target)")
     ap.add_argument("--pre-roll", type=float, default=5.0, help="Seconds of pre-roll before peak window (default 5)")
     ap.add_argument("--emit-dir", default=None, help="If set, emit hot-zone .bf2cam, truncated .bf2demo, and JSON metadata here")
     ap.add_argument("--cam-only", action="store_true", help="Only regenerate .bf2cam & metadata if truncated .bf2demo already exists")
@@ -1011,6 +1013,7 @@ def main() -> int:
                 height_agl=args.height_agl,
                 radius=args.radius,
                 arc_deg=args.arc_deg,
+                start_azimuth_deg=args.start_azimuth,
                 pre_roll_sec=args.pre_roll,
             )
             demo_out = emit_dir / f"{base_name}.bf2demo"

@@ -2442,7 +2442,7 @@ def add_common_launch_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-auto-record", action="store_true", help="Wait for F9 to start recording")
     p.add_argument("--warmup-frames", type=int, default=30, help="3D frames skipped before recording")
     p.add_argument("--max-frames", type=int, default=0, help="Auto-exit after recording N 3D frames (0 = manual exit)")
-    p.add_argument("--min-3d-dc", type=int, default=150, help="Draw-call threshold to skip 2D loading screens")
+    p.add_argument("--min-3d-dc", type=int, default=100, help="Draw-call threshold to skip 2D loading screens (2D load screen is ~50 DCs)")
     p.add_argument("--screenshot-frames", default=None, help="Comma-separated recorded frame indices to dump BMP+JSON")
     p.add_argument("--wined3d", action="store_true", help="Use WineD3D instead of DXVK")
     p.add_argument("--dxvk-hud", default=None, help="Optional DXVK_HUD string (e.g. fps,drawcalls)")

@@ -8,9 +8,9 @@
     "duration_sec": 125.0,
     "height_agl": 24.0,
     "radius": 80.0,
-    "start_azimuth_deg": 290.0,
-    "arc_deg": 75.0,
-    "frustum_combat_score": 3565.6,
+    "start_azimuth_deg": 320.0,
+    "arc_deg": 55.0,
+    "frustum_combat_score": 0.0,
     "smoothed_targets": [
       [
         -821.3,
@@ -62,7 +62,7 @@
   },
   "demo_start_tick": 7200,
   "skip_ticks_to_cam": 44850,
-  "zone_rank": 3,
+  "zone_rank": 0,
   "zone_score": 9459.8,
   "zone_counts": {
     "spawn": 73,
