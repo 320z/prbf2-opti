@@ -1,5 +1,6 @@
 #include "hud_opt.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -199,7 +200,66 @@ struct FlatStringMap {
     }
 };
 
-using ContainerIndex = FlatStringMap<void*>;
+inline int cmpUnsignedStr(std::string_view a, std::string_view b) noexcept {
+    const size_t minLen = (a.size() < b.size()) ? a.size() : b.size();
+    if (minLen > 0u) {
+        const int c = std::memcmp(a.data(), b.data(), minLen);
+        if (c != 0) return c;
+    }
+    return (a.size() < b.size()) ? -1 : ((a.size() > b.size()) ? 1 : 0);
+}
+
+struct ContainerIndex {
+    struct SortedNode {
+        void*    node;
+        uint32_t nameOff;
+        uint32_t nameLen;
+    };
+
+    FlatStringMap<void*>    map;
+    std::vector<SortedNode> sorted;
+    std::vector<char>       sortedArena;
+    bool                    dirty = false;
+
+    void clear() noexcept {
+        map.clear();
+        sorted.clear();
+        sortedArena.clear();
+    }
+
+    void* find(std::string_view key) const noexcept {
+        return map.find(key);
+    }
+
+    void insertFirstWins(std::string_view key, void* value) {
+        bool rehashed = false, existed = false;
+        void* oldVal = nullptr;
+        const uint32_t h = hashString32(key);
+        const size_t slotIdx = map.insertHashed(key, h, value, 16u, rehashed, existed, oldVal);
+        if (existed) {
+            map.slots[slotIdx].value = oldVal;
+        }
+    }
+
+    size_t upperBound(std::string_view name) const noexcept {
+        auto it = std::upper_bound(
+            sorted.begin(), sorted.end(), name,
+            [this](std::string_view key, const SortedNode& e) noexcept {
+                const std::string_view en(sortedArena.data() + e.nameOff, e.nameLen);
+                return cmpUnsignedStr(key, en) < 0;
+            });
+        return static_cast<size_t>(it - sorted.begin());
+    }
+
+    void insertSortedAt(size_t pos, void* node, std::string_view name) {
+        const uint32_t off = static_cast<uint32_t>(sortedArena.size());
+        const uint32_t len = static_cast<uint32_t>(name.size());
+        if (len > 0u) {
+            sortedArena.insert(sortedArena.end(), name.data(), name.data() + len);
+        }
+        sorted.insert(sorted.begin() + static_cast<ptrdiff_t>(pos), SortedNode{node, off, len});
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Per-Ref2System O(1) texture cache: FlatStringMap + handle->slot intrusive index
@@ -420,7 +480,11 @@ void rebuildIndex(NameTreeContainer* self, ContainerIndex& idx) {
         void* obj = getNodeObject(cur);
         if (obj) {
             const char* nm = getObjectName(obj);
-            if (nm) idx.insert(std::string_view(nm), obj);
+            if (nm) {
+                const std::string_view nameView(nm);
+                idx.insertFirstWins(nameView, obj);
+                idx.insertSortedAt(idx.sorted.size(), cur, nameView);
+            }
         }
     }
 }
@@ -452,14 +516,22 @@ PR_HOOK_ALIGN bool __fastcall hookInsert(NameTreeContainer* self, void* /*edx*/,
     }
 
     ContainerIndex& idx = getOrBuildIndex(self);
+    const std::string_view nameView(name);
 
-    // Keep sub-containers at the front of m_children (matches createContainer invariant),
-    // then prepend the new NameTreeObjectEntry in O(1).
+    // Match retail NameTreeContainer::insert (0x0083A5B0): keep leading sub-containers
+    // at the front and insert object entries sorted ascending by unsigned strcmp (0x00737E80),
+    // placing duplicates after existing equal-name entries.
+    const size_t pos = idx.upperBound(nameView);
     NameTreeNode* prev = nullptr;
     NameTreeNode* cur = self->m_children;
-    while (cur && !getNodeObject(cur)) {
-        prev = cur;
-        cur = cur->next;
+    if (pos > 0u) {
+        prev = static_cast<NameTreeNode*>(idx.sorted[pos - 1u].node);
+        cur = prev->next;
+    } else {
+        while (cur && !getNodeObject(cur)) {
+            prev = cur;
+            cur = cur->next;
+        }
     }
 
     auto* entry = static_cast<NameTreeObjectEntry*>(g_fnOpNew(sizeof(NameTreeObjectEntry)));
@@ -474,7 +546,8 @@ PR_HOOK_ALIGN bool __fastcall hookInsert(NameTreeContainer* self, void* /*edx*/,
         self->m_children = reinterpret_cast<NameTreeNode*>(entry);
     }
 
-    idx.insert(std::string_view(name), obj);
+    idx.insertSortedAt(pos, entry, nameView);
+    idx.insertFirstWins(nameView, obj);
     ++g_inserts;
     return true;
 }
