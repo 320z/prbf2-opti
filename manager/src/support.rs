@@ -50,6 +50,34 @@ pub fn fallback_log_dirs() -> Vec<PathBuf> {
     out
 }
 
+/// Resolves a relative file path case-insensitively (e.g. `["mods", "pr", "bin", "PRLauncher.log"]`).
+fn find_rel_file_ci(base: &Path, segments: &[&str]) -> Option<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        if is_last {
+            return find_file_ci(&cur, seg);
+        }
+        let direct = cur.join(seg);
+        if direct.is_dir() {
+            cur = direct;
+            continue;
+        }
+        let entries = fs::read_dir(&cur).ok()?;
+        let found = entries.flatten().find_map(|entry| {
+            let name = entry.file_name();
+            let s = name.to_str()?;
+            if s.eq_ignore_ascii_case(seg) && entry.path().is_dir() {
+                Some(entry.path())
+            } else {
+                None
+            }
+        })?;
+        cur = found;
+    }
+    None
+}
+
 /// Resolves a runtime log or crash file, checking `game_dir` first and then the fallback directories.
 pub fn resolve_runtime_log(game_dir: &Path, filename: &str) -> Option<ResolvedLog> {
     if let Some(p) = find_file_ci(game_dir, filename) {
@@ -225,6 +253,24 @@ pub fn export_support_bundle(
         }
     }
 
+    // 1b. Collect PRLauncher.log from mods/pr/bin if present (diagnoses Error 1103 / hook failures)
+    if let Some(launcher_log) = find_rel_file_ci(game_dir, &["mods", "pr", "bin", "PRLauncher.log"]) {
+        if let Ok(bytes) = fs::read(&launcher_log) {
+            let arc_name = "logs/PRLauncher.log".to_string();
+            zip.start_file(&arc_name, opts)
+                .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
+            let text = String::from_utf8_lossy(&bytes);
+            let scrubbed = sanitize_text_for_report(&text);
+            zip.write_all(scrubbed.as_bytes())
+                .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
+            log_locations.push(format!(
+                "PRLauncher.log: included ({} bytes, source=mods/pr/bin)",
+                scrubbed.len()
+            ));
+            included.push(arc_name);
+        }
+    }
+
     // 2. Collect config files and manager state from game_dir
     for name in [INI_FILE_NAME, QOL_INI_FILE_NAME, STATE_FILE_NAME] {
         if let Some(p) = find_file_ci(game_dir, name) {
@@ -373,6 +419,9 @@ mod tests {
         fs::write(dir.join(LOADER_LOG_FILE_NAME), b"2026-01-01 [d3d9_loader] init\n").unwrap();
         fs::write(dir.join(CRASH_LOG_FILE_NAME), b"crash report\n").unwrap();
         fs::write(dir.join(INI_FILE_NAME), b"enabled=1\n").unwrap();
+        let pr_bin = dir.join("mods").join("pr").join("bin");
+        fs::create_dir_all(&pr_bin).unwrap();
+        fs::write(pr_bin.join("PRLauncher.log"), b"PRLauncher started\n").unwrap();
 
         let report = inspect_install(&dir, None);
         let zip_path = dir.join("bundle.zip");
@@ -390,6 +439,7 @@ mod tests {
         assert!(res.included_files.iter().any(|f| f == "logs/pr_opti.log"));
         assert!(res.included_files.iter().any(|f| f == "logs/d3d9_loader.log"));
         assert!(res.included_files.iter().any(|f| f == "logs/pr_opti_crash.log"));
+        assert!(res.included_files.iter().any(|f| f == "logs/PRLauncher.log"));
         assert!(res.included_files.iter().any(|f| f == "config/pr_opti.ini"));
 
         let f = File::open(&zip_path).unwrap();

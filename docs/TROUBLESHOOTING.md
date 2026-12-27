@@ -16,6 +16,7 @@ The bundle automatically collects (from both your PR:BF2 folder and the `%LOCALA
 - `pr_opti.log` / `pr_opti.prev.log` (CPU/renderer/load-time hooks, hardware & overlay census, `Memory.dll` check)
 - `pr_qol.log` / `pr_qol.prev.log` (QoL hooks, OpenAL Soft / graphics / input telemetry)
 - `d3d9_loader.log` / `d3d9_loader.prev.log` (DLL loader chain, GPU adapter & driver version, `LoadLibrary` errors)
+- `PRLauncher.log` (from `mods/pr/bin/`, if present, for launcher hook/linking diagnostics)
 - `pr_opti_crash.log` / `pr_opti_crash.prev.log` and `pr_opti_crash.dmp` / `pr_opti_crash.prev.dmp` (if the game crashed with an unhandled exception; crash reports automatically rotate to `.prev` for one clean session and clear on the next clean launch)
 - `pr_opti.ini`, `pr_qol.ini`, `.pr_opti_state.json`, and full SHA-256 verification of installed DLLs (usernames in paths are automatically scrubbed from text logs and summaries)
 
