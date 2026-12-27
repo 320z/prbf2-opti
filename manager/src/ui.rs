@@ -50,10 +50,17 @@ const RIGHT_CONTROL_W: f32 = 204.0;
 
 const FONT_INTER_REGULAR: &str = "inter-regular";
 const FONT_INTER_SEMIBOLD: &str = "inter-semibold";
+const FONT_PLEX_MONO_REGULAR: &str = "plex-mono-regular";
+const FONT_PLEX_MONO_SEMIBOLD: &str = "plex-mono-semibold";
 const FONT_FAMILY_SEMIBOLD: &str = "semibold";
+const FONT_FAMILY_MONO_SEMIBOLD: &str = "mono-semibold";
 
 fn semibold_family() -> egui::FontFamily {
     egui::FontFamily::Name(FONT_FAMILY_SEMIBOLD.into())
+}
+
+fn mono_semibold_family() -> egui::FontFamily {
+    egui::FontFamily::Name(FONT_FAMILY_MONO_SEMIBOLD.into())
 }
 
 fn configure_fonts(ctx: &egui::Context) {
@@ -66,6 +73,14 @@ fn configure_fonts(ctx: &egui::Context) {
     fonts.font_data.insert(
         FONT_INTER_SEMIBOLD.to_owned(),
         egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
+    );
+    fonts.font_data.insert(
+        FONT_PLEX_MONO_REGULAR.to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")),
+    );
+    fonts.font_data.insert(
+        FONT_PLEX_MONO_SEMIBOLD.to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/IBMPlexMono-SemiBold.ttf")),
     );
 
     let fallback_proportional = fonts
@@ -86,6 +101,25 @@ fn configure_fonts(ctx: &egui::Context) {
     semibold.push(FONT_INTER_REGULAR.to_owned());
     semibold.extend(fallback_proportional);
     fonts.families.insert(semibold_family(), semibold);
+
+    let fallback_monospace = fonts
+        .families
+        .get(&egui::FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut monospace = Vec::with_capacity(1 + fallback_monospace.len());
+    monospace.push(FONT_PLEX_MONO_REGULAR.to_owned());
+    monospace.extend(fallback_monospace.iter().cloned());
+    fonts
+        .families
+        .insert(egui::FontFamily::Monospace, monospace);
+
+    let mut mono_semibold = Vec::with_capacity(2 + fallback_monospace.len());
+    mono_semibold.push(FONT_PLEX_MONO_SEMIBOLD.to_owned());
+    mono_semibold.push(FONT_PLEX_MONO_REGULAR.to_owned());
+    mono_semibold.extend(fallback_monospace);
+    fonts.families.insert(mono_semibold_family(), mono_semibold);
 
     ctx.set_fonts(fonts);
 }
@@ -2932,7 +2966,7 @@ impl ManagerApp {
                                 ui.label(
                                     RichText::new(name)
                                         .monospace()
-                                        .strong()
+                                        .family(mono_semibold_family())
                                         .color(TEXT_PRIMARY),
                                 );
                                 match h {
@@ -2996,7 +3030,7 @@ impl ManagerApp {
                                 ui.label(
                                     RichText::new(DLL_D3D9_CHAIN)
                                         .monospace()
-                                        .strong()
+                                        .family(mono_semibold_family())
                                         .color(TEXT_PRIMARY),
                                 );
                                 ui.label(
