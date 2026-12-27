@@ -238,6 +238,9 @@ pub struct ManagerApp {
     status_banner: Option<(Color32, String)>,
 
     purge_config_on_uninstall: bool,
+    last_check_was_startup: bool,
+    auto_self_update_attempted: bool,
+    update_source_expanded: bool,
     busy: Option<String>,
     logo_tex: egui::TextureHandle,
 
@@ -265,6 +268,7 @@ impl ManagerApp {
             }
         }
 
+        let update_source_expanded = prefs.source_kind != SourceKind::GitHub;
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
             prefs,
@@ -289,6 +293,9 @@ impl ManagerApp {
             activity_log: Vec::new(),
             status_banner: None,
             purge_config_on_uninstall: false,
+            last_check_was_startup: false,
+            auto_self_update_attempted: false,
+            update_source_expanded,
             busy: None,
             logo_tex,
             tx,
@@ -299,9 +306,9 @@ impl ManagerApp {
         if app.prefs.source_kind == SourceKind::LocalDir
             && !app.prefs.local_dir.trim().is_empty()
         {
-            app.trigger_check_updates();
+            app.trigger_check_updates(true);
         } else if app.prefs.auto_check_on_startup {
-            app.trigger_check_updates();
+            app.trigger_check_updates(true);
         }
 
         app
@@ -539,7 +546,7 @@ impl ManagerApp {
         }
     }
 
-    fn trigger_check_updates(&mut self) {
+    fn trigger_check_updates(&mut self, is_startup: bool) {
         if self.busy.is_some() {
             return;
         }
@@ -552,7 +559,12 @@ impl ManagerApp {
             }
         };
 
-        self.busy = Some("Checking release manifest...".to_string());
+        self.last_check_was_startup = is_startup;
+        self.busy = Some(if is_startup {
+            "Checking for updates...".to_string()
+        } else {
+            "Checking release manifest...".to_string()
+        });
         self.manifest_error = None;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -662,19 +674,74 @@ impl ManagerApp {
             self.busy = None;
             match msg {
                 WorkerMsg::ManifestFetched(Ok(m)) => {
+                    let version_label = m.version.clone();
                     self.push_log(format!(
                         "Loaded release manifest v{} ({})",
                         m.version, m.released_at
                     ));
                     self.manifest = Some(m);
                     self.manifest_error = None;
-                    self.status_banner = Some((ACCENT_GREEN, "Release manifest loaded.".to_string()));
                     self.refresh_local_state();
+
+                    // Auto-update the manager binary on startup when enabled (release builds only,
+                    // remote manifest sources only, at most once per process, and never over dirty .ini edits).
+                    let allow_auto_self_update = self.last_check_was_startup
+                        && self.prefs.auto_update_manager_on_startup
+                        && !self.auto_self_update_attempted
+                        && !cfg!(debug_assertions)
+                        && !self.ini_dirty
+                        && !self.qol_dirty
+                        && matches!(
+                            self.prefs.source_kind,
+                            SourceKind::GitHub | SourceKind::CustomManifestUrl
+                        );
+                    if allow_auto_self_update {
+                        if let Some(mgr_update) = self.available_manager_update() {
+                            self.auto_self_update_attempted = true;
+                            self.push_log(format!(
+                                "Auto-updating {} to v{}...",
+                                APP_NAME, mgr_update.version
+                            ));
+                            self.trigger_self_update(mgr_update);
+                            continue;
+                        }
+                    }
+
+                    if let Some(mgr_update) = self.available_manager_update() {
+                        self.status_banner = Some((
+                            Color32::from_rgb(138, 202, 255),
+                            format!("{} v{} is available.", APP_NAME, mgr_update.version),
+                        ));
+                    } else if self.has_runtime_update_available() {
+                        self.status_banner = Some((
+                            Color32::from_rgb(138, 202, 255),
+                            format!("Updates available (PR Opti v{}).", version_label),
+                        ));
+                    } else if self.all_available_components_up_to_date() {
+                        self.status_banner = Some((
+                            ACCENT_GREEN,
+                            format!("Up to date (PR Opti v{}).", version_label),
+                        ));
+                    } else {
+                        self.status_banner = Some((
+                            TEXT_SECONDARY,
+                            format!("Latest release: PR Opti v{}.", version_label),
+                        ));
+                    }
                 }
                 WorkerMsg::ManifestFetched(Err(e)) => {
                     self.push_log(format!("Check failed: {}", e));
                     self.manifest_error = Some(e.clone());
-                    self.status_banner = Some((ACCENT_RED, e));
+                    if self.last_check_was_startup && self.prefs.source_kind == SourceKind::GitHub {
+                        self.status_banner = Some((
+                            TEXT_MUTED,
+                            "Offline — couldn't reach GitHub Releases (click Check Updates to retry)."
+                                .to_string(),
+                        ));
+                    } else {
+                        self.update_source_expanded = true;
+                        self.status_banner = Some((ACCENT_RED, e));
+                    }
                 }
                 WorkerMsg::InstallFinished(Ok(lines)) => {
                     for l in lines {
@@ -684,8 +751,7 @@ impl ManagerApp {
                         ACCENT_GREEN,
                         "Runtime DLLs installed successfully.".to_string(),
                     ));
-                    self.ini_dirty = false;
-                    self.qol_dirty = false;
+                    // Preserve any unsaved in-memory .ini edits (installer never overwrites existing .ini files).
                     self.refresh_local_state();
                 }
                 WorkerMsg::InstallFinished(Err(e)) => {
@@ -738,6 +804,38 @@ impl ManagerApp {
         } else {
             None
         }
+    }
+
+    fn has_runtime_update_available(&self) -> bool {
+        let Some(rep) = &self.report else {
+            return false;
+        };
+        matches!(rep.opti_health, ComponentHealth::UpdateAvailable { .. })
+            || matches!(rep.qol_health, ComponentHealth::UpdateAvailable { .. })
+            || matches!(rep.openal_health, ComponentHealth::UpdateAvailable { .. })
+    }
+
+    fn all_available_components_up_to_date(&self) -> bool {
+        let Some(rep) = &self.report else {
+            return false;
+        };
+        if !rep.check.valid_dir {
+            return false;
+        }
+        let qol_available = self
+            .manifest
+            .as_ref()
+            .map(|m| m.effective_qol_version().is_some())
+            .unwrap_or(true);
+        let openal_available = self
+            .manifest
+            .as_ref()
+            .map(|m| m.runtime.files.contains_key(DLL_BF2_OPENAL))
+            .unwrap_or(true);
+
+        matches!(rep.opti_health, ComponentHealth::UpToDate { .. })
+            && (!qol_available || matches!(rep.qol_health, ComponentHealth::UpToDate { .. }))
+            && (!openal_available || matches!(rep.openal_health, ComponentHealth::UpToDate { .. }))
     }
 }
 
@@ -797,7 +895,7 @@ impl eframe::App for ManagerApp {
                             )
                             .clicked()
                         {
-                            self.trigger_check_updates();
+                            self.trigger_check_updates(false);
                         }
                         if ui
                             .add_enabled(
@@ -874,29 +972,51 @@ impl eframe::App for ManagerApp {
                 ui.add_space(10.0);
 
                 // Primary navigation tabs
+                let has_any_update = self.has_runtime_update_available()
+                    || self.available_manager_update().is_some();
+                let dirty_badge = Color32::from_rgb(245, 200, 108);
+                let update_badge = Color32::from_rgb(122, 198, 255);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    nav_tab_button(ui, &mut self.tab, Tab::Install, "Install & Update", false);
+                    nav_tab_button(
+                        ui,
+                        &mut self.tab,
+                        Tab::Install,
+                        "Install & Update",
+                        if has_any_update {
+                            Some(update_badge)
+                        } else {
+                            None
+                        },
+                    );
                     nav_tab_button(
                         ui,
                         &mut self.tab,
                         Tab::Settings,
                         "Opti (pr_opti.ini)",
-                        self.ini_dirty,
+                        if self.ini_dirty {
+                            Some(dirty_badge)
+                        } else {
+                            None
+                        },
                     );
                     nav_tab_button(
                         ui,
                         &mut self.tab,
                         Tab::Qol,
                         "QoL (pr_qol.ini)",
-                        self.qol_dirty,
+                        if self.qol_dirty {
+                            Some(dirty_badge)
+                        } else {
+                            None
+                        },
                     );
                     let diag_label = if cfg!(target_os = "linux") {
                         "Diagnostics & Linux"
                     } else {
                         "Diagnostics"
                     };
-                    nav_tab_button(ui, &mut self.tab, Tab::Diagnostics, diag_label, false);
+                    nav_tab_button(ui, &mut self.tab, Tab::Diagnostics, diag_label, None);
 
                     // Subtle right-side game status pill
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1126,7 +1246,7 @@ impl ManagerApp {
                 }
 
                 // 1. PR Opti
-                let (opti_txt, opti_bg, opti_fg, opti_btn, opti_installed) =
+                let (opti_txt, opti_bg, opti_fg, opti_btn, opti_installed, opti_pri) =
                     format_comp_status(&opti_health);
                 let mut install_opti = false;
                 let mut uninstall_opti = false;
@@ -1140,6 +1260,7 @@ impl ManagerApp {
                     opti_fg,
                     opti_btn,
                     ACCENT_BLUE,
+                    opti_pri,
                     can_act,
                     "Uninstall",
                     can_act && opti_installed,
@@ -1156,7 +1277,7 @@ impl ManagerApp {
                 ui.add_space(8.0);
 
                 // 2. PR QoL
-                let (qol_txt, qol_bg, qol_fg, qol_btn, qol_installed) =
+                let (qol_txt, qol_bg, qol_fg, qol_btn, qol_installed, qol_pri) =
                     format_comp_status(&qol_health);
                 let mut install_qol = false;
                 let mut uninstall_qol = false;
@@ -1170,6 +1291,7 @@ impl ManagerApp {
                     qol_fg,
                     qol_btn,
                     ACCENT_TEAL,
+                    qol_pri,
                     can_act && qol_available,
                     "Uninstall",
                     can_act && qol_installed,
@@ -1186,7 +1308,7 @@ impl ManagerApp {
                 ui.add_space(8.0);
 
                 // 3. OpenAL Soft
-                let (oal_txt, oal_bg, oal_fg, oal_btn, oal_installed) =
+                let (oal_txt, oal_bg, oal_fg, oal_btn, oal_installed, oal_pri) =
                     format_comp_status(&openal_health);
                 let oal_status_display = if !oal_installed && !openal_available {
                     "Not in release source".to_string()
@@ -1210,6 +1332,7 @@ impl ManagerApp {
                     oal_fg,
                     oal_btn,
                     ACCENT_PURPLE,
+                    oal_pri,
                     can_act && openal_available,
                     "Restore Stock",
                     can_act && oal_installed,
@@ -1221,6 +1344,24 @@ impl ManagerApp {
                 }
                 if uninstall_oal {
                     self.trigger_uninstall(InstallComponents::OPENAL_ONLY);
+                }
+
+                // Inline release notes callout when an update is available
+                let has_runtime_update = self.has_runtime_update_available();
+                if has_runtime_update {
+                    if let Some(m) = &self.manifest {
+                        let notes = m.notes.trim();
+                        if !notes.is_empty() {
+                            ui.add_space(8.0);
+                            callout_banner(
+                                ui,
+                                Color32::from_rgb(24, 42, 62),
+                                Color32::from_rgb(56, 102, 150),
+                                Color32::from_rgb(168, 214, 255),
+                                &format!("What's new in v{}: {}", m.version, notes),
+                            );
+                        }
+                    }
                 }
 
                 // Third-party d3d9 chaining note
@@ -1255,18 +1396,31 @@ impl ManagerApp {
 
                 // Bulk actions row
                 let any_installed = opti_installed || qol_installed || oal_installed;
+                let all_up_to_date = matches!(opti_health, ComponentHealth::UpToDate { .. })
+                    && (!qol_available || matches!(qol_health, ComponentHealth::UpToDate { .. }))
+                    && (!openal_available
+                        || matches!(openal_health, ComponentHealth::UpToDate { .. }));
+                let all_enabled = can_act && qol_available && !all_up_to_date;
+
                 ui.horizontal(|ui| {
                     let all_label = if openal_available {
                         "Install / Update All"
                     } else {
                         "Install / Update Both"
                     };
+                    let (btn_fill, btn_fg) = if all_enabled {
+                        (ACCENT_BLUE, Color32::WHITE)
+                    } else {
+                        (Color32::from_rgb(34, 40, 50), TEXT_DIM)
+                    };
                     let all_btn = egui::Button::new(
-                        RichText::new(all_label).family(semibold_family()).color(Color32::WHITE),
+                        RichText::new(all_label)
+                            .family(semibold_family())
+                            .color(btn_fg),
                     )
-                    .fill(ACCENT_BLUE)
-                    .min_size(Vec2::new(158.0, 30.0));
-                    if ui.add_enabled(can_act && qol_available, all_btn).clicked() {
+                    .fill(btn_fill)
+                    .min_size(Vec2::new(152.0, 30.0));
+                    if ui.add_enabled(all_enabled, all_btn).clicked() {
                         self.trigger_install(if openal_available {
                             InstallComponents::ALL
                         } else {
@@ -1274,9 +1428,19 @@ impl ManagerApp {
                         });
                     }
 
+                    if all_up_to_date {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Up to date, installed.")
+                                .size(12.5)
+                                .family(semibold_family())
+                                .color(ACCENT_GREEN),
+                        );
+                    }
+
                     ui.add_space(4.0);
                     let uninstall_all_btn = egui::Button::new("Uninstall All / Restore Stock")
-                        .min_size(Vec2::new(186.0, 30.0));
+                        .min_size(Vec2::new(178.0, 30.0));
                     if ui
                         .add_enabled(can_act && any_installed, uninstall_all_btn)
                         .clicked()
@@ -1287,8 +1451,9 @@ impl ManagerApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.checkbox(
                             &mut self.purge_config_on_uninstall,
-                            "Purge .ini / .log on uninstall",
-                        );
+                            "Purge .ini / .log",
+                        )
+                        .on_hover_text("Also delete pr_opti.ini, pr_qol.ini, and runtime .log files on uninstall.");
                     });
                 });
             },
@@ -1296,214 +1461,301 @@ impl ManagerApp {
 
         ui.add_space(10.0);
 
-        // 2. Release Source card
-        section_card(
-            ui,
-            ACCENT_SLATE,
-            "Update Source",
-            None,
-            |ui| {
-                let mut source_changed = false;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    source_changed |= ui
-                        .radio_value(
-                            &mut self.prefs.source_kind,
-                            SourceKind::GitHub,
-                            "GitHub Releases",
-                        )
-                        .changed();
-                    source_changed |= ui
-                        .radio_value(
-                            &mut self.prefs.source_kind,
-                            SourceKind::LocalDir,
-                            "Local DLL Folder",
-                        )
-                        .changed();
-                    source_changed |= ui
-                        .radio_value(
-                            &mut self.prefs.source_kind,
-                            SourceKind::LocalZip,
-                            "Local ZIP Bundle",
-                        )
-                        .changed();
-                    source_changed |= ui
-                        .radio_value(
-                            &mut self.prefs.source_kind,
-                            SourceKind::CustomManifestUrl,
-                            "Custom Manifest URL",
-                        )
-                        .changed();
-                });
-                if source_changed {
-                    self.manifest = None;
-                    self.manifest_error = None;
-                    self.prefs.save();
-                }
+        // 2. Release Source card (collapsible by default in GitHub mode to keep the Install tab uncluttered)
+        let source_summary = match self.prefs.source_kind {
+            SourceKind::GitHub => format!("GitHub: {}", self.prefs.github_repo.trim()),
+            SourceKind::LocalDir => "Local DLL Folder".to_string(),
+            SourceKind::LocalZip => "Local ZIP Bundle".to_string(),
+            SourceKind::CustomManifestUrl => "Custom Manifest URL".to_string(),
+        };
+        let manifest_ver_pill = self
+            .manifest
+            .as_ref()
+            .map(|m| format!("Latest v{}", m.version));
+        let force_show_error = self.manifest_error.is_some();
 
-                ui.add_space(8.0);
-                match self.prefs.source_kind {
-                    SourceKind::GitHub => {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Repository:").color(TEXT_SECONDARY));
-                            let w = (ui.available_width() - 126.0).max(160.0);
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.prefs.github_repo)
-                                        .desired_width(w)
-                                        .hint_text("owner/prbf2-opti"),
-                                )
-                                .changed()
-                            {
-                                self.prefs.save();
-                            }
-                            if ui.button("Open Releases").clicked() {
-                                let _ =
-                                    open::that(github_releases_page_url(&self.prefs.github_repo));
-                            }
-                        });
-                        ui.add_space(4.0);
+        full_width_card(ui, BG_CARD, BORDER_SUBTLE, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(4.0, 16.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, Rounding::same(2.0), ACCENT_SLATE);
+                ui.label(
+                    RichText::new("Update Source & Startup")
+                        .size(14.5)
+                        .family(semibold_family())
+                        .color(TEXT_PRIMARY),
+                );
+                pill_tag(
+                    ui,
+                    &source_summary,
+                    Color32::from_rgb(32, 39, 50),
+                    TEXT_SECONDARY,
+                );
+                if let Some(ver) = &manifest_ver_pill {
+                    pill_tag(
+                        ui,
+                        ver,
+                        Color32::from_rgb(28, 48, 72),
+                        Color32::from_rgb(138, 198, 255),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let toggle_lbl = if self.update_source_expanded {
+                        "Hide"
+                    } else {
+                        "Configure"
+                    };
+                    if ui
+                        .add(egui::Button::new(toggle_lbl).min_size(Vec2::new(72.0, 24.0)))
+                        .clicked()
+                    {
+                        self.update_source_expanded = !self.update_source_expanded;
+                    }
+                });
+            });
+
+            if !self.update_source_expanded {
+                if let Some(err) = &self.manifest_error {
+                    ui.add_space(6.0);
+                    callout_banner(
+                        ui,
+                        Color32::from_rgb(58, 28, 30),
+                        Color32::from_rgb(136, 56, 60),
+                        Color32::from_rgb(242, 148, 142),
+                        err,
+                    );
+                }
+                return;
+            }
+
+            ui.add_space(6.0);
+            subtle_divider(ui);
+            ui.add_space(6.0);
+
+            let mut source_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                source_changed |= ui
+                    .radio_value(
+                        &mut self.prefs.source_kind,
+                        SourceKind::GitHub,
+                        "GitHub Releases",
+                    )
+                    .changed();
+                source_changed |= ui
+                    .radio_value(
+                        &mut self.prefs.source_kind,
+                        SourceKind::LocalDir,
+                        "Local DLL Folder",
+                    )
+                    .changed();
+                source_changed |= ui
+                    .radio_value(
+                        &mut self.prefs.source_kind,
+                        SourceKind::LocalZip,
+                        "Local ZIP Bundle",
+                    )
+                    .changed();
+                source_changed |= ui
+                    .radio_value(
+                        &mut self.prefs.source_kind,
+                        SourceKind::CustomManifestUrl,
+                        "Custom Manifest URL",
+                    )
+                    .changed();
+            });
+            if source_changed {
+                self.manifest = None;
+                self.manifest_error = None;
+                self.prefs.save();
+            }
+
+            ui.add_space(8.0);
+            match self.prefs.source_kind {
+                SourceKind::GitHub => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Repository:").color(TEXT_SECONDARY));
+                        let w = (ui.available_width() - 126.0).max(160.0);
                         if ui
-                            .checkbox(
-                                &mut self.prefs.auto_check_on_startup,
-                                "Check GitHub for updates automatically on startup",
+                            .add(
+                                egui::TextEdit::singleline(&mut self.prefs.github_repo)
+                                    .desired_width(w)
+                                    .hint_text("owner/prbf2-opti"),
                             )
                             .changed()
                         {
                             self.prefs.save();
                         }
-                    }
-                    SourceKind::LocalDir => {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("DLL Folder:").color(TEXT_SECONDARY));
-                            let w = (ui.available_width() - 92.0).max(160.0);
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.prefs.local_dir)
-                                        .desired_width(w)
-                                        .hint_text("Path to runtime/build containing the DLLs"),
-                                )
-                                .changed()
-                            {
-                                self.prefs.save();
-                            }
-                            if ui
-                                .add(egui::Button::new("Browse...").min_size(Vec2::new(78.0, 24.0)))
-                                .clicked()
-                            {
-                                if let Some(dir) = rfd::FileDialog::new()
-                                    .set_title(
-                                        "Select folder containing pr_opti.dll and d3d9.dll",
-                                    )
-                                    .pick_folder()
-                                {
-                                    self.prefs.local_dir = dir.to_string_lossy().into_owned();
-                                    self.prefs.save();
-                                    self.trigger_check_updates();
-                                }
-                            }
-                        });
-                    }
-                    SourceKind::LocalZip => {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("ZIP Bundle:").color(TEXT_SECONDARY));
-                            let w = (ui.available_width() - 92.0).max(160.0);
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.prefs.local_zip)
-                                        .desired_width(w)
-                                        .hint_text("Path to pr-opti-runtime-vX.Y.Z.zip"),
-                                )
-                                .changed()
-                            {
-                                self.prefs.save();
-                            }
-                            if ui
-                                .add(egui::Button::new("Browse...").min_size(Vec2::new(78.0, 24.0)))
-                                .clicked()
-                            {
-                                if let Some(file) = rfd::FileDialog::new()
-                                    .add_filter("ZIP bundle", &["zip"])
-                                    .pick_file()
-                                {
-                                    self.prefs.local_zip = file.to_string_lossy().into_owned();
-                                    self.prefs.save();
-                                    self.trigger_check_updates();
-                                }
-                            }
-                        });
-                    }
-                    SourceKind::CustomManifestUrl => {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Manifest URL:").color(TEXT_SECONDARY));
-                            let w = (ui.available_width() - 8.0).max(160.0);
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.prefs.custom_manifest_url)
-                                        .desired_width(w)
-                                        .hint_text(
-                                            "https://.../manifest.json or file:///.../manifest.json",
-                                        ),
-                                )
-                                .changed()
-                            {
-                                self.prefs.save();
-                            }
-                        });
-                    }
-                }
-
-                if let Some(m) = &self.manifest {
-                    ui.add_space(8.0);
-                    subtle_divider(ui);
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("Available:")
-                                .size(12.0)
-                                .family(semibold_family())
-                                .color(TEXT_SECONDARY),
-                        );
-                        pill_tag(
-                            ui,
-                            &format!("PR Opti v{}", m.version),
-                            Color32::from_rgb(28, 48, 72),
-                            Color32::from_rgb(138, 198, 255),
-                        );
-                        if let Some(qv) = m.effective_qol_version() {
-                            pill_tag(
-                                ui,
-                                &format!("PR QoL v{}", qv),
-                                Color32::from_rgb(24, 58, 52),
-                                Color32::from_rgb(112, 224, 186),
-                            );
-                        }
-                        if m.runtime.files.contains_key(DLL_BF2_OPENAL) {
-                            pill_tag(
-                                ui,
-                                "OpenAL Soft v1.25.2",
-                                Color32::from_rgb(44, 34, 68),
-                                Color32::from_rgb(196, 166, 255),
-                            );
-                        }
-                        if !m.released_at.is_empty() {
-                            ui.label(
-                                RichText::new(&m.released_at)
-                                    .size(11.5)
-                                    .color(TEXT_DIM),
-                            );
+                        if ui.button("Open Releases").clicked() {
+                            let _ =
+                                open::that(github_releases_page_url(&self.prefs.github_repo));
                         }
                     });
-                    if !m.notes.is_empty() {
-                        ui.add_space(3.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&m.notes).size(11.5).color(TEXT_MUTED),
+                }
+                SourceKind::LocalDir => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("DLL Folder:").color(TEXT_SECONDARY));
+                        let w = (ui.available_width() - 92.0).max(160.0);
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.prefs.local_dir)
+                                    .desired_width(w)
+                                    .hint_text("Path to runtime/build containing the DLLs"),
                             )
-                            .wrap(),
+                            .changed()
+                        {
+                            self.prefs.save();
+                        }
+                        if ui
+                            .add(egui::Button::new("Browse...").min_size(Vec2::new(78.0, 24.0)))
+                            .clicked()
+                        {
+                            if let Some(dir) = rfd::FileDialog::new()
+                                .set_title("Select folder containing pr_opti.dll and d3d9.dll")
+                                .pick_folder()
+                            {
+                                self.prefs.local_dir = dir.to_string_lossy().into_owned();
+                                self.prefs.save();
+                                self.trigger_check_updates(false);
+                            }
+                        }
+                    });
+                }
+                SourceKind::LocalZip => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("ZIP Bundle:").color(TEXT_SECONDARY));
+                        let w = (ui.available_width() - 92.0).max(160.0);
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.prefs.local_zip)
+                                    .desired_width(w)
+                                    .hint_text("Path to pr-opti-runtime-vX.Y.Z.zip"),
+                            )
+                            .changed()
+                        {
+                            self.prefs.save();
+                        }
+                        if ui
+                            .add(egui::Button::new("Browse...").min_size(Vec2::new(78.0, 24.0)))
+                            .clicked()
+                        {
+                            if let Some(file) = rfd::FileDialog::new()
+                                .add_filter("ZIP bundle", &["zip"])
+                                .pick_file()
+                            {
+                                self.prefs.local_zip = file.to_string_lossy().into_owned();
+                                self.prefs.save();
+                                self.trigger_check_updates(false);
+                            }
+                        }
+                    });
+                }
+                SourceKind::CustomManifestUrl => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Manifest URL:").color(TEXT_SECONDARY));
+                        let w = (ui.available_width() - 8.0).max(160.0);
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.prefs.custom_manifest_url)
+                                    .desired_width(w)
+                                    .hint_text(
+                                        "https://.../manifest.json or file:///.../manifest.json",
+                                    ),
+                            )
+                            .changed()
+                        {
+                            self.prefs.save();
+                        }
+                    });
+                }
+            }
+
+            if matches!(
+                self.prefs.source_kind,
+                SourceKind::GitHub | SourceKind::CustomManifestUrl
+            ) {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    if ui
+                        .checkbox(
+                            &mut self.prefs.auto_check_on_startup,
+                            "Check for updates on launch",
+                        )
+                        .changed()
+                    {
+                        self.prefs.save();
+                    }
+                    let auto_mgr_enabled = self.prefs.auto_check_on_startup;
+                    if ui
+                        .add_enabled(
+                            auto_mgr_enabled,
+                            egui::Checkbox::new(
+                                &mut self.prefs.auto_update_manager_on_startup,
+                                "Auto-update Manager on launch",
+                            ),
+                        )
+                        .on_hover_text(
+                            "Automatically download, verify SHA-256, and relaunch when a newer PR Opti Manager is released.",
+                        )
+                        .changed()
+                    {
+                        self.prefs.save();
+                    }
+                });
+            }
+
+            if let Some(m) = &self.manifest {
+                ui.add_space(8.0);
+                subtle_divider(ui);
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Available:")
+                            .size(12.0)
+                            .family(semibold_family())
+                            .color(TEXT_SECONDARY),
+                    );
+                    pill_tag(
+                        ui,
+                        &format!("PR Opti v{}", m.version),
+                        Color32::from_rgb(28, 48, 72),
+                        Color32::from_rgb(138, 198, 255),
+                    );
+                    if let Some(qv) = m.effective_qol_version() {
+                        pill_tag(
+                            ui,
+                            &format!("PR QoL v{}", qv),
+                            Color32::from_rgb(24, 58, 52),
+                            Color32::from_rgb(112, 224, 186),
                         );
                     }
-                } else if let Some(err) = &self.manifest_error {
+                    if m.runtime.files.contains_key(DLL_BF2_OPENAL) {
+                        pill_tag(
+                            ui,
+                            "OpenAL Soft v1.25.2",
+                            Color32::from_rgb(44, 34, 68),
+                            Color32::from_rgb(196, 166, 255),
+                        );
+                    }
+                    if !m.released_at.is_empty() {
+                        ui.label(
+                            RichText::new(&m.released_at)
+                                .size(11.5)
+                                .color(TEXT_DIM),
+                        );
+                    }
+                });
+                if !m.notes.is_empty() {
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&m.notes).size(11.5).color(TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                }
+            } else if force_show_error {
+                if let Some(err) = &self.manifest_error {
                     ui.add_space(8.0);
                     callout_banner(
                         ui,
@@ -1513,8 +1765,8 @@ impl ManagerApp {
                         err,
                     );
                 }
-            },
-        );
+            }
+        });
 
         // 3. Activity log
         if !self.activity_log.is_empty() {
@@ -3395,10 +3647,10 @@ fn nav_tab_button(
     current: &mut Tab,
     target: Tab,
     label: &str,
-    dirty: bool,
+    badge_color: Option<Color32>,
 ) {
     let selected = *current == target;
-    let text = if dirty {
+    let text = if badge_color.is_some() {
         format!("{} •", label)
     } else {
         label.to_string()
@@ -3415,8 +3667,8 @@ fn nav_tab_button(
     };
     let text_color = if selected {
         Color32::WHITE
-    } else if dirty {
-        Color32::from_rgb(245, 200, 108)
+    } else if let Some(c) = badge_color {
+        c
     } else {
         TEXT_SECONDARY
     };
@@ -3592,7 +3844,7 @@ fn callout_banner(ui: &mut egui::Ui, bg: Color32, border: Color32, fg: Color32, 
 
 fn format_comp_status(
     h: &ComponentHealth,
-) -> (String, Color32, Color32, &'static str, bool) {
+) -> (String, Color32, Color32, &'static str, bool, bool) {
     match h {
         ComponentHealth::NotInstalled => (
             "Not installed".to_string(),
@@ -3600,6 +3852,7 @@ fn format_comp_status(
             TEXT_MUTED,
             "Install",
             false,
+            true,
         ),
         ComponentHealth::UpToDate { version } => (
             format!("v{} Up to date", version),
@@ -3607,6 +3860,7 @@ fn format_comp_status(
             ACCENT_GREEN,
             "Reinstall",
             true,
+            false,
         ),
         ComponentHealth::UpdateAvailable {
             installed,
@@ -3623,6 +3877,7 @@ fn format_comp_status(
                 Color32::from_rgb(138, 202, 255),
                 "Update",
                 true,
+                true,
             )
         }
         ComponentHealth::ModifiedExternally { version, details } => (
@@ -3631,12 +3886,14 @@ fn format_comp_status(
             Color32::from_rgb(246, 196, 94),
             "Repair",
             true,
+            true,
         ),
         ComponentHealth::Unmanaged { details } => (
             details.clone(),
             Color32::from_rgb(76, 54, 20),
             Color32::from_rgb(246, 196, 94),
             "Adopt",
+            true,
             true,
         ),
     }
@@ -3700,6 +3957,7 @@ fn component_row(
     status_fg: Color32,
     primary_label: &str,
     primary_fill: Color32,
+    primary_emphasized: bool,
     primary_enabled: bool,
     secondary_label: &str,
     secondary_enabled: bool,
@@ -3746,11 +4004,24 @@ fn component_row(
                     if ui.add_enabled(secondary_enabled, sec_btn).clicked() {
                         *out_secondary = true;
                     }
-                    let pri_btn = egui::Button::new(
-                        RichText::new(primary_label).family(semibold_family()).color(Color32::WHITE),
-                    )
-                    .fill(primary_fill)
-                    .min_size(Vec2::new(88.0, 28.0));
+                    let pri_btn = if primary_emphasized && primary_enabled {
+                        egui::Button::new(
+                            RichText::new(primary_label)
+                                .family(semibold_family())
+                                .color(Color32::WHITE),
+                        )
+                        .fill(primary_fill)
+                        .min_size(Vec2::new(88.0, 28.0))
+                    } else {
+                        egui::Button::new(
+                            RichText::new(primary_label).color(if primary_enabled {
+                                TEXT_SECONDARY
+                            } else {
+                                TEXT_DIM
+                            }),
+                        )
+                        .min_size(Vec2::new(88.0, 28.0))
+                    };
                     if ui.add_enabled(primary_enabled, pri_btn).clicked() {
                         *out_primary = true;
                     }

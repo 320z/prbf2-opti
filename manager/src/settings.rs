@@ -12,8 +12,16 @@ pub enum SourceKind {
     LocalZip,
 }
 
+const CURRENT_PREFS_VERSION: u32 = 2;
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppPreferences {
+    #[serde(default)]
+    pub prefs_version: u32,
     pub game_dir: String,
     pub source_kind: SourceKind,
     pub github_repo: String,
@@ -22,7 +30,10 @@ pub struct AppPreferences {
     pub local_zip: String,
     pub wine_prefix: String,
     pub allow_unverified_game: bool,
+    #[serde(default = "default_true")]
     pub auto_check_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub auto_update_manager_on_startup: bool,
 }
 
 impl Default for AppPreferences {
@@ -49,6 +60,7 @@ impl Default for AppPreferences {
         };
 
         Self {
+            prefs_version: CURRENT_PREFS_VERSION,
             game_dir: String::new(),
             source_kind,
             github_repo,
@@ -59,7 +71,8 @@ impl Default for AppPreferences {
             local_zip: String::new(),
             wine_prefix: String::new(),
             allow_unverified_game: false,
-            auto_check_on_startup: false,
+            auto_check_on_startup: true,
+            auto_update_manager_on_startup: true,
         }
     }
 }
@@ -90,6 +103,24 @@ fn prefs_path() -> Option<PathBuf> {
 }
 
 impl AppPreferences {
+    pub fn from_json_str(text: &str) -> (Self, bool) {
+        let mut prefs: Self = match serde_json::from_str(text) {
+            Ok(p) => p,
+            Err(_) => return (Self::default(), false),
+        };
+        let mut migrated = false;
+        if prefs.prefs_version < CURRENT_PREFS_VERSION {
+            // v0.2.6 enabled startup update checks and manager auto-update by default.
+            // Migrate legacy v0/v1 prefs once so existing installs pick up the new defaults;
+            // any subsequent opt-out stays persisted under prefs_version == 2.
+            prefs.auto_check_on_startup = true;
+            prefs.auto_update_manager_on_startup = true;
+            prefs.prefs_version = CURRENT_PREFS_VERSION;
+            migrated = true;
+        }
+        (prefs, migrated)
+    }
+
     pub fn load() -> Self {
         let Some(p) = prefs_path() else {
             return Self::default();
@@ -97,7 +128,11 @@ impl AppPreferences {
         let Ok(text) = fs::read_to_string(p) else {
             return Self::default();
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        let (prefs, migrated) = Self::from_json_str(&text);
+        if migrated {
+            prefs.save();
+        }
+        prefs
     }
 
     pub fn save(&self) {
@@ -110,5 +145,48 @@ impl AppPreferences {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = fs::write(p, json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_prefs_to_enable_startup_checks_and_preserves_v2_opt_out() {
+        let legacy = r#"{
+            "game_dir": "C:\\PRBF2",
+            "source_kind": "GitHub",
+            "github_repo": "eonflux7/prbf2-opti",
+            "custom_manifest_url": "",
+            "local_dir": "",
+            "local_zip": "",
+            "wine_prefix": "",
+            "allow_unverified_game": false,
+            "auto_check_on_startup": false
+        }"#;
+        let (migrated, did_migrate) = AppPreferences::from_json_str(legacy);
+        assert!(did_migrate);
+        assert_eq!(migrated.prefs_version, CURRENT_PREFS_VERSION);
+        assert!(migrated.auto_check_on_startup);
+        assert!(migrated.auto_update_manager_on_startup);
+
+        let v2_opt_out = r#"{
+            "prefs_version": 2,
+            "game_dir": "C:\\PRBF2",
+            "source_kind": "GitHub",
+            "github_repo": "eonflux7/prbf2-opti",
+            "custom_manifest_url": "",
+            "local_dir": "",
+            "local_zip": "",
+            "wine_prefix": "",
+            "allow_unverified_game": false,
+            "auto_check_on_startup": false,
+            "auto_update_manager_on_startup": false
+        }"#;
+        let (v2, did_migrate_v2) = AppPreferences::from_json_str(v2_opt_out);
+        assert!(!did_migrate_v2);
+        assert!(!v2.auto_check_on_startup);
+        assert!(!v2.auto_update_manager_on_startup);
     }
 }
