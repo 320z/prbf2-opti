@@ -416,13 +416,17 @@
       color: #eff4ee;
     }
 
-    .wine-note {
-      margin-top: 9px;
+    .tip-note {
+      margin-top: 8px;
       padding: 6px 9px;
       background: #121613;
       border: 1px solid #2d352e;
       font-size: 11px;
       color: #9da89e;
+    }
+
+    .tip-note strong {
+      color: #dce3db;
     }
 
     /* Footer */
@@ -509,7 +513,13 @@
             <li>Point it to your Project Reality folder containing <code>PRBF2.exe</code>.</li>
             <li>Click <strong>Install</strong> (stock files are backed up automatically and restored on uninstall).</li>
           </ol>
-          <div class="wine-note">
+          <div class="tip-note">
+            <strong>Windows SmartScreen / Security:</strong>
+            Binaries are open-source and unsigned (built in GitHub Actions with published <code>SHA256SUMS.txt</code>).
+            If SmartScreen prompts, click <strong>More info &rarr; Run anyway</strong>. If Windows Security quarantines a DLL,
+            check <strong>Protection history</strong> and add an exclusion for your PR:BF2 folder.
+          </div>
+          <div class="tip-note">
             <strong>Linux / Wine / Proton:</strong>
             Set <code>WINEDLLOVERRIDES="d3d9=n,b" %command%</code> or apply it from the Manager's Wine helper.
           </div>
