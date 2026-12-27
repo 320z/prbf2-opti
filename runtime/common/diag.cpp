@@ -132,20 +132,20 @@ std::string basenameOf(const std::string& p) {
     return (pos == std::string::npos) ? p : p.substr(pos + 1);
 }
 
-bool ensureDirRecursive(const std::string& dir) {
+bool ensureDirRecursiveW(const std::wstring& dir) {
     if (dir.empty()) return false;
-    DWORD attrs = GetFileAttributesA(dir.c_str());
+    DWORD attrs = GetFileAttributesW(dir.c_str());
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
         return true;
     }
-    size_t slash = dir.find_last_of("\\/");
-    if (slash != std::string::npos && slash > 0) {
-        std::string parent = dir.substr(0, slash);
-        if (!(parent.size() == 2 && parent[1] == ':')) {
-            ensureDirRecursive(parent);
+    size_t slash = dir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && slash > 0) {
+        std::wstring parent = dir.substr(0, slash);
+        if (!(parent.size() == 2 && parent[1] == L':')) {
+            ensureDirRecursiveW(parent);
         }
     }
-    if (CreateDirectoryA(dir.c_str(), nullptr)) return true;
+    if (CreateDirectoryW(dir.c_str(), nullptr)) return true;
     DWORD err = GetLastError();
     return err == ERROR_ALREADY_EXISTS;
 }
@@ -161,16 +161,19 @@ std::string makePrevLogPath(const std::string& path) {
 
 bool tryInitLogFileInDir(const std::string& dir, const char* fileName, bool rotate, std::string& outPath) {
     if (dir.empty()) return false;
-    if (!ensureDirRecursive(dir)) return false;
+    std::wstring wDir = utf8ToWide(dir.c_str());
+    if (!ensureDirRecursiveW(wDir)) return false;
     std::string candidate = dir + "\\" + fileName;
+    std::wstring wCandidate = utf8ToWide(candidate.c_str());
     if (rotate) {
-        DWORD attrs = GetFileAttributesA(candidate.c_str());
+        DWORD attrs = GetFileAttributesW(wCandidate.c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
             std::string prev = makePrevLogPath(candidate);
-            MoveFileExA(candidate.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING);
+            std::wstring wPrev = utf8ToWide(prev.c_str());
+            MoveFileExW(wCandidate.c_str(), wPrev.c_str(), MOVEFILE_REPLACE_EXISTING);
         }
     }
-    std::FILE* fp = std::fopen(candidate.c_str(), rotate ? "wb" : "ab");
+    std::FILE* fp = _wfopen(wCandidate.c_str(), rotate ? L"wb" : L"ab");
     if (!fp) return false;
     std::fclose(fp);
     outPath = candidate;
@@ -214,7 +217,8 @@ struct CrashConfig {
     char component[32]{};
     char version[32]{};
     char gitSha[32]{};
-    char logDir[MAX_PATH]{};
+    char logDirUtf8[MAX_PATH * 2]{};
+    wchar_t logDirW[MAX_PATH * 2]{};
     LogSink* sink = nullptr;
     bool writeMinidump = true;
     LPTOP_LEVEL_EXCEPTION_FILTER prevFilter = nullptr;
@@ -223,6 +227,37 @@ struct CrashConfig {
 };
 
 CrashConfig g_crash{};
+HANDLE g_crashRotateEvent = nullptr;
+HANDLE g_crashWrittenEvent = nullptr;
+
+// Static crash formatting buffer (used strictly inside unhandledExceptionFilter after atomic CAS)
+// so we avoid CRT fopen/malloc and keep stack usage minimal even on EXCEPTION_STACK_OVERFLOW.
+char g_crashReportBuf[32768]{};
+size_t g_crashReportLen = 0;
+
+void crashAppendFmt(const char* fmt, ...) noexcept {
+    if (g_crashReportLen + 1 >= sizeof(g_crashReportBuf)) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = std::vsnprintf(g_crashReportBuf + g_crashReportLen,
+                           sizeof(g_crashReportBuf) - g_crashReportLen, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        const size_t avail = sizeof(g_crashReportBuf) - 1 - g_crashReportLen;
+        g_crashReportLen += std::min(static_cast<size_t>(n), avail);
+    }
+}
+
+uint32_t readPeTimestampNoAlloc(HMODULE mod) noexcept {
+    if (!mod) return 0;
+    const auto* basePtr = reinterpret_cast<const uint8_t*>(mod);
+    if (!isMemReadable(basePtr, sizeof(IMAGE_DOS_HEADER))) return 0;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(basePtr);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew >= 0x10000) return 0;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(basePtr + dos->e_lfanew);
+    if (!isMemReadable(nt, sizeof(IMAGE_NT_HEADERS32)) || nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    return nt->FileHeader.TimeDateStamp;
+}
 
 const char* exceptionCodeName(DWORD code) noexcept {
     switch (code) {
@@ -244,18 +279,22 @@ const char* exceptionCodeName(DWORD code) noexcept {
 
 void formatAddrModule(uintptr_t addr, char* out, size_t outSize) noexcept {
     HMODULE mod = nullptr;
-    if (GetModuleHandleExA(
+    if (GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCSTR>(addr), &mod) && mod) {
-        char modPath[MAX_PATH] = {};
-        DWORD n = GetModuleFileNameA(mod, modPath, MAX_PATH);
-        const char* baseName = "<unknown>";
+            reinterpret_cast<LPCWSTR>(addr), &mod) && mod) {
+        wchar_t modPathW[MAX_PATH] = {};
+        DWORD n = GetModuleFileNameW(mod, modPathW, MAX_PATH);
+        char baseUtf8[260] = "<unknown>";
         if (n > 0 && n < MAX_PATH) {
-            const char* slash = std::strrchr(modPath, '\\');
-            baseName = slash ? (slash + 1) : modPath;
+            const wchar_t* slash = std::wcsrchr(modPathW, L'\\');
+            const wchar_t* baseW = slash ? (slash + 1) : modPathW;
+            int cvt = WideCharToMultiByte(CP_UTF8, 0, baseW, -1, baseUtf8, sizeof(baseUtf8), nullptr, nullptr);
+            if (cvt <= 0) {
+                std::snprintf(baseUtf8, sizeof(baseUtf8), "<unknown>");
+            }
         }
         uintptr_t rva = addr - reinterpret_cast<uintptr_t>(mod);
-        std::snprintf(out, outSize, "%s+0x%08lX", baseName, static_cast<unsigned long>(rva));
+        std::snprintf(out, outSize, "%s+0x%08lX", baseUtf8, static_cast<unsigned long>(rva));
     } else {
         std::snprintf(out, outSize, "<unmapped>");
     }
@@ -276,14 +315,14 @@ struct MiniDumpExceptionInfo {
     BOOL clientPointers;
 };
 
-bool tryWriteMinidump(const char* dmpPath, EXCEPTION_POINTERS* ep) noexcept {
-    HMODULE dbghelp = LoadLibraryA("dbghelp.dll");
+bool tryWriteMinidump(const wchar_t* dmpPathW, EXCEPTION_POINTERS* ep) noexcept {
+    HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll");
     if (!dbghelp) return false;
     auto pWriteDump = reinterpret_cast<FnMiniDumpWriteDump>(
         reinterpret_cast<void*>(GetProcAddress(dbghelp, "MiniDumpWriteDump")));
     if (!pWriteDump) return false;
 
-    HANDLE hFile = CreateFileA(dmpPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+    HANDLE hFile = CreateFileW(dmpPathW, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) return false;
 
@@ -306,6 +345,21 @@ bool tryWriteMinidump(const char* dmpPath, EXCEPTION_POINTERS* ep) noexcept {
     return ok != FALSE;
 }
 
+void writeCrashFileW(const wchar_t* pathW, const char* data, size_t len) noexcept {
+    HANDLE h = CreateFileW(pathW, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    size_t done = 0;
+    while (done < len) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, 65536u));
+        DWORD written = 0;
+        if (!WriteFile(h, data + done, chunk, &written, nullptr) || written == 0) break;
+        done += written;
+    }
+    FlushFileBuffers(h);
+    CloseHandle(h);
+}
+
 PR_HOOK_ALIGN LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
     if (!g_crash.handled.exchange(true, std::memory_order_acq_rel)) {
         // Cross-DLL dedup so if both pr_opti.dll and pr_qol.dll are loaded, only one writes the report.
@@ -313,9 +367,10 @@ PR_HOOK_ALIGN LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
         std::snprintf(evName, sizeof(evName), "Local\\PROptiCrashWritten_%lu",
                       static_cast<unsigned long>(GetCurrentProcessId()));
         HANDLE hEv = CreateEventA(nullptr, TRUE, FALSE, evName);
+        g_crashWrittenEvent = hEv;
         bool alreadyWritten = (hEv != nullptr && GetLastError() == ERROR_ALREADY_EXISTS);
 
-        if (!alreadyWritten && ep && ep->ExceptionRecord && g_crash.logDir[0] != '\0') {
+        if (!alreadyWritten && ep && ep->ExceptionRecord && g_crash.logDirW[0] != L'\0') {
             SYSTEMTIME st{};
             GetLocalTime(&st);
 
@@ -326,132 +381,143 @@ PR_HOOK_ALIGN LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
 
             const DWORD uptimeMs = g_startTickMs ? (GetTickCount() - g_startTickMs) : 0;
 
-            char crashLogPath[MAX_PATH] = {};
-            std::snprintf(crashLogPath, sizeof(crashLogPath), "%s\\pr_opti_crash.log", g_crash.logDir);
+            static wchar_t crashLogPathW[MAX_PATH * 2 + 32]{};
+            static char crashLogPathUtf8[MAX_PATH * 2 + 32]{};
+            std::swprintf(crashLogPathW, sizeof(crashLogPathW) / sizeof(crashLogPathW[0]),
+                          L"%ls\\pr_opti_crash.log", g_crash.logDirW);
+            std::snprintf(crashLogPathUtf8, sizeof(crashLogPathUtf8),
+                          "%s\\pr_opti_crash.log", g_crash.logDirUtf8);
 
-            std::FILE* fp = std::fopen(crashLogPath, "wb");
-            if (fp) {
-                std::fprintf(fp, "=== PR Opti / PR QoL Crash Report ===\n");
-                std::fprintf(fp, "Timestamp:  %04u-%02u-%02u %02u:%02u:%02u.%03u\n",
-                             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-                std::fprintf(fp, "Handler:    %s v%s (git=%s)\n",
-                             g_crash.component, g_crash.version, g_crash.gitSha);
-                std::fprintf(fp, "Process:    PID=%lu TID=%lu uptime=%.1fs levelResets=%u deviceResets=%u\n",
-                             static_cast<unsigned long>(GetCurrentProcessId()),
-                             static_cast<unsigned long>(GetCurrentThreadId()),
-                             static_cast<double>(uptimeMs) / 1000.0,
-                             static_cast<unsigned>(g_levelResets.load(std::memory_order_relaxed)),
-                             static_cast<unsigned>(g_deviceResets.load(std::memory_order_relaxed)));
-                std::fprintf(fp, "Exception:  0x%08lX (%s) at 0x%08lX [%s]\n",
-                             static_cast<unsigned long>(code),
-                             exceptionCodeName(code),
-                             static_cast<unsigned long>(addr),
-                             faultSym);
-                if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
-                    const ULONG_PTR op = ep->ExceptionRecord->ExceptionInformation[0];
-                    const ULONG_PTR target = ep->ExceptionRecord->ExceptionInformation[1];
-                    const char* opStr = (op == 0) ? "READ" : (op == 1) ? "WRITE" : (op == 8) ? "DEP_EXEC" : "OTHER";
-                    std::fprintf(fp, "AV Detail:  %s address 0x%08lX\n",
-                                 opStr, static_cast<unsigned long>(target));
+            g_crashReportLen = 0;
+            crashAppendFmt("=== PR Opti / PR QoL Crash Report ===\n");
+            crashAppendFmt("Timestamp:  %04u-%02u-%02u %02u:%02u:%02u.%03u\n",
+                           st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+            crashAppendFmt("Handler:    %s v%s (git=%s)\n",
+                           g_crash.component, g_crash.version, g_crash.gitSha);
+            crashAppendFmt("Process:    PID=%lu TID=%lu uptime=%.1fs levelResets=%u deviceResets=%u\n",
+                           static_cast<unsigned long>(GetCurrentProcessId()),
+                           static_cast<unsigned long>(GetCurrentThreadId()),
+                           static_cast<double>(uptimeMs) / 1000.0,
+                           static_cast<unsigned>(g_levelResets.load(std::memory_order_relaxed)),
+                           static_cast<unsigned>(g_deviceResets.load(std::memory_order_relaxed)));
+            crashAppendFmt("Exception:  0x%08lX (%s) at 0x%08lX [%s]\n",
+                           static_cast<unsigned long>(code),
+                           exceptionCodeName(code),
+                           static_cast<unsigned long>(addr),
+                           faultSym);
+            if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
+                const ULONG_PTR op = ep->ExceptionRecord->ExceptionInformation[0];
+                const ULONG_PTR target = ep->ExceptionRecord->ExceptionInformation[1];
+                const char* opStr = (op == 0) ? "READ" : (op == 1) ? "WRITE" : (op == 8) ? "DEP_EXEC" : "OTHER";
+                crashAppendFmt("AV Detail:  %s address 0x%08lX\n",
+                               opStr, static_cast<unsigned long>(target));
+            }
+
+            if (ep->ContextRecord) {
+                const CONTEXT* c = ep->ContextRecord;
+                crashAppendFmt("\nRegisters (x86):\n");
+                crashAppendFmt("  EIP=0x%08lX  ESP=0x%08lX  EBP=0x%08lX  EFLAGS=0x%08lX\n",
+                               static_cast<unsigned long>(c->Eip),
+                               static_cast<unsigned long>(c->Esp),
+                               static_cast<unsigned long>(c->Ebp),
+                               static_cast<unsigned long>(c->EFlags));
+                crashAppendFmt("  EAX=0x%08lX  EBX=0x%08lX  ECX=0x%08lX  EDX=0x%08lX\n",
+                               static_cast<unsigned long>(c->Eax),
+                               static_cast<unsigned long>(c->Ebx),
+                               static_cast<unsigned long>(c->Ecx),
+                               static_cast<unsigned long>(c->Edx));
+                crashAppendFmt("  ESI=0x%08lX  EDI=0x%08lX\n",
+                               static_cast<unsigned long>(c->Esi),
+                               static_cast<unsigned long>(c->Edi));
+
+                // Frame-pointer walk (safe via VirtualQuery)
+                crashAppendFmt("\nCall Stack (EBP walk):\n");
+                crashAppendFmt("  #00 0x%08lX  %s\n", static_cast<unsigned long>(c->Eip), faultSym);
+                uintptr_t ebp = static_cast<uintptr_t>(c->Ebp);
+                for (int frame = 1; frame < 24 && ebp != 0 && (ebp & 3u) == 0; ++frame) {
+                    if (!isMemReadable(reinterpret_cast<const void*>(ebp), 8)) break;
+                    const uintptr_t nextEbp = *reinterpret_cast<const uintptr_t*>(ebp);
+                    const uintptr_t retAddr = *reinterpret_cast<const uintptr_t*>(ebp + 4);
+                    if (retAddr < 0x10000u) break;
+                    char sym[160] = {};
+                    formatAddrModule(retAddr, sym, sizeof(sym));
+                    crashAppendFmt("  #%02d 0x%08lX  %s\n", frame, static_cast<unsigned long>(retAddr), sym);
+                    if (nextEbp <= ebp) break;
+                    ebp = nextEbp;
                 }
 
-                if (ep->ContextRecord) {
-                    const CONTEXT* c = ep->ContextRecord;
-                    std::fprintf(fp, "\nRegisters (x86):\n");
-                    std::fprintf(fp, "  EIP=0x%08lX  ESP=0x%08lX  EBP=0x%08lX  EFLAGS=0x%08lX\n",
-                                 static_cast<unsigned long>(c->Eip),
-                                 static_cast<unsigned long>(c->Esp),
-                                 static_cast<unsigned long>(c->Ebp),
-                                 static_cast<unsigned long>(c->EFlags));
-                    std::fprintf(fp, "  EAX=0x%08lX  EBX=0x%08lX  ECX=0x%08lX  EDX=0x%08lX\n",
-                                 static_cast<unsigned long>(c->Eax),
-                                 static_cast<unsigned long>(c->Ebx),
-                                 static_cast<unsigned long>(c->Ecx),
-                                 static_cast<unsigned long>(c->Edx));
-                    std::fprintf(fp, "  ESI=0x%08lX  EDI=0x%08lX\n",
-                                 static_cast<unsigned long>(c->Esi),
-                                 static_cast<unsigned long>(c->Edi));
-
-                    // Frame-pointer walk (safe via VirtualQuery)
-                    std::fprintf(fp, "\nCall Stack (EBP walk):\n");
-                    std::fprintf(fp, "  #00 0x%08lX  %s\n", static_cast<unsigned long>(c->Eip), faultSym);
-                    uintptr_t ebp = static_cast<uintptr_t>(c->Ebp);
-                    for (int frame = 1; frame < 24 && ebp != 0 && (ebp & 3u) == 0; ++frame) {
-                        if (!isMemReadable(reinterpret_cast<const void*>(ebp), 8)) break;
-                        const uintptr_t nextEbp = *reinterpret_cast<const uintptr_t*>(ebp);
-                        const uintptr_t retAddr = *reinterpret_cast<const uintptr_t*>(ebp + 4);
-                        if (retAddr < 0x10000u) break;
+                // Raw stack scan for return-address hints (helps when FPO/O2 omits frame pointers)
+                crashAppendFmt("\nStack Code Pointers (ESP scan):\n");
+                uintptr_t esp = static_cast<uintptr_t>(c->Esp) & ~static_cast<uintptr_t>(3u);
+                int shown = 0;
+                for (int i = 0; i < 64 && shown < 16; ++i) {
+                    const uintptr_t slot = esp + static_cast<uintptr_t>(i) * 4u;
+                    if (!isMemReadable(reinterpret_cast<const void*>(slot), 4)) break;
+                    const uintptr_t val = *reinterpret_cast<const uintptr_t*>(slot);
+                    if (val < 0x10000u) continue;
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    if (VirtualQuery(reinterpret_cast<const void*>(val), &mbi, sizeof(mbi)) == 0) continue;
+                    const DWORD execMask = PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+                    if (mbi.State == MEM_COMMIT && (mbi.Protect & execMask) != 0) {
                         char sym[160] = {};
-                        formatAddrModule(retAddr, sym, sizeof(sym));
-                        std::fprintf(fp, "  #%02d 0x%08lX  %s\n", frame, static_cast<unsigned long>(retAddr), sym);
-                        if (nextEbp <= ebp) break;
-                        ebp = nextEbp;
+                        formatAddrModule(val, sym, sizeof(sym));
+                        crashAppendFmt("  [ESP+0x%02X] 0x%08lX  %s\n",
+                                       i * 4, static_cast<unsigned long>(val), sym);
+                        ++shown;
                     }
+                }
+            }
 
-                    // Raw stack scan for return-address hints (helps when FPO/O2 omits frame pointers)
-                    std::fprintf(fp, "\nStack Code Pointers (ESP scan):\n");
-                    uintptr_t esp = static_cast<uintptr_t>(c->Esp) & ~static_cast<uintptr_t>(3u);
-                    int shown = 0;
-                    for (int i = 0; i < 64 && shown < 16; ++i) {
-                        const uintptr_t slot = esp + static_cast<uintptr_t>(i) * 4u;
-                        if (!isMemReadable(reinterpret_cast<const void*>(slot), 4)) break;
-                        const uintptr_t val = *reinterpret_cast<const uintptr_t*>(slot);
-                        if (val < 0x10000u) continue;
-                        MEMORY_BASIC_INFORMATION mbi{};
-                        if (VirtualQuery(reinterpret_cast<const void*>(val), &mbi, sizeof(mbi)) == 0) continue;
-                        const DWORD execMask = PAGE_EXECUTE | PAGE_EXECUTE_READ |
-                                               PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-                        if (mbi.State == MEM_COMMIT && (mbi.Protect & execMask) != 0) {
-                            char sym[160] = {};
-                            formatAddrModule(val, sym, sizeof(sym));
-                            std::fprintf(fp, "  [ESP+0x%02X] 0x%08lX  %s\n",
-                                         i * 4, static_cast<unsigned long>(val), sym);
-                            ++shown;
+            // Loaded module map (critical for resolving any address to RVA)
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+            if (snap != INVALID_HANDLE_VALUE) {
+                crashAppendFmt("\nLoaded Modules:\n");
+                static MODULEENTRY32W me{};
+                me.dwSize = sizeof(me);
+                if (Module32FirstW(snap, &me)) {
+                    do {
+                        char modUtf8[260] = {};
+                        if (WideCharToMultiByte(CP_UTF8, 0, me.szModule, -1, modUtf8, sizeof(modUtf8), nullptr, nullptr) <= 0) {
+                            std::snprintf(modUtf8, sizeof(modUtf8), "<unknown>");
                         }
-                    }
+                        const uint32_t ts = readPeTimestampNoAlloc(me.hModule);
+                        crashAppendFmt("  0x%08lX - 0x%08lX  ts=0x%08lX  %s\n",
+                                       static_cast<unsigned long>(reinterpret_cast<uintptr_t>(me.modBaseAddr)),
+                                       static_cast<unsigned long>(reinterpret_cast<uintptr_t>(me.modBaseAddr) + me.modBaseSize),
+                                       static_cast<unsigned long>(ts),
+                                       modUtf8);
+                    } while (Module32NextW(snap, &me));
                 }
+                CloseHandle(snap);
+            }
 
-                // Loaded module map (critical for resolving any address to RVA)
-                HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-                if (snap != INVALID_HANDLE_VALUE) {
-                    std::fprintf(fp, "\nLoaded Modules:\n");
-                    MODULEENTRY32 me{};
-                    me.dwSize = sizeof(me);
-                    if (Module32First(snap, &me)) {
-                        do {
-                            auto fpMod = inspectModule(me.hModule, false);
-                            std::fprintf(fp, "  0x%08lX - 0x%08lX  ts=0x%08lX  %s\n",
-                                         static_cast<unsigned long>(reinterpret_cast<uintptr_t>(me.modBaseAddr)),
-                                         static_cast<unsigned long>(reinterpret_cast<uintptr_t>(me.modBaseAddr) + me.modBaseSize),
-                                         static_cast<unsigned long>(fpMod.timeDateStamp),
-                                         me.szModule);
-                        } while (Module32Next(snap, &me));
-                    }
-                    CloseHandle(snap);
-                }
+            bool dmpOk = false;
+            static wchar_t dmpPathW[MAX_PATH * 2 + 32]{};
+            static char dmpPathUtf8[MAX_PATH * 2 + 32]{};
+            if (g_crash.writeMinidump) {
+                std::swprintf(dmpPathW, sizeof(dmpPathW) / sizeof(dmpPathW[0]),
+                              L"%ls\\pr_opti_crash.dmp", g_crash.logDirW);
+                std::snprintf(dmpPathUtf8, sizeof(dmpPathUtf8),
+                              "%s\\pr_opti_crash.dmp", g_crash.logDirUtf8);
+                dmpOk = tryWriteMinidump(dmpPathW, ep);
+                crashAppendFmt("\nMinidump:   %s (%s)\n", dmpOk ? dmpPathUtf8 : "failed/unavailable",
+                               dmpOk ? "ok" : "skipped");
+            }
 
-                bool dmpOk = false;
-                char dmpPath[MAX_PATH] = {};
-                if (g_crash.writeMinidump) {
-                    std::snprintf(dmpPath, sizeof(dmpPath), "%s\\pr_opti_crash.dmp", g_crash.logDir);
-                    dmpOk = tryWriteMinidump(dmpPath, ep);
-                    std::fprintf(fp, "\nMinidump:   %s (%s)\n", dmpOk ? dmpPath : "failed/unavailable",
-                                 dmpOk ? "ok" : "skipped");
-                }
-                std::fclose(fp);
+            writeCrashFileW(crashLogPathW, g_crashReportBuf, g_crashReportLen);
 
-                if (g_crash.sink) {
-                    g_crash.sink->writeForce(
-                        "FATAL CRASH: code=0x%08lX (%s) at 0x%08lX [%s] tid=%lu uptime=%.1fs -> wrote %s (dmp=%d)",
-                        static_cast<unsigned long>(code),
-                        exceptionCodeName(code),
-                        static_cast<unsigned long>(addr),
-                        faultSym,
-                        static_cast<unsigned long>(GetCurrentThreadId()),
-                        static_cast<double>(uptimeMs) / 1000.0,
-                        crashLogPath,
-                        dmpOk ? 1 : 0);
-                }
+            if (g_crash.sink) {
+                g_crash.sink->writeForceNoBlock(
+                    "FATAL CRASH: code=0x%08lX (%s) at 0x%08lX [%s] tid=%lu uptime=%.1fs -> wrote %s (dmp=%d)",
+                    static_cast<unsigned long>(code),
+                    exceptionCodeName(code),
+                    static_cast<unsigned long>(addr),
+                    faultSym,
+                    static_cast<unsigned long>(GetCurrentThreadId()),
+                    static_cast<double>(uptimeMs) / 1000.0,
+                    crashLogPathUtf8,
+                    dmpOk ? 1 : 0);
             }
         }
     }
@@ -462,7 +528,109 @@ PR_HOOK_ALIGN LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+void rotatePriorCrashArtifactsOnce(const wchar_t* logDirW) {
+    if (!logDirW || logDirW[0] == L'\0') return;
+    if (!getEnvUtf8(L"PRBENCH_OUT_DIR").empty()) return;
+
+    char evName[64];
+    std::snprintf(evName, sizeof(evName), "Local\\PROptiCrashRotated_%lu",
+                  static_cast<unsigned long>(GetCurrentProcessId()));
+    HANDLE hEv = CreateEventA(nullptr, TRUE, FALSE, evName);
+    if (hEv && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(hEv);
+        return;
+    }
+    // Keep handle open for process lifetime so sibling DLL sees ERROR_ALREADY_EXISTS.
+    g_crashRotateEvent = hEv;
+
+    const std::wstring base(logDirW);
+    const std::wstring curLog = base + L"\\pr_opti_crash.log";
+    const std::wstring prevLog = base + L"\\pr_opti_crash.prev.log";
+    const std::wstring curDmp = base + L"\\pr_opti_crash.dmp";
+    const std::wstring prevDmp = base + L"\\pr_opti_crash.prev.dmp";
+
+    DWORD logAttrs = GetFileAttributesW(curLog.c_str());
+    const bool hasCurLog = (logAttrs != INVALID_FILE_ATTRIBUTES && (logAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
+    DWORD dmpAttrs = GetFileAttributesW(curDmp.c_str());
+    const bool hasCurDmp = (dmpAttrs != INVALID_FILE_ATTRIBUTES && (dmpAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
+
+    if (hasCurLog || hasCurDmp) {
+        if (hasCurLog) {
+            MoveFileExW(curLog.c_str(), prevLog.c_str(), MOVEFILE_REPLACE_EXISTING);
+        } else {
+            DeleteFileW(prevLog.c_str());
+        }
+        if (hasCurDmp) {
+            MoveFileExW(curDmp.c_str(), prevDmp.c_str(), MOVEFILE_REPLACE_EXISTING);
+        } else {
+            DeleteFileW(prevDmp.c_str());
+        }
+    } else {
+        // Previous session did not crash: clear 1-session-old crash artifacts so stale crashes don't linger forever.
+        DeleteFileW(prevLog.c_str());
+        DeleteFileW(prevDmp.c_str());
+    }
+}
+
 } // namespace
+
+// ---------------------------------------------------------------------------
+// UTF-8 <-> UTF-16 Win32 Path Helpers
+// ---------------------------------------------------------------------------
+std::wstring utf8ToWide(const char* utf8) {
+    if (!utf8 || !utf8[0]) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, nullptr, 0);
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (needed <= 0) {
+        cp = CP_ACP;
+        flags = 0;
+        needed = MultiByteToWideChar(cp, flags, utf8, -1, nullptr, 0);
+        if (needed <= 0) return {};
+    }
+    std::wstring out(static_cast<size_t>(needed - 1), L'\0');
+    MultiByteToWideChar(cp, flags, utf8, -1, out.data(), needed);
+    return out;
+}
+
+std::string wideToUtf8(const wchar_t* wide, size_t len) {
+    if (!wide || !wide[0]) return {};
+    const int srcLen = (len == static_cast<size_t>(-1)) ? -1 : static_cast<int>(len);
+    int needed = WideCharToMultiByte(CP_UTF8, 0, wide, srcLen, nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    const size_t outLen = (srcLen == -1) ? static_cast<size_t>(needed - 1) : static_cast<size_t>(needed);
+    std::string out(outLen, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide, srcLen, out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::string getModuleDirUtf8(HMODULE mod) {
+    wchar_t buf[MAX_PATH * 2] = {};
+    DWORD n = GetModuleFileNameW(mod, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+    if (n == 0 || n >= sizeof(buf) / sizeof(buf[0])) return ".";
+    wchar_t* slash = std::wcsrchr(buf, L'\\');
+    if (slash) *slash = L'\0';
+    std::string dir = wideToUtf8(buf);
+    return dir.empty() ? "." : dir;
+}
+
+std::string getEnvUtf8(const wchar_t* name) {
+    if (!name || !name[0]) return {};
+    DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed == 0) return {};
+    std::wstring wbuf(needed, L'\0');
+    DWORD got = GetEnvironmentVariableW(name, wbuf.data(), needed);
+    if (got == 0 || got >= needed) return {};
+    wbuf.resize(got);
+    return wideToUtf8(wbuf.c_str(), wbuf.size());
+}
+
+std::FILE* fopenUtf8(const char* utf8Path, const wchar_t* mode) {
+    if (!utf8Path || !utf8Path[0] || !mode) return nullptr;
+    std::wstring wPath = utf8ToWide(utf8Path);
+    if (wPath.empty()) return nullptr;
+    return _wfopen(wPath.c_str(), mode);
+}
 
 // ---------------------------------------------------------------------------
 // LogSink
@@ -472,8 +640,8 @@ void LogSink::init(const char* preferredDir, const char* fileName, const char* t
     enabled = enableLog;
     fallbackUsed = false;
 
-    const char* benchOut = std::getenv("PRBENCH_OUT_DIR");
-    if (benchOut && benchOut[0] != '\0') {
+    std::string benchOut = getEnvUtf8(L"PRBENCH_OUT_DIR");
+    if (!benchOut.empty()) {
         dir = benchOut;
         path = dir + "\\" + fileName;
         return;
@@ -486,9 +654,9 @@ void LogSink::init(const char* preferredDir, const char* fileName, const char* t
     }
 
     // Fallback when PR:BF2 is inside a UAC-protected folder like C:\Program Files (x86)\...
-    const char* localAppData = std::getenv("LOCALAPPDATA");
-    if (localAppData && localAppData[0] != '\0') {
-        std::string fbDir = std::string(localAppData) + "\\PROpti\\logs";
+    std::string localAppData = getEnvUtf8(L"LOCALAPPDATA");
+    if (!localAppData.empty()) {
+        std::string fbDir = localAppData + "\\PROpti\\logs";
         if (tryInitLogFileInDir(fbDir, fileName, true, path)) {
             dir = fbDir;
             fallbackUsed = true;
@@ -496,9 +664,9 @@ void LogSink::init(const char* preferredDir, const char* fileName, const char* t
         }
     }
 
-    const char* tempDir = std::getenv("TEMP");
-    if (tempDir && tempDir[0] != '\0') {
-        std::string fbDir = std::string(tempDir) + "\\PROpti\\logs";
+    std::string tempDir = getEnvUtf8(L"TEMP");
+    if (!tempDir.empty()) {
+        std::string fbDir = tempDir + "\\PROpti\\logs";
         if (tryInitLogFileInDir(fbDir, fileName, true, path)) {
             dir = fbDir;
             fallbackUsed = true;
@@ -510,13 +678,21 @@ void LogSink::init(const char* preferredDir, const char* fileName, const char* t
     path = pref + "\\" + fileName;
 }
 
-void LogSink::writev(const char* fmt, va_list ap, bool forceWrite) {
+void LogSink::writev(const char* fmt, va_list ap, bool forceWrite, bool nonBlocking) {
     if ((!enabled && !forceWrite) || path.empty()) return;
     SYSTEMTIME st{};
     GetLocalTime(&st);
 
-    propti::SrwExclusiveGuard lk(lock);
-    std::FILE* fp = std::fopen(path.c_str(), "ab");
+    const bool useTry = nonBlocking || detaching.load(std::memory_order_acquire);
+    if (useTry) {
+        if (!TryAcquireSRWLockExclusive(&lock)) {
+            return;
+        }
+    } else {
+        AcquireSRWLockExclusive(&lock);
+    }
+
+    std::FILE* fp = fopenUtf8(path.c_str(), L"ab");
     if (fp) {
         std::fprintf(fp, "%04u-%02u-%02u %02u:%02u:%02u.%03u [%s] ",
                      st.wYear, st.wMonth, st.wDay,
@@ -526,13 +702,14 @@ void LogSink::writev(const char* fmt, va_list ap, bool forceWrite) {
         std::fprintf(fp, "\n");
         std::fclose(fp);
     }
+    ReleaseSRWLockExclusive(&lock);
 }
 
 void LogSink::write(const char* fmt, ...) {
     if (!enabled || path.empty()) return;
     va_list ap;
     va_start(ap, fmt);
-    writev(fmt, ap, false);
+    writev(fmt, ap, false, false);
     va_end(ap);
 }
 
@@ -540,7 +717,15 @@ void LogSink::writeForce(const char* fmt, ...) {
     if (path.empty()) return;
     va_list ap;
     va_start(ap, fmt);
-    writev(fmt, ap, true);
+    writev(fmt, ap, true, false);
+    va_end(ap);
+}
+
+void LogSink::writeForceNoBlock(const char* fmt, ...) {
+    if (path.empty()) return;
+    va_list ap;
+    va_start(ap, fmt);
+    writev(fmt, ap, true, true);
     va_end(ap);
 }
 
@@ -549,7 +734,7 @@ void LogSink::writeForce(const char* fmt, ...) {
 // ---------------------------------------------------------------------------
 std::string sha256File(const char* filePath) {
     if (!filePath || !filePath[0]) return {};
-    std::FILE* fp = std::fopen(filePath, "rb");
+    std::FILE* fp = fopenUtf8(filePath, L"rb");
     if (!fp) return {};
 
     Sha256 hasher;
@@ -568,10 +753,10 @@ ModuleFingerprint inspectModule(HMODULE mod, bool computeHash) {
     if (!mod) return fp;
 
     fp.base = reinterpret_cast<uintptr_t>(mod);
-    char pathBuf[MAX_PATH] = {};
-    DWORD n = GetModuleFileNameA(mod, pathBuf, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) {
-        fp.path = pathBuf;
+    wchar_t pathBufW[MAX_PATH * 2] = {};
+    DWORD n = GetModuleFileNameW(mod, pathBufW, static_cast<DWORD>(sizeof(pathBufW) / sizeof(pathBufW[0])));
+    if (n > 0 && n < sizeof(pathBufW) / sizeof(pathBufW[0])) {
+        fp.path = wideToUtf8(pathBufW, n);
         fp.basename = basenameOf(fp.path);
     }
 
@@ -663,8 +848,9 @@ const BinVerifyMapping& getSharedBinVerifyMapping() {
 
 bool queryFileStamp(const std::string& path, uint64_t& outSize, uint64_t& outWriteTime) {
     if (path.empty()) return false;
+    std::wstring wPath = utf8ToWide(path.c_str());
     WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    if (!GetFileAttributesExW(wPath.c_str(), GetFileExInfoStandard, &fad)) return false;
     outSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
               static_cast<uint64_t>(fad.nFileSizeLow);
     outWriteTime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
@@ -907,9 +1093,9 @@ void logEnvironmentCensus(LogFn logFn, HMODULE selfMod) {
         "mangohud", "vkbasalt", "galaxygaming", "epicgames", "eosovh"
     };
 
-    char winDir[MAX_PATH] = {};
-    GetWindowsDirectoryA(winDir, MAX_PATH);
-    std::string winDirLow = toLowerCopy(winDir);
+    wchar_t winDirW[MAX_PATH * 2] = {};
+    DWORD wn = GetWindowsDirectoryW(winDirW, static_cast<DWORD>(sizeof(winDirW) / sizeof(winDirW[0])));
+    std::string winDirLow = (wn > 0) ? toLowerCopy(wideToUtf8(winDirW, wn)) : std::string();
     if (!winDirLow.empty() && winDirLow.back() != '\\') winDirLow.push_back('\\');
 
     std::string selfDirLow;
@@ -923,13 +1109,15 @@ void logEnvironmentCensus(LogFn logFn, HMODULE selfMod) {
     std::vector<std::string> notable;
     int totalMods = 0;
 
-    MODULEENTRY32 me{};
+    MODULEENTRY32W me{};
     me.dwSize = sizeof(me);
-    if (Module32First(snap, &me)) {
+    if (Module32FirstW(snap, &me)) {
         do {
             ++totalMods;
-            std::string nameLow = toLowerCopy(me.szModule);
-            std::string pathLow = toLowerCopy(me.szExePath);
+            std::string modName = wideToUtf8(me.szModule);
+            std::string exePath = wideToUtf8(me.szExePath);
+            std::string nameLow = toLowerCopy(modName);
+            std::string pathLow = toLowerCopy(exePath);
 
             bool isConflict = false;
             for (const char* pat : kConflictPatterns) {
@@ -939,7 +1127,7 @@ void logEnvironmentCensus(LogFn logFn, HMODULE selfMod) {
                 }
             }
             if (isConflict) {
-                conflicts.push_back(me.szModule);
+                conflicts.push_back(modName);
             }
 
             if (nameLow == "rhooks.dll" || nameLow == "bf2openal.dll" ||
@@ -949,7 +1137,7 @@ void logEnvironmentCensus(LogFn logFn, HMODULE selfMod) {
                 auto fp = inspectModule(me.hModule, false);
                 char item[96];
                 std::snprintf(item, sizeof(item), "%s(0x%08lX,ts=%08lX)",
-                              me.szModule,
+                              modName.c_str(),
                               static_cast<unsigned long>(fp.sizeOfImage),
                               static_cast<unsigned long>(fp.timeDateStamp));
                 notable.push_back(item);
@@ -957,9 +1145,9 @@ void logEnvironmentCensus(LogFn logFn, HMODULE selfMod) {
                        !selfDirLow.empty() && pathLow.rfind(selfDirLow, 0) != 0 &&
                        !isConflict && conflicts.size() < 24) {
                 // External non-Windows, non-game-dir injected DLL
-                conflicts.push_back(std::string(me.szModule) + "[ext]");
+                conflicts.push_back(modName + "[ext]");
             }
-        } while (Module32Next(snap, &me));
+        } while (Module32NextW(snap, &me));
     }
     CloseHandle(snap);
 
@@ -1005,8 +1193,14 @@ void installCrashHandler(const char* componentName,
                   versionStr ? versionStr : "unknown");
     std::snprintf(g_crash.gitSha, sizeof(g_crash.gitSha), "%s",
                   gitShaStr ? gitShaStr : "unknown");
-    std::snprintf(g_crash.logDir, sizeof(g_crash.logDir), "%s",
-                  logDir ? logDir : ".");
+    const char* dirUtf8 = (logDir && logDir[0]) ? logDir : ".";
+    std::snprintf(g_crash.logDirUtf8, sizeof(g_crash.logDirUtf8), "%s", dirUtf8);
+    std::wstring dirW = utf8ToWide(dirUtf8);
+    if (dirW.size() >= sizeof(g_crash.logDirW) / sizeof(g_crash.logDirW[0])) {
+        dirW.resize(sizeof(g_crash.logDirW) / sizeof(g_crash.logDirW[0]) - 1);
+    }
+    std::memcpy(g_crash.logDirW, dirW.c_str(), (dirW.size() + 1) * sizeof(wchar_t));
+    rotatePriorCrashArtifactsOnce(g_crash.logDirW);
     g_crash.sink = activeLogSink;
     g_crash.writeMinidump = writeMinidump;
     g_crash.prevFilter = SetUnhandledExceptionFilter(&unhandledExceptionFilter);

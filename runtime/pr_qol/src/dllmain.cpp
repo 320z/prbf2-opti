@@ -36,12 +36,7 @@ void logLine(const char* fmt, ...) {
 }
 
 std::string getModuleDir(HMODULE mod) {
-    char path[MAX_PATH] = {};
-    DWORD n = GetModuleFileNameA(mod, path, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return ".";
-    char* slash = std::strrchr(path, '\\');
-    if (slash) *slash = '\0';
-    return std::string(path);
+    return prdiag::getModuleDirUtf8(mod);
 }
 
 void initOnce() {
@@ -228,7 +223,8 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
             shutdownOnce(true);
         } else {
             // Normal ExitProcess(): worker threads are already terminated, so never join
-            // threads or touch COM — just flush atomic *_stats summaries to pr_qol.log.
+            // threads or touch COM — just flush atomic *_stats summaries non-blockingly.
+            g_log.setDetaching(true);
             logAllStatsOnce();
         }
     }

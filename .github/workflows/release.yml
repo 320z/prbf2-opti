@@ -31,7 +31,6 @@ jobs:
           path: |
             runtime/build/pr_opti.dll
             runtime/build/pr_qol.dll
-            runtime/build/Memory.dll
             runtime/build/d3d9.dll
             runtime/build/version.txt
             runtime/build/qol_version.txt
@@ -79,6 +78,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
       - name: Build PR Opti Manager (Windows x64)
         shell: pwsh
         run: |

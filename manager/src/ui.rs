@@ -4,9 +4,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::config_ini::{ConfigPreset, PrOptiConfig};
 use crate::constants::{
-    github_releases_page_url, APP_NAME, APP_VERSION, CRASH_LOG_FILE_NAME, DLL_BF2_OPENAL,
-    DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, DLL_PR_QOL, INI_FILE_NAME,
-    LOADER_LOG_FILE_NAME, LOG_FILE_NAME, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME,
+    github_releases_page_url, APP_NAME, APP_VERSION, CRASH_LOG_FILE_NAME,
+    CRASH_PREV_LOG_FILE_NAME, DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI,
+    DLL_PR_QOL, INI_FILE_NAME, LOADER_LOG_FILE_NAME, LOG_FILE_NAME, QOL_INI_FILE_NAME,
+    QOL_LOG_FILE_NAME,
 };
 use crate::detect::discover_pr_installs;
 use crate::hash::short_hash;
@@ -17,7 +18,9 @@ use crate::installer::{
 use crate::manifest::{compare_versions, ManagerBinaryInfo, ReleaseManifest, UpdateSource};
 use crate::qol_ini::{PrQolConfig, QolPreset};
 use crate::settings::{AppPreferences, SourceKind};
-use crate::support::{export_support_bundle, read_runtime_log, resolve_runtime_log};
+use crate::support::{
+    clear_crash_reports, export_support_bundle, read_runtime_log, resolve_runtime_log,
+};
 use crate::updater::{fetch_manifest, relaunch_manager, self_update_manager, stage_payload};
 use crate::wine::{
     apply_d3d9_override, check_d3d9_override, discover_wine_prefixes, WineOverrideStatus,
@@ -434,14 +437,27 @@ impl ManagerApp {
     }
 
     fn refresh_log_preview(&mut self, dir: &Path) {
-        self.crash_log_present = resolve_runtime_log(dir, CRASH_LOG_FILE_NAME).is_some();
-        let fname = match self.log_view {
-            LogView::Opti => LOG_FILE_NAME,
-            LogView::Qol => QOL_LOG_FILE_NAME,
-            LogView::Loader => LOADER_LOG_FILE_NAME,
-            LogView::Crash => CRASH_LOG_FILE_NAME,
+        self.crash_log_present = resolve_runtime_log(dir, CRASH_LOG_FILE_NAME).is_some()
+            || resolve_runtime_log(dir, CRASH_PREV_LOG_FILE_NAME).is_some();
+        let (fname, resolved_opt) = match self.log_view {
+            LogView::Opti => (LOG_FILE_NAME, read_runtime_log(dir, LOG_FILE_NAME)),
+            LogView::Qol => (QOL_LOG_FILE_NAME, read_runtime_log(dir, QOL_LOG_FILE_NAME)),
+            LogView::Loader => (
+                LOADER_LOG_FILE_NAME,
+                read_runtime_log(dir, LOADER_LOG_FILE_NAME),
+            ),
+            LogView::Crash => {
+                if let Some(cur) = read_runtime_log(dir, CRASH_LOG_FILE_NAME) {
+                    (CRASH_LOG_FILE_NAME, Some(cur))
+                } else {
+                    (
+                        CRASH_PREV_LOG_FILE_NAME,
+                        read_runtime_log(dir, CRASH_PREV_LOG_FILE_NAME),
+                    )
+                }
+            }
         };
-        if let Some((resolved, text)) = read_runtime_log(dir, fname) {
+        if let Some((resolved, text)) = resolved_opt {
             let lines: Vec<&str> = text.lines().collect();
             let total = lines.len();
             let start = total.saturating_sub(200);
@@ -2902,6 +2918,7 @@ impl ManagerApp {
         // One-click Support Bundle card
         let valid_dir = self.valid_game_dir();
         let mut do_export_bundle = false;
+        let mut do_clear_crash = false;
         section_card_with_header_action(
             ui,
             ACCENT_TEAL,
@@ -2928,6 +2945,19 @@ impl ManagerApp {
                         Color32::from_rgb(245, 148, 142),
                         "Crash report detected (pr_opti_crash.log). Export a Support Bundle above and attach it when reporting the issue.",
                     );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Crash reports rotate automatically after one clean launch.")
+                                .size(11.0)
+                                .color(TEXT_DIM),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Dismiss / Clear Crash Report").clicked() {
+                                do_clear_crash = true;
+                            }
+                        });
+                    });
                 } else {
                     ui.label(
                         RichText::new("Logs rotate cleanly each launch (current + .prev.log) and fall back to %LOCALAPPDATA%\\PROpti\\logs if PR:BF2 is inside Program Files.")
@@ -2939,6 +2969,15 @@ impl ManagerApp {
         );
         if do_export_bundle {
             self.export_support_bundle_dialog();
+        }
+        if do_clear_crash {
+            let dir = self.game_dir_path();
+            let removed = clear_crash_reports(&dir);
+            self.refresh_log_preview(&dir);
+            self.status_banner = Some((
+                ACCENT_GREEN,
+                format!("Cleared {} crash report file(s).", removed),
+            ));
         }
         ui.add_space(10.0);
 

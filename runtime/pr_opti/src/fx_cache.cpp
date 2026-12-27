@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "diag.h"
 #include "pr_patch.h"
 
 namespace propti {
@@ -159,7 +160,8 @@ void readPeMeta(HMODULE mod, uint32_t& outTs, uint32_t& outImgSize) {
 }
 
 bool dirExists(const std::string& p) {
-    DWORD a = GetFileAttributesA(p.c_str());
+    std::wstring wp = prdiag::utf8ToWide(p.c_str());
+    DWORD a = GetFileAttributesW(wp.c_str());
     return (a != INVALID_FILE_ATTRIBUTES) && ((a & FILE_ATTRIBUTE_DIRECTORY) != 0);
 }
 
@@ -173,7 +175,8 @@ std::string tryBuildCachePath(const std::string& docsDir) {
         std::string base = docsDir + sub;
         if (dirExists(base)) {
             std::string cacheDir = base + "\\cache";
-            CreateDirectoryA(cacheDir.c_str(), nullptr);
+            std::wstring wCacheDir = prdiag::utf8ToWide(cacheDir.c_str());
+            CreateDirectoryW(wCacheDir.c_str(), nullptr);
             if (dirExists(cacheDir)) {
                 return cacheDir + "\\" + kFxCacheFileName;
             }
@@ -183,25 +186,25 @@ std::string tryBuildCachePath(const std::string& docsDir) {
 }
 
 std::string resolveFxCachePath(const char* fallbackDir) {
-    using FnSHGetFolderPathA = HRESULT(WINAPI*)(HWND, int, HANDLE, DWORD, LPSTR);
+    using FnSHGetFolderPathW = HRESULT(WINAPI*)(HWND, int, HANDLE, DWORD, LPWSTR);
     HMODULE shell32 = GetModuleHandleA("shell32.dll");
     if (shell32) {
-        auto fnGetFolder = reinterpret_cast<FnSHGetFolderPathA>(
-            reinterpret_cast<void*>(GetProcAddress(shell32, "SHGetFolderPathA")));
+        auto fnGetFolder = reinterpret_cast<FnSHGetFolderPathW>(
+            reinterpret_cast<void*>(GetProcAddress(shell32, "SHGetFolderPathW")));
         if (fnGetFolder) {
             constexpr int kCsidlPersonal = 0x0005;
             constexpr DWORD kShgfpTypeCurrent = 0u;
-            char docsPath[MAX_PATH] = {};
+            wchar_t docsPath[MAX_PATH] = {};
             if (SUCCEEDED(fnGetFolder(nullptr, kCsidlPersonal, nullptr, kShgfpTypeCurrent, docsPath)) &&
-                docsPath[0] != '\0') {
-                std::string p = tryBuildCachePath(docsPath);
+                docsPath[0] != L'\0') {
+                std::string p = tryBuildCachePath(prdiag::wideToUtf8(docsPath));
                 if (!p.empty()) return p;
             }
         }
     }
-    const char* userProfile = std::getenv("USERPROFILE");
-    if (userProfile && userProfile[0]) {
-        std::string p = tryBuildCachePath(std::string(userProfile) + "\\Documents");
+    std::string userProfile = prdiag::getEnvUtf8(L"USERPROFILE");
+    if (!userProfile.empty()) {
+        std::string p = tryBuildCachePath(userProfile + "\\Documents");
         if (!p.empty()) return p;
     }
     if (fallbackDir && fallbackDir[0]) {
@@ -236,7 +239,8 @@ bool writeAllHandle(HANDLE h, const uint8_t* src, size_t len) noexcept {
 
 void loadFxCacheFromDisk(LoadOptLogFn logFn) {
     if (g_fxCachePath.empty()) return;
-    HANDLE h = CreateFileA(g_fxCachePath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+    std::wstring wPath = prdiag::utf8ToWide(g_fxCachePath.c_str());
+    HANDLE h = CreateFileW(wPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
 
@@ -397,7 +401,9 @@ void saveFxCacheToDiskLocked() {
     };
     std::memcpy(buf.data(), hdr, kHdrSize);
 
-    HANDLE h = CreateFileA(tmpPath.c_str(), GENERIC_WRITE, 0u, nullptr,
+    std::wstring wTmpPath = prdiag::utf8ToWide(tmpPath.c_str());
+    std::wstring wDstPath = prdiag::utf8ToWide(g_fxCachePath.c_str());
+    HANDLE h = CreateFileW(wTmpPath.c_str(), GENERIC_WRITE, 0u, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
 
@@ -408,13 +414,13 @@ void saveFxCacheToDiskLocked() {
     CloseHandle(h);
 
     if (ok) {
-        if (MoveFileExA(tmpPath.c_str(), g_fxCachePath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (MoveFileExW(wTmpPath.c_str(), wDstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             g_fxCacheDirty = false;
         } else {
-            DeleteFileA(tmpPath.c_str());
+            DeleteFileW(wTmpPath.c_str());
         }
     } else {
-        DeleteFileA(tmpPath.c_str());
+        DeleteFileW(wTmpPath.c_str());
     }
 }
 

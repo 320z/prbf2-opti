@@ -1,4 +1,5 @@
 #include "qol_config.h"
+#include "diag.h"
 
 #include <algorithm>
 #include <cctype>
@@ -197,13 +198,34 @@ void applyKeyValue(QolConfig& cfg, const std::string& rawKey, const std::string&
     }
 }
 
+bool readLine(std::FILE* fp, std::string& out) {
+    out.clear();
+    char buf[512];
+    bool gotAny = false;
+    while (std::fgets(buf, sizeof(buf), fp)) {
+        gotAny = true;
+        out.append(buf);
+        if (!out.empty() && out.back() == '\n') break;
+    }
+    return gotAny;
+}
+
 void parseIniFile(QolConfig& cfg, const char* path) {
     if (!path || !path[0]) return;
-    std::FILE* fp = std::fopen(path, "rb");
+    std::FILE* fp = prdiag::fopenUtf8(path, L"rb");
     if (!fp) return;
-    char line[512];
-    while (std::fgets(line, sizeof(line), fp)) {
-        std::string s(line);
+    bool firstLine = true;
+    std::string s;
+    while (readLine(fp, s)) {
+        if (firstLine) {
+            firstLine = false;
+            if (s.size() >= 3 &&
+                static_cast<unsigned char>(s[0]) == 0xEF &&
+                static_cast<unsigned char>(s[1]) == 0xBB &&
+                static_cast<unsigned char>(s[2]) == 0xBF) {
+                s.erase(0, 3);
+            }
+        }
         size_t comment = s.find_first_of(";#");
         if (comment != std::string::npos) s.resize(comment);
         s = trim(s);
@@ -220,14 +242,15 @@ void parseEnvFlags(QolConfig& cfg, const char* env) {
     std::string s(env);
     size_t pos = 0;
     while (pos < s.size()) {
-        size_t comma = s.find(',', pos);
-        if (comma == std::string::npos) comma = s.size();
-        std::string tok = trim(s.substr(pos, comma - pos));
+        size_t sep = s.find_first_of(",;", pos);
+        if (sep == std::string::npos) sep = s.size();
+        std::string tok = trim(s.substr(pos, sep - pos));
         size_t eq = tok.find('=');
         if (eq != std::string::npos) {
             applyKeyValue(cfg, tok.substr(0, eq), tok.substr(eq + 1));
         }
-        pos = comma + 1;
+        if (sep == s.size()) break;
+        pos = sep + 1;
     }
 }
 

@@ -14,6 +14,7 @@
 #define _WIN32_WINNT 0x0601
 #endif
 #include <windows.h>
+#include "diag.h"
 #endif
 
 namespace propti {
@@ -109,7 +110,11 @@ bool readLine(std::FILE* fp, std::string& out) {
 
 void parseIniFile(Config& cfg, const char* iniPath) {
     if (!iniPath || !iniPath[0]) return;
+#ifdef _WIN32
+    std::FILE* fp = prdiag::fopenUtf8(iniPath, L"rb");
+#else
     std::FILE* fp = std::fopen(iniPath, "rb");
+#endif
     if (!fp) return;
     bool firstLine = true;
     std::string line;

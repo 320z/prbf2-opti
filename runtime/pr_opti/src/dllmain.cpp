@@ -90,12 +90,7 @@ void logAllStatsOnce() {
 }
 
 std::string getModuleDir(HMODULE mod) {
-    char path[MAX_PATH] = {};
-    DWORD n = GetModuleFileNameA(mod, path, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return ".";
-    char* slash = std::strrchr(path, '\\');
-    if (slash) *slash = '\0';
-    return std::string(path);
+    return prdiag::getModuleDirUtf8(mod);
 }
 
 PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
@@ -365,6 +360,7 @@ PR_HOOK_ALIGN BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lp
         if (lpvReserved == nullptr) {
             shutdownOnce();
         } else {
+            g_log.setDetaching(true);
             logAllStatsOnce();
         }
     }

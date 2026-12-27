@@ -25,6 +25,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
+#include <cwctype>
 
 #ifndef PR_OPTI_VERSION_STR
 #define PR_OPTI_VERSION_STR "1.4.0"
@@ -35,6 +37,8 @@
 
 namespace {
 
+constexpr size_t kPathCap = MAX_PATH * 2;
+
 HMODULE g_selfModule = nullptr;
 HMODULE g_realD3D9 = nullptr;
 HMODULE g_optDll = nullptr;
@@ -44,7 +48,7 @@ INIT_ONCE g_realInitOnce = INIT_ONCE_STATIC_INIT;
 INIT_ONCE g_optInitOnce = INIT_ONCE_STATIC_INIT;
 INIT_ONCE g_qolInitOnce = INIT_ONCE_STATIC_INIT;
 SRWLOCK g_logLock = SRWLOCK_INIT;
-char g_logPath[MAX_PATH] = {};
+wchar_t g_logPathW[kPathCap] = {};
 std::atomic<bool> g_gpuLogged{false};
 
 using FnDirect3DCreate9 = IDirect3D9*(WINAPI*)(UINT);
@@ -73,93 +77,110 @@ FnD3DPERF_SetRegion pD3DPERF_SetRegion = nullptr;
 FnDebugSetMute pDebugSetMute = nullptr;
 FnEnableMaxWinShim pEnableMaxWinShim = nullptr;
 
-bool equalsIgnoreCase(const char* a, const char* b) {
+bool equalsIgnoreCaseW(const wchar_t* a, const wchar_t* b) {
     if (!a || !b) return false;
     while (*a && *b) {
-        if (std::tolower(static_cast<unsigned char>(*a)) !=
-            std::tolower(static_cast<unsigned char>(*b))) {
+        if (std::towlower(*a) != std::towlower(*b)) {
             return false;
         }
         ++a;
         ++b;
     }
-    return *a == '\0' && *b == '\0';
+    return *a == L'\0' && *b == L'\0';
 }
 
-bool isTargetGameProcess() {
-    char exePath[MAX_PATH] = {};
-    DWORD n = GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return false;
-    const char* base = std::strrchr(exePath, '\\');
-    base = base ? (base + 1) : exePath;
-    return equalsIgnoreCase(base, "PRBF2.exe") || equalsIgnoreCase(base, "BF2.exe");
+void wideToUtf8Buf(const wchar_t* wide, char* out, size_t outCap) {
+    if (!out || outCap == 0) return;
+    out[0] = '\0';
+    if (!wide || !wide[0]) return;
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, static_cast<int>(outCap), nullptr, nullptr);
+    if (n <= 0) out[0] = '\0';
 }
 
-bool getModuleDir(HMODULE mod, char* out, size_t outCap) {
-    if (!out || outCap == 0) return false;
-    DWORD n = GetModuleFileNameA(mod, out, static_cast<DWORD>(outCap));
+bool getEnvW(const wchar_t* name, wchar_t* out, size_t outCap) {
+    if (!name || !out || outCap == 0) return false;
+    DWORD n = GetEnvironmentVariableW(name, out, static_cast<DWORD>(outCap));
     if (n == 0 || n >= outCap) {
-        if (outCap >= 2) {
-            out[0] = '.';
-            out[1] = '\0';
-            return true;
-        }
-        out[0] = '\0';
+        out[0] = L'\0';
         return false;
     }
-    char* slash = std::strrchr(out, '\\');
-    if (slash) *slash = '\0';
     return true;
 }
 
-bool joinPath(char* out, size_t outCap, const char* dir, const char* name) {
+bool isTargetGameProcess() {
+    wchar_t exePath[kPathCap] = {};
+    DWORD n = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(kPathCap));
+    if (n == 0 || n >= kPathCap) return false;
+    const wchar_t* base = std::wcsrchr(exePath, L'\\');
+    base = base ? (base + 1) : exePath;
+    return equalsIgnoreCaseW(base, L"PRBF2.exe") || equalsIgnoreCaseW(base, L"BF2.exe");
+}
+
+bool getModuleDirW(HMODULE mod, wchar_t* out, size_t outCap) {
+    if (!out || outCap == 0) return false;
+    DWORD n = GetModuleFileNameW(mod, out, static_cast<DWORD>(outCap));
+    if (n == 0 || n >= outCap) {
+        if (outCap >= 2) {
+            out[0] = L'.';
+            out[1] = L'\0';
+            return true;
+        }
+        out[0] = L'\0';
+        return false;
+    }
+    wchar_t* slash = std::wcsrchr(out, L'\\');
+    if (slash) *slash = L'\0';
+    return true;
+}
+
+bool joinPathW(wchar_t* out, size_t outCap, const wchar_t* dir, const wchar_t* name) {
     if (!out || outCap == 0 || !dir || !name) return false;
-    int n = std::snprintf(out, outCap, "%s\\%s", dir, name);
+    int n = std::swprintf(out, outCap, L"%ls\\%ls", dir, name);
     return n > 0 && static_cast<size_t>(n) < outCap;
 }
 
-bool ensureDirRecursive(const char* dir) {
-    if (!dir || dir[0] == '\0') return false;
-    DWORD attrs = GetFileAttributesA(dir);
+bool ensureDirRecursiveW(const wchar_t* dir) {
+    if (!dir || dir[0] == L'\0') return false;
+    DWORD attrs = GetFileAttributesW(dir);
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) return true;
 
-    char buf[MAX_PATH] = {};
-    int len = std::snprintf(buf, sizeof(buf), "%s", dir);
-    if (len <= 0 || static_cast<size_t>(len) >= sizeof(buf)) return false;
+    wchar_t buf[kPathCap] = {};
+    int len = std::swprintf(buf, kPathCap, L"%ls", dir);
+    if (len <= 0 || static_cast<size_t>(len) >= kPathCap) return false;
 
-    for (char* p = buf; *p; ++p) {
-        if ((*p == '\\' || *p == '/') && p > buf) {
-            if (p - buf == 2 && buf[1] == ':') continue;
-            const char saved = *p;
-            *p = '\0';
-            DWORD a = GetFileAttributesA(buf);
+    for (wchar_t* p = buf; *p; ++p) {
+        if ((*p == L'\\' || *p == L'/') && p > buf) {
+            if (p - buf == 2 && buf[1] == L':') continue;
+            const wchar_t saved = *p;
+            *p = L'\0';
+            DWORD a = GetFileAttributesW(buf);
             if (a == INVALID_FILE_ATTRIBUTES) {
-                CreateDirectoryA(buf, nullptr);
+                CreateDirectoryW(buf, nullptr);
             }
             *p = saved;
         }
     }
-    if (CreateDirectoryA(buf, nullptr)) return true;
+    if (CreateDirectoryW(buf, nullptr)) return true;
     return GetLastError() == ERROR_ALREADY_EXISTS;
 }
 
-bool tryOpenLogInDir(const char* dir, bool rotate, char* outPath, size_t outCap) {
-    if (!ensureDirRecursive(dir)) return false;
-    char cur[MAX_PATH] = {};
-    if (!joinPath(cur, sizeof(cur), dir, "d3d9_loader.log")) return false;
+bool tryOpenLogInDirW(const wchar_t* dir, bool rotate, wchar_t* outPath, size_t outCap) {
+    if (!ensureDirRecursiveW(dir)) return false;
+    wchar_t cur[kPathCap] = {};
+    if (!joinPathW(cur, kPathCap, dir, L"d3d9_loader.log")) return false;
     if (rotate) {
-        DWORD attrs = GetFileAttributesA(cur);
+        DWORD attrs = GetFileAttributesW(cur);
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            char prev[MAX_PATH] = {};
-            if (joinPath(prev, sizeof(prev), dir, "d3d9_loader.prev.log")) {
-                MoveFileExA(cur, prev, MOVEFILE_REPLACE_EXISTING);
+            wchar_t prev[kPathCap] = {};
+            if (joinPathW(prev, kPathCap, dir, L"d3d9_loader.prev.log")) {
+                MoveFileExW(cur, prev, MOVEFILE_REPLACE_EXISTING);
             }
         }
     }
-    std::FILE* fp = std::fopen(cur, rotate ? "wb" : "ab");
+    std::FILE* fp = _wfopen(cur, rotate ? L"wb" : L"ab");
     if (!fp) return false;
     std::fclose(fp);
-    int n = std::snprintf(outPath, outCap, "%s", cur);
+    int n = std::swprintf(outPath, outCap, L"%ls", cur);
     return n > 0 && static_cast<size_t>(n) < outCap;
 }
 
@@ -168,8 +189,8 @@ void loaderLog(const char* fmt, ...) {
     GetLocalTime(&st);
 
     AcquireSRWLockExclusive(&g_logLock);
-    if (g_logPath[0] != '\0') {
-        std::FILE* fp = std::fopen(g_logPath, "ab");
+    if (g_logPathW[0] != L'\0') {
+        std::FILE* fp = _wfopen(g_logPathW, L"ab");
         if (fp) {
             std::fprintf(fp, "%04u-%02u-%02u %02u:%02u:%02u.%03u [d3d9_loader] ",
                          st.wYear, st.wMonth, st.wDay,
@@ -188,48 +209,60 @@ void loaderLog(const char* fmt, ...) {
 BOOL CALLBACK initLogCallback(PINIT_ONCE, PVOID, PVOID*) {
     if (!isTargetGameProcess()) return TRUE;
 
-    const char* benchOut = std::getenv("PRBENCH_OUT_DIR");
-    if (benchOut && benchOut[0] != '\0') {
+    bool fallbackUsed = false;
+    wchar_t benchOut[kPathCap] = {};
+    if (getEnvW(L"PRBENCH_OUT_DIR", benchOut, kPathCap)) {
         AcquireSRWLockExclusive(&g_logLock);
-        if (!joinPath(g_logPath, sizeof(g_logPath), benchOut, "d3d9_loader.log")) {
-            g_logPath[0] = '\0';
+        if (!joinPathW(g_logPathW, kPathCap, benchOut, L"d3d9_loader.log")) {
+            g_logPathW[0] = L'\0';
         }
         ReleaseSRWLockExclusive(&g_logLock);
     } else {
-        char modDir[MAX_PATH] = {};
-        char chosen[MAX_PATH] = {};
+        wchar_t modDir[kPathCap] = {};
+        wchar_t chosen[kPathCap] = {};
         bool ok = false;
-        if (getModuleDir(g_selfModule, modDir, sizeof(modDir))) {
-            ok = tryOpenLogInDir(modDir, true, chosen, sizeof(chosen));
+        if (getModuleDirW(g_selfModule, modDir, kPathCap)) {
+            ok = tryOpenLogInDirW(modDir, true, chosen, kPathCap);
         }
         if (!ok) {
-            char fallbackDir[MAX_PATH] = {};
-            const char* lad = std::getenv("LOCALAPPDATA");
-            if (lad && lad[0] && joinPath(fallbackDir, sizeof(fallbackDir), lad, "PROpti\\logs")) {
-                ok = tryOpenLogInDir(fallbackDir, true, chosen, sizeof(chosen));
+            wchar_t lad[kPathCap] = {};
+            wchar_t fallbackDir[kPathCap] = {};
+            if (getEnvW(L"LOCALAPPDATA", lad, kPathCap) &&
+                joinPathW(fallbackDir, kPathCap, lad, L"PROpti\\logs")) {
+                ok = tryOpenLogInDirW(fallbackDir, true, chosen, kPathCap);
+                if (ok) fallbackUsed = true;
             }
         }
         if (!ok) {
-            char fallbackDir[MAX_PATH] = {};
-            const char* tmp = std::getenv("TEMP");
-            if (tmp && tmp[0] && joinPath(fallbackDir, sizeof(fallbackDir), tmp, "PROpti\\logs")) {
-                ok = tryOpenLogInDir(fallbackDir, true, chosen, sizeof(chosen));
+            wchar_t tmp[kPathCap] = {};
+            wchar_t fallbackDir[kPathCap] = {};
+            if (getEnvW(L"TEMP", tmp, kPathCap) &&
+                joinPathW(fallbackDir, kPathCap, tmp, L"PROpti\\logs")) {
+                ok = tryOpenLogInDirW(fallbackDir, true, chosen, kPathCap);
+                if (ok) fallbackUsed = true;
             }
         }
         if (ok) {
             AcquireSRWLockExclusive(&g_logLock);
-            std::snprintf(g_logPath, sizeof(g_logPath), "%s", chosen);
+            std::swprintf(g_logPathW, kPathCap, L"%ls", chosen);
             ReleaseSRWLockExclusive(&g_logLock);
         }
     }
 
-    char exePath[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-    const char* base = std::strrchr(exePath, '\\');
-    base = base ? (base + 1) : exePath;
+    wchar_t exePathW[kPathCap] = {};
+    GetModuleFileNameW(nullptr, exePathW, static_cast<DWORD>(kPathCap));
+    const wchar_t* baseW = std::wcsrchr(exePathW, L'\\');
+    baseW = baseW ? (baseW + 1) : exePathW;
+    char baseUtf8[260] = {};
+    wideToUtf8Buf(baseW, baseUtf8, sizeof(baseUtf8));
     loaderLog("init: version=%s git=%s pid=%lu host=%s",
               PR_OPTI_VERSION_STR, PR_OPTI_GIT_SHA_STR,
-              static_cast<unsigned long>(GetCurrentProcessId()), base);
+              static_cast<unsigned long>(GetCurrentProcessId()), baseUtf8);
+    if (fallbackUsed) {
+        char pathUtf8[kPathCap * 2] = {};
+        wideToUtf8Buf(g_logPathW, pathUtf8, sizeof(pathUtf8));
+        loaderLog("WARN: game folder not writable; writing loader log to fallback %s", pathUtf8);
+    }
     return TRUE;
 }
 
@@ -262,33 +295,35 @@ void logGpuAdapterOnce(IDirect3D9* d3d) {
 BOOL CALLBACK initRealD3D9Callback(PINIT_ONCE, PVOID, PVOID*) {
     ensureLogInit();
 
-    const char* overridePath = std::getenv("PR_OPTI_REAL_D3D9");
-    if (overridePath && overridePath[0] != '\0') {
-        HMODULE m = LoadLibraryA(overridePath);
+    wchar_t overridePathW[kPathCap] = {};
+    if (getEnvW(L"PR_OPTI_REAL_D3D9", overridePathW, kPathCap)) {
+        char overrideUtf8[kPathCap * 2] = {};
+        wideToUtf8Buf(overridePathW, overrideUtf8, sizeof(overrideUtf8));
+        HMODULE m = LoadLibraryW(overridePathW);
         if (m && m != g_selfModule) {
             if (GetProcAddress(m, "Direct3DCreate9") != nullptr) {
                 g_realD3D9 = m;
-                loaderLog("real d3d9: loaded PR_OPTI_REAL_D3D9=\"%s\" (%p)", overridePath, m);
+                loaderLog("real d3d9: loaded PR_OPTI_REAL_D3D9=\"%s\" (%p)", overrideUtf8, m);
             } else {
-                loaderLog("WARN: PR_OPTI_REAL_D3D9=\"%s\" missing Direct3DCreate9; ignoring", overridePath);
+                loaderLog("WARN: PR_OPTI_REAL_D3D9=\"%s\" missing Direct3DCreate9; ignoring", overrideUtf8);
                 FreeLibrary(m);
                 g_realD3D9 = nullptr;
             }
         } else {
             loaderLog("WARN: failed loading PR_OPTI_REAL_D3D9=\"%s\" (err=%lu)",
-                      overridePath, static_cast<unsigned long>(GetLastError()));
+                      overrideUtf8, static_cast<unsigned long>(GetLastError()));
         }
     }
 
     // Optional sibling chain target (e.g. DXVK/ReShade renamed to d3d9_chain.dll by PR Opti Manager).
     if (!g_realD3D9) {
-        char modDir[MAX_PATH] = {};
-        char chainPath[MAX_PATH] = {};
-        if (getModuleDir(g_selfModule, modDir, sizeof(modDir)) &&
-            joinPath(chainPath, sizeof(chainPath), modDir, "d3d9_chain.dll")) {
-            DWORD attrs = GetFileAttributesA(chainPath);
+        wchar_t modDir[kPathCap] = {};
+        wchar_t chainPath[kPathCap] = {};
+        if (getModuleDirW(g_selfModule, modDir, kPathCap) &&
+            joinPathW(chainPath, kPathCap, modDir, L"d3d9_chain.dll")) {
+            DWORD attrs = GetFileAttributesW(chainPath);
             if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                HMODULE m = LoadLibraryA(chainPath);
+                HMODULE m = LoadLibraryW(chainPath);
                 if (m && m != g_selfModule) {
                     if (GetProcAddress(m, "Direct3DCreate9") != nullptr) {
                         g_realD3D9 = m;
@@ -306,17 +341,19 @@ BOOL CALLBACK initRealD3D9Callback(PINIT_ONCE, PVOID, PVOID*) {
     }
 
     if (!g_realD3D9) {
-        char sysDir[MAX_PATH] = {};
-        char fullPath[MAX_PATH] = {};
-        if (GetSystemDirectoryA(sysDir, MAX_PATH) > 0 &&
-            joinPath(fullPath, sizeof(fullPath), sysDir, "d3d9.dll")) {
-            HMODULE m = LoadLibraryA(fullPath);
+        wchar_t sysDir[kPathCap] = {};
+        wchar_t fullPath[kPathCap] = {};
+        if (GetSystemDirectoryW(sysDir, static_cast<DWORD>(kPathCap)) > 0 &&
+            joinPathW(fullPath, kPathCap, sysDir, L"d3d9.dll")) {
+            char fullUtf8[kPathCap * 2] = {};
+            wideToUtf8Buf(fullPath, fullUtf8, sizeof(fullUtf8));
+            HMODULE m = LoadLibraryW(fullPath);
             if (m && m != g_selfModule) {
                 g_realD3D9 = m;
-                loaderLog("real d3d9: loaded system \"%s\" (%p)", fullPath, m);
+                loaderLog("real d3d9: loaded system \"%s\" (%p)", fullUtf8, m);
             } else {
                 loaderLog("ERROR: failed loading system \"%s\" (err=%lu)",
-                          fullPath, static_cast<unsigned long>(GetLastError()));
+                          fullUtf8, static_cast<unsigned long>(GetLastError()));
             }
         }
     }
@@ -342,44 +379,41 @@ bool ensureRealD3D9() {
     return pDirect3DCreate9 != nullptr;
 }
 
-void loadSiblingDll(const char* dllName, const char* disableEnv, const char* pathEnv,
-                    const char* initExport, HMODULE& outHandle) {
+void loadSiblingDll(const char* dllName, const wchar_t* dllNameW,
+                    const char* disableEnv, const wchar_t* disableEnvW,
+                    const wchar_t* pathEnvW, const char* initExport, HMODULE& outHandle) {
     if (!isTargetGameProcess()) return;
     ensureLogInit();
 
-    const char* disabled = std::getenv(disableEnv);
-    if (disabled && disabled[0] == '1' && disabled[1] == '\0') {
+    wchar_t disabled[16] = {};
+    if (getEnvW(disableEnvW, disabled, 16) && disabled[0] == L'1' && disabled[1] == L'\0') {
         loaderLog("%s: skipped (%s=1)", dllName, disableEnv);
         return;
     }
 
-    char dllPath[MAX_PATH] = {};
-    const char* customPath = std::getenv(pathEnv);
-    if (customPath && customPath[0] != '\0') {
-        int n = std::snprintf(dllPath, sizeof(dllPath), "%s", customPath);
-        if (n <= 0 || static_cast<size_t>(n) >= sizeof(dllPath)) {
-            loaderLog("ERROR: %s path too long", dllName);
-            return;
-        }
-    } else {
-        char modDir[MAX_PATH] = {};
-        if (!getModuleDir(g_selfModule, modDir, sizeof(modDir)) ||
-            !joinPath(dllPath, sizeof(dllPath), modDir, dllName)) {
+    wchar_t dllPathW[kPathCap] = {};
+    if (!getEnvW(pathEnvW, dllPathW, kPathCap)) {
+        wchar_t modDir[kPathCap] = {};
+        if (!getModuleDirW(g_selfModule, modDir, kPathCap) ||
+            !joinPathW(dllPathW, kPathCap, modDir, dllNameW)) {
             loaderLog("ERROR: failed resolving sibling path for %s", dllName);
             return;
         }
     }
 
-    DWORD attrs = GetFileAttributesA(dllPath);
+    char dllPathUtf8[kPathCap * 2] = {};
+    wideToUtf8Buf(dllPathW, dllPathUtf8, sizeof(dllPathUtf8));
+
+    DWORD attrs = GetFileAttributesW(dllPathW);
     if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        loaderLog("%s: not present at \"%s\"", dllName, dllPath);
+        loaderLog("%s: not present at \"%s\"", dllName, dllPathUtf8);
         return;
     }
 
-    HMODULE m = LoadLibraryA(dllPath);
+    HMODULE m = LoadLibraryW(dllPathW);
     if (!m) {
-        loaderLog("ERROR: LoadLibraryA(\"%s\") failed (err=%lu — check antivirus quarantine or 32-bit DLL integrity)",
-                  dllPath, static_cast<unsigned long>(GetLastError()));
+        loaderLog("ERROR: LoadLibraryW(\"%s\") failed (err=%lu — check antivirus quarantine or 32-bit DLL integrity)",
+                  dllPathUtf8, static_cast<unsigned long>(GetLastError()));
         return;
     }
     if (m == g_selfModule) {
@@ -397,7 +431,8 @@ void loadSiblingDll(const char* dllName, const char* disableEnv, const char* pat
 }
 
 BOOL CALLBACK initOptDllCallback(PINIT_ONCE, PVOID, PVOID*) {
-    loadSiblingDll("pr_opti.dll", "PR_OPTI_DISABLE", "PR_OPTI_DLL", "PrOpti_Init", g_optDll);
+    loadSiblingDll("pr_opti.dll", L"pr_opti.dll", "PR_OPTI_DISABLE", L"PR_OPTI_DISABLE",
+                   L"PR_OPTI_DLL", "PrOpti_Init", g_optDll);
     return TRUE;
 }
 
@@ -406,7 +441,8 @@ void ensureOptDllLoaded() {
 }
 
 BOOL CALLBACK initQolDllCallback(PINIT_ONCE, PVOID, PVOID*) {
-    loadSiblingDll("pr_qol.dll", "PR_QOL_DISABLE", "PR_QOL_DLL", "PrQol_Init", g_qolDll);
+    loadSiblingDll("pr_qol.dll", L"pr_qol.dll", "PR_QOL_DISABLE", L"PR_QOL_DISABLE",
+                   L"PR_QOL_DLL", "PrQol_Init", g_qolDll);
     return TRUE;
 }
 

@@ -2,19 +2,19 @@
 
 Client-side runtime CPU/renderer optimization DLLs (**`pr_opti.dll`**), quality-of-life & verified retail bugfix DLL (**`pr_qol.dll`**), patched **OpenAL Soft 1.25.2** audio backend (**`BF2OpenAL.dll`**), cross-platform installer/configurator (**PR Opti Manager**), mod-wide offline asset optimization toolchain, and automated Wine/Proton benchmarking harness for **Project Reality: BF2** (`PRBF2.exe` + `RendDX9.dll`, Refractor 2).
 
-> **100% Multiplayer-Safe Runtime:** `pr_opti.dll`, `pr_qol.dll`, `Memory.dll`, `d3d9.dll`, and `BF2OpenAL.dll` are strictly **client-side CPU, rendering, load-time, input, audio, and verified bugfix** improvements. They make zero gameplay, physics, hitbox, map, or netcode modifications and are designed for unmodified retail PR:BF2 v1.9.0.1 servers and full `rhooks.dll` coexistence.
+> **100% Multiplayer-Safe Runtime:** `pr_opti.dll`, `pr_qol.dll`, `d3d9.dll`, and `BF2OpenAL.dll` are strictly **client-side CPU, rendering, load-time, input, audio, and verified bugfix** improvements. They make zero gameplay, physics, hitbox, map, or netcode modifications and are designed for unmodified retail PR:BF2 v1.9.0.1 servers and full `rhooks.dll` coexistence (`pr_opti.dll` integrates its thread-safe `Memory.dll` allocator at runtime, leaving stock `Memory.dll` untouched on disk).
 
 ---
 
 ## Components
 
 ### 1. Runtime Optimization & QoL DLLs (`runtime/`)
-- **`pr_opti.dll` (`v1.2.1`, `runtime/pr_opti/`)** — Client-side CPU, renderer, and load-time optimizer: direct D3D9 `RaShader` binding & constant coalescing, lock-free hybrid-spin worker-thread culling/enqueue/OverGrowth/overlap, zero-rebuild `ObjectMgr` / `PhysicsNodeMgr` updates, and `L1`–`L8` load-time caches (`80 s → 26 s`). See [runtime_cpu_optimization.md](docs/architecture/runtime_cpu_optimization.md) and [load_time_optimization.md](docs/architecture/load_time_optimization.md).
-- **`pr_qol.dll` (`v0.4.1`, `runtime/pr_qol/`)** — Standalone, toggleable client-side QoL & verified retail PR bugfix pack covering Input & Aiming (Raw Input, dropped-tap/deadzone/quantization fixes, opt-in USA/ADS scaling), Network & Remote Interpolation, Frame Pacing & Latency, Graphics Clarity & 4km–8km Precision (16× AF, MSAA ATOC, 2048–4096 px stabilized shadows, double-precision WVP), Audio Fidelity (render-rate 3D listener, voice cap lift, HRTF/limiter), retail bugfixes, and desktop ergonomics. See [pr_qol.md](docs/architecture/pr_qol.md).
+- **`pr_opti.dll` (`v1.4.0`, `runtime/pr_opti/`)** — Client-side CPU, renderer, and load-time optimizer: runtime-integrated thread-safe `Memory.dll` slab+LFH allocator (stock `Memory.dll` untouched on disk), direct D3D9 `RaShader` binding & constant coalescing, physical-core-aware lock-free hybrid-spin worker-thread culling/enqueue/OverGrowth/overlap, zero-rebuild `ObjectMgr` / `PhysicsNodeMgr` updates, and `L1`–`L11` load-time caches (`80 s → 26 s`). See [runtime_cpu_optimization.md](docs/architecture/runtime_cpu_optimization.md) and [load_time_optimization.md](docs/architecture/load_time_optimization.md).
+- **`pr_qol.dll` (`v0.5.0`, `runtime/pr_qol/`)** — Standalone, toggleable client-side QoL & verified retail PR bugfix pack covering Input & Aiming (Raw Input, dropped-tap/deadzone/quantization fixes, opt-in USA/ADS scaling), Network & Remote Interpolation (opt-in), Frame Pacing & Latency, Graphics Clarity & 4km–8km Precision (16× AF, MSAA ATOC, 2048–4096 px stabilized shadows, double-precision WVP), Audio Fidelity (render-rate 3D listener, voice cap lift, HRTF/limiter), retail bugfixes, and desktop ergonomics. See [pr_qol.md](docs/architecture/pr_qol.md).
 - **`BF2OpenAL.dll` (`runtime/openal/`)** — Reproducible 32-bit Windows **OpenAL Soft 1.25.2** build (`ALSOFT_EAX=ON`, embedded Default HRTF, static runtime) with BF2/PR EAX & looping-buffer compatibility patches (LGPL-2.0+). See [pr_qol.md §2.5](docs/architecture/pr_qol.md#25-audio-fidelity--openal-soft-1252).
-- **`Memory.dll` (`runtime/memory_dll/`) & `d3d9.dll` (`runtime/loader/`)** — Drop-in thread-safe allocator replacing Refractor 2's main-thread-only `ChunkPools`, paired with a zero-overhead `d3d9.dll` loader shim supporting `d3d9_chain.dll` chaining. See [runtime/README.md](runtime/README.md) and the OpenBF2 source-port roadmap in [runtime/openbf2/README.md](runtime/openbf2/README.md).
+- **`d3d9.dll` (`runtime/loader/`) & `Memory.dll` reference (`runtime/memory_dll/`)** — Zero-overhead `d3d9.dll` loader shim supporting `d3d9_chain.dll` chaining (DXVK/ReShade), plus a standalone reference `Memory.dll` implementation and the OpenBF2 source-port roadmap in [runtime/openbf2/README.md](runtime/openbf2/README.md).
 
-### 2. PR Opti Manager (`manager/`, `v0.2.2`)
+### 2. PR Opti Manager (`manager/`, `v0.2.4`)
 Cross-platform Windows + Linux Rust + `egui` GUI & headless CLI installer/updater (SHA-256 verified GitHub Releases `manifest.json`), independent **PR Opti**, **PR QoL**, and **OpenAL Soft** install/restore, visual `pr_opti.ini` / `pr_qol.ini` editors, Wine/Proton `user.reg` helper, and live log diagnostics. See [manager/README.md](manager/README.md).
 
 ### 3. Offline Asset Optimization Toolchain (`offline/`)
@@ -34,8 +34,8 @@ The easiest way to install, configure, update, or cleanly uninstall the runtime 
 
 1. Download `pr-opti-manager-windows-x64.exe` or `pr-opti-manager-linux-x64` from the [GitHub Releases](https://github.com/eonflux7/prbf2-opti/releases) page (or build locally with `bash manager/build.sh`).
 2. Point the manager at your Project Reality installation directory (`PRBF2.exe`).
-3. Install **PR Opti** (`pr_opti.dll` + thread-safe `Memory.dll` + `d3d9.dll` loader), **PR QoL** (`pr_qol.dll`), and **OpenAL Soft** (`BF2OpenAL.dll`, included by default on full installs; toggleable independently or via `--no-openal`).
-   - Stock `Memory.dll` and `BF2OpenAL.dll` are automatically backed up to `.pr_opti_backup/` and restored cleanly on uninstall.
+3. Install **PR Opti** (`pr_opti.dll` + `d3d9.dll` loader; stock `Memory.dll` stays untouched on disk), **PR QoL** (`pr_qol.dll`), and **OpenAL Soft** (`BF2OpenAL.dll`, included by default on full installs; toggleable independently or via `--no-openal`).
+   - Stock `BF2OpenAL.dll` is automatically backed up to `.pr_opti_backup/` and restored cleanly on uninstall (and legacy installs that replaced `Memory.dll` automatically restore stock `Memory.dll` on upgrade).
    - Any existing third-party `d3d9.dll` (e.g. DXVK / ReShade) is preserved and chained via `d3d9_chain.dll`.
    - On Linux/Wine/Proton, the manager shows the exact `WINEDLLOVERRIDES="d3d9=n,b" %command%` launch option and can configure your prefix `user.reg`.
 
@@ -99,4 +99,4 @@ PRBENCH_PR_ROOT=/path/to/prbf2 python3 bench/prbench.py timedemo \
 
 ## License
 
-Released under the [MIT License](LICENSE). Third-party vendored libraries (`imgui`, `meshoptimizer`, `rgbcx`, `zlib`) retain their respective open-source licenses; the optional `BF2OpenAL.dll` build is derived from OpenAL Soft 1.25.2 under GNU LGPL v2+ (see `runtime/openal/`).
+Released under the [MIT License](LICENSE). Third-party vendored libraries (`imgui`, `meshoptimizer`, `rgbcx`, `zlib`) and bundled manager UI fonts (`Inter`, `IBM Plex Mono` under SIL OFL 1.1 in `manager/assets/fonts/`) retain their respective open-source licenses; the optional `BF2OpenAL.dll` build is derived from OpenAL Soft 1.25.2 under GNU LGPL v2+ (see `runtime/openal/`).

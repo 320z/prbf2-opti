@@ -11,12 +11,21 @@
 #endif
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 namespace prdiag {
 
 using LogFn = void (*)(const char* fmt, ...);
+
+// UTF-8 <-> UTF-16 Win32 path helpers (safe for non-ASCII Windows usernames and install paths)
+std::wstring utf8ToWide(const char* utf8);
+std::string wideToUtf8(const wchar_t* wide, size_t len = static_cast<size_t>(-1));
+std::string getModuleDirUtf8(HMODULE mod);
+std::string getEnvUtf8(const wchar_t* name);
+std::FILE* fopenUtf8(const char* utf8Path, const wchar_t* mode);
 
 // Known verified retail PR:BF2 v1.9.0.1 SHA-256 hashes (matches manager/src/constants.rs)
 inline constexpr const char* kRetailPrbf2ExeSha256 =
@@ -35,15 +44,21 @@ struct LogSink {
     std::string tag;
     bool enabled = true;
     bool fallbackUsed = false;
+    std::atomic<bool> detaching{false};
 
     // Initializes the log sink, rotating any existing log to `<stem>.prev.log` (unless PRBENCH_OUT_DIR
-    // is set), and falling back to %LOCALAPPDATA%\PROpti\logs\ if preferredDir is not writable.
+    // is set), and falling back to %LOCALAPPDATA%\PROpti\logs\ (then %TEMP%\PROpti\logs\) if preferredDir is not writable.
     void init(const char* preferredDir, const char* fileName, const char* tagName, bool enableLog);
 
+    // Marks the sink as detaching during ExitProcess (uses non-blocking TryAcquireSRWLockExclusive
+    // so DLL_PROCESS_DETACH stats flushes can never deadlock on a terminated thread's lock).
+    void setDetaching(bool v = true) noexcept { detaching.store(v, std::memory_order_release); }
+
     // Always formats with local timestamp + tag and flushes immediately.
-    void writev(const char* fmt, va_list ap, bool forceWrite = false);
+    void writev(const char* fmt, va_list ap, bool forceWrite = false, bool nonBlocking = false);
     void write(const char* fmt, ...);
     void writeForce(const char* fmt, ...);
+    void writeForceNoBlock(const char* fmt, ...);
 };
 
 struct ModuleFingerprint {

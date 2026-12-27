@@ -7,9 +7,11 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::constants::{
-    APP_NAME, APP_VERSION, CRASH_DUMP_FILE_NAME, CRASH_LOG_FILE_NAME, DLL_BF2_OPENAL, DLL_D3D9,
-    DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, DLL_PR_QOL, INI_FILE_NAME, LOADER_LOG_FILE_NAME,
-    LOG_FILE_NAME, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME, STATE_FILE_NAME,
+    APP_NAME, APP_VERSION, CRASH_DUMP_FILE_NAME, CRASH_LOG_FILE_NAME, CRASH_PREV_DUMP_FILE_NAME,
+    CRASH_PREV_LOG_FILE_NAME, DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI,
+    DLL_PR_QOL, INI_FILE_NAME, LOADER_LOG_FILE_NAME, LOADER_LOG_PREV_FILE_NAME, LOG_FILE_NAME,
+    LOG_PREV_FILE_NAME, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME, QOL_LOG_PREV_FILE_NAME,
+    STATE_FILE_NAME,
 };
 use crate::detect::find_file_ci;
 use crate::installer::InstallReport;
@@ -30,12 +32,25 @@ pub struct SupportBundleSummary {
     pub has_crash_report: bool,
 }
 
-/// Returns the fallback runtime log directory (`%LOCALAPPDATA%\PROpti\logs` on Windows).
+/// Returns the primary fallback runtime log directory (`%LOCALAPPDATA%\PROpti\logs` on Windows).
 pub fn fallback_log_dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("PROpti").join("logs"))
 }
 
-/// Resolves a runtime log or crash file, checking `game_dir` first and then the fallback directory.
+/// Returns all fallback runtime log directories in priority order (`%LOCALAPPDATA%\PROpti\logs`, then `%TEMP%\PROpti\logs`).
+pub fn fallback_log_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(d) = fallback_log_dir() {
+        out.push(d);
+    }
+    let tmp_dir = std::env::temp_dir().join("PROpti").join("logs");
+    if !out.iter().any(|p| p == &tmp_dir) {
+        out.push(tmp_dir);
+    }
+    out
+}
+
+/// Resolves a runtime log or crash file, checking `game_dir` first and then the fallback directories.
 pub fn resolve_runtime_log(game_dir: &Path, filename: &str) -> Option<ResolvedLog> {
     if let Some(p) = find_file_ci(game_dir, filename) {
         return Some(ResolvedLog {
@@ -43,7 +58,7 @@ pub fn resolve_runtime_log(game_dir: &Path, filename: &str) -> Option<ResolvedLo
             from_fallback: false,
         });
     }
-    if let Some(fb_dir) = fallback_log_dir() {
+    for fb_dir in fallback_log_dirs() {
         if let Some(p) = find_file_ci(&fb_dir, filename) {
             return Some(ResolvedLog {
                 path: p,
@@ -52,6 +67,29 @@ pub fn resolve_runtime_log(game_dir: &Path, filename: &str) -> Option<ResolvedLo
         }
     }
     None
+}
+
+/// Removes current and previous crash report / minidump files from `game_dir` and fallback log dirs.
+pub fn clear_crash_reports(game_dir: &Path) -> usize {
+    let mut removed = 0;
+    let names = [
+        CRASH_LOG_FILE_NAME,
+        CRASH_PREV_LOG_FILE_NAME,
+        CRASH_DUMP_FILE_NAME,
+        CRASH_PREV_DUMP_FILE_NAME,
+    ];
+    let mut dirs_to_check = vec![game_dir.to_path_buf()];
+    dirs_to_check.extend(fallback_log_dirs());
+    for dir in dirs_to_check {
+        for name in names {
+            if let Some(p) = find_file_ci(&dir, name) {
+                if fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
 }
 
 /// Reads a runtime log file in full (lossy UTF-8 so non-UTF8 Windows paths/drivers never fail).
@@ -78,19 +116,25 @@ pub fn format_io_error_with_uac_hint(action: &str, path: &Path, err: &io::Error)
     }
 }
 
-/// Best-effort username scrubbing for diagnostic summaries before users share them publicly.
-pub fn sanitize_path_for_report(path: &Path) -> String {
-    let mut s = path.display().to_string();
+/// Best-effort username scrubbing for text diagnostics and logs before users share them publicly.
+pub fn sanitize_text_for_report(input: &str) -> String {
+    let mut s = input.to_string();
     for env_key in ["USERNAME", "USER"] {
         if let Ok(user) = std::env::var(env_key) {
             let trimmed = user.trim();
             if trimmed.len() >= 2 {
                 s = s.replace(&format!("\\Users\\{}", trimmed), "\\Users\\<USER>");
+                s = s.replace(&format!("/Users/{}", trimmed), "/Users/<USER>");
                 s = s.replace(&format!("/home/{}", trimmed), "/home/<USER>");
             }
         }
     }
     s
+}
+
+/// Best-effort username scrubbing for diagnostic path summaries before users share them publicly.
+pub fn sanitize_path_for_report(path: &Path) -> String {
+    sanitize_text_for_report(&path.display().to_string())
 }
 
 /// Exports a single self-contained `.zip` support bundle containing all runtime logs, previous-session
@@ -116,20 +160,23 @@ pub fn export_support_bundle(
     // 1. Collect runtime logs & crash artifacts (from game_dir or fallback dir)
     let log_candidates = [
         LOG_FILE_NAME,
-        "pr_opti.prev.log",
+        LOG_PREV_FILE_NAME,
         QOL_LOG_FILE_NAME,
-        "pr_qol.prev.log",
+        QOL_LOG_PREV_FILE_NAME,
         LOADER_LOG_FILE_NAME,
-        "d3d9_loader.prev.log",
+        LOADER_LOG_PREV_FILE_NAME,
         CRASH_LOG_FILE_NAME,
+        CRASH_PREV_LOG_FILE_NAME,
         CRASH_DUMP_FILE_NAME,
+        CRASH_PREV_DUMP_FILE_NAME,
     ];
 
     let mut log_locations = Vec::new();
     for name in log_candidates {
         if let Some(res) = resolve_runtime_log(game_dir, name) {
+            let is_dmp = name == CRASH_DUMP_FILE_NAME || name == CRASH_PREV_DUMP_FILE_NAME;
             if let Ok(meta) = fs::metadata(&res.path) {
-                if name == CRASH_DUMP_FILE_NAME && meta.len() > MAX_DUMP_BYTES {
+                if is_dmp && meta.len() > MAX_DUMP_BYTES {
                     log_locations.push(format!(
                         "{}: skipped (size {} bytes exceeds {} MiB bundle cap)",
                         name,
@@ -143,17 +190,32 @@ pub fn export_support_bundle(
                 let arc_name = format!("logs/{}", name);
                 zip.start_file(&arc_name, opts)
                     .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
-                zip.write_all(&bytes)
-                    .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
-                if name == CRASH_LOG_FILE_NAME || name == CRASH_DUMP_FILE_NAME {
+                let payload_len = if is_dmp {
+                    zip.write_all(&bytes)
+                        .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
+                    bytes.len()
+                } else {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let scrubbed = sanitize_text_for_report(&text);
+                    zip.write_all(scrubbed.as_bytes())
+                        .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
+                    scrubbed.len()
+                };
+                if matches!(
+                    name,
+                    CRASH_LOG_FILE_NAME
+                        | CRASH_PREV_LOG_FILE_NAME
+                        | CRASH_DUMP_FILE_NAME
+                        | CRASH_PREV_DUMP_FILE_NAME
+                ) {
                     has_crash_report = true;
                 }
                 log_locations.push(format!(
                     "{}: included ({} bytes, source={})",
                     name,
-                    bytes.len(),
+                    payload_len,
                     if res.from_fallback {
-                        "fallback_localappdata"
+                        "fallback_dir"
                     } else {
                         "game_dir"
                     }
@@ -337,6 +399,10 @@ mod tests {
             .unwrap();
         assert!(summary.contains("PRBF2.exe"));
         assert!(summary.contains("Installed PR Opti"));
+
+        // Verify clear_crash_reports removes crash files cleanly
+        assert_eq!(clear_crash_reports(&dir), 1);
+        assert!(!dir.join(CRASH_LOG_FILE_NAME).exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

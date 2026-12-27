@@ -99,9 +99,11 @@ END
                 }
             }
         }
+        println!("cargo:warning=windres not found; Windows exe will lack embedded icon and version info");
     } else if target_env == "msvc" {
         let msvc_res = out_dir.join("manager_ver.res");
-        if let Ok(status) = Command::new("rc.exe")
+        let rc_tool = find_msvc_rc_exe();
+        if let Ok(status) = Command::new(&rc_tool)
             .arg("/fo")
             .arg(&msvc_res)
             .arg(&rc_path)
@@ -109,7 +111,43 @@ END
         {
             if status.success() {
                 println!("cargo:rustc-link-arg={}", msvc_res.display());
+                return;
+            }
+        }
+        println!(
+            "cargo:warning=rc.exe ({}) failed or not found; Windows exe will lack embedded icon and version info",
+            rc_tool.display()
+        );
+    }
+}
+
+fn find_msvc_rc_exe() -> PathBuf {
+    if Command::new("rc.exe")
+        .arg("/?")
+        .output()
+        .is_ok()
+    {
+        return PathBuf::from("rc.exe");
+    }
+    let pf86 = env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
+    let kits_bin = PathBuf::from(pf86).join(r"Windows Kits\10\bin");
+    if let Ok(entries) = fs::read_dir(&kits_bin) {
+        let mut versions: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        // Prefer newest SDK version first
+        versions.sort();
+        versions.reverse();
+        for ver_dir in versions {
+            for arch in ["x64", "x86"] {
+                let candidate = ver_dir.join(arch).join("rc.exe");
+                if candidate.is_file() {
+                    return candidate;
+                }
             }
         }
     }
+    PathBuf::from("rc.exe")
 }

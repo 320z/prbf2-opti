@@ -19,11 +19,16 @@ pub const DLL_D3D9_CHAIN: &str = "d3d9_chain.dll";
 pub const DLL_BF2_OPENAL: &str = "BF2OpenAL.dll";
 pub const INI_FILE_NAME: &str = "pr_opti.ini";
 pub const LOG_FILE_NAME: &str = "pr_opti.log";
+pub const LOG_PREV_FILE_NAME: &str = "pr_opti.prev.log";
 pub const QOL_INI_FILE_NAME: &str = "pr_qol.ini";
 pub const QOL_LOG_FILE_NAME: &str = "pr_qol.log";
+pub const QOL_LOG_PREV_FILE_NAME: &str = "pr_qol.prev.log";
 pub const LOADER_LOG_FILE_NAME: &str = "d3d9_loader.log";
+pub const LOADER_LOG_PREV_FILE_NAME: &str = "d3d9_loader.prev.log";
 pub const CRASH_LOG_FILE_NAME: &str = "pr_opti_crash.log";
+pub const CRASH_PREV_LOG_FILE_NAME: &str = "pr_opti_crash.prev.log";
 pub const CRASH_DUMP_FILE_NAME: &str = "pr_opti_crash.dmp";
+pub const CRASH_PREV_DUMP_FILE_NAME: &str = "pr_opti_crash.prev.dmp";
 
 pub const MANAGED_DLLS: [&str; 2] = [DLL_PR_OPTI, DLL_D3D9];
 pub const OPTIONAL_DLLS: [&str; 2] = [DLL_PR_QOL, DLL_BF2_OPENAL];

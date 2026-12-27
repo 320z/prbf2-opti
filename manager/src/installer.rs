@@ -6,9 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config_ini::PrOptiConfig;
 use crate::constants::{
-    BACKUP_DIR_NAME, DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI, DLL_PR_QOL,
-    INI_FILE_NAME, KNOWN_GAME_VERSIONS, LOG_FILE_NAME, MEMORY_BACKUP_NAME, OPENAL_BACKUP_NAME,
-    QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME, STATE_FILE_NAME,
+    BACKUP_DIR_NAME, CRASH_DUMP_FILE_NAME, CRASH_LOG_FILE_NAME, CRASH_PREV_DUMP_FILE_NAME,
+    CRASH_PREV_LOG_FILE_NAME, DLL_BF2_OPENAL, DLL_D3D9, DLL_D3D9_CHAIN, DLL_MEMORY, DLL_PR_OPTI,
+    DLL_PR_QOL, INI_FILE_NAME, KNOWN_GAME_VERSIONS, LOADER_LOG_FILE_NAME,
+    LOADER_LOG_PREV_FILE_NAME, LOG_FILE_NAME, LOG_PREV_FILE_NAME, MEMORY_BACKUP_NAME,
+    OPENAL_BACKUP_NAME, QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME, QOL_LOG_PREV_FILE_NAME,
+    STATE_FILE_NAME,
 };
 use crate::qol_ini::PrQolConfig;
 use crate::detect::{
@@ -763,7 +766,7 @@ pub fn uninstall_components(
         }
 
         if purge_config_and_log {
-            for name in [INI_FILE_NAME, LOG_FILE_NAME] {
+            for name in [INI_FILE_NAME, LOG_FILE_NAME, LOG_PREV_FILE_NAME] {
                 if let Some(p) = find_file_ci(game_dir, name) {
                     if fs::remove_file(&p).is_ok() {
                         log.push(format!("Removed {}", name));
@@ -788,7 +791,7 @@ pub fn uninstall_components(
         }
 
         if purge_config_and_log {
-            for name in [QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME] {
+            for name in [QOL_INI_FILE_NAME, QOL_LOG_FILE_NAME, QOL_LOG_PREV_FILE_NAME] {
                 if let Some(p) = find_file_ci(game_dir, name) {
                     if fs::remove_file(&p).is_ok() {
                         log.push(format!("Removed {}", name));
@@ -884,6 +887,23 @@ pub fn uninstall_components(
             st.installed_hashes.remove(DLL_D3D9);
             st.chained_existing_d3d9 = false;
             st.chained_d3d9_sha256 = None;
+        }
+
+        if purge_config_and_log {
+            for name in [
+                LOADER_LOG_FILE_NAME,
+                LOADER_LOG_PREV_FILE_NAME,
+                CRASH_LOG_FILE_NAME,
+                CRASH_PREV_LOG_FILE_NAME,
+                CRASH_DUMP_FILE_NAME,
+                CRASH_PREV_DUMP_FILE_NAME,
+            ] {
+                if let Some(p) = find_file_ci(game_dir, name) {
+                    if fs::remove_file(&p).is_ok() {
+                        log.push(format!("Removed {}", name));
+                    }
+                }
+            }
         }
     }
 

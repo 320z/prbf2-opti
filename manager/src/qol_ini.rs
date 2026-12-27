@@ -216,6 +216,7 @@ impl PrQolConfig {
 
     pub fn parse(content: &str) -> Self {
         let mut cfg = Self::recommended();
+        let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         for raw_line in content.lines() {
             let line = raw_line
                 .split([';', '#'])
@@ -705,5 +706,13 @@ mod tests {
             assert!(!cfg.shadow_stabilize);
             assert_eq!(cfg.audio_hrtf, 0);
         }
+    }
+
+    #[test]
+    fn qol_strips_utf8_bom_on_first_line() {
+        let parsed = PrQolConfig::parse("\u{FEFF}enabled = 0\nraw_input = 0\n");
+        assert!(!parsed.enabled);
+        assert!(!parsed.raw_input);
+        assert!(parsed.extra_lines.is_empty());
     }
 }

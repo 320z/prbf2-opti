@@ -16,8 +16,8 @@ The bundle automatically collects (from both your PR:BF2 folder and the `%LOCALA
 - `pr_opti.log` / `pr_opti.prev.log` (CPU/renderer/load-time hooks, hardware & overlay census, `Memory.dll` check)
 - `pr_qol.log` / `pr_qol.prev.log` (QoL hooks, OpenAL Soft / graphics / input telemetry)
 - `d3d9_loader.log` / `d3d9_loader.prev.log` (DLL loader chain, GPU adapter & driver version, `LoadLibrary` errors)
-- `pr_opti_crash.log` and `pr_opti_crash.dmp` (if the game crashed with an unhandled exception)
-- `pr_opti.ini`, `pr_qol.ini`, `.pr_opti_state.json`, and full SHA-256 verification of installed DLLs
+- `pr_opti_crash.log` / `pr_opti_crash.prev.log` and `pr_opti_crash.dmp` / `pr_opti_crash.prev.dmp` (if the game crashed with an unhandled exception; crash reports automatically rotate to `.prev` for one clean session and clear on the next clean launch)
+- `pr_opti.ini`, `pr_qol.ini`, `.pr_opti_state.json`, and full SHA-256 verification of installed DLLs (usernames in paths are automatically scrubbed from text logs and summaries)
 
 ---
 
@@ -37,6 +37,7 @@ Your PR:BF2 folder is inside a Windows-protected directory (such as `C:\Program 
 
 ### PRLauncher file check / PR update
 - **Stock `Memory.dll` untouched:** `pr_opti.dll` integrates its thread-safe slab+LFH allocator into retail `Memory.dll` at runtime and never modifies `Memory.dll` on disk, so PRLauncher hash checks pass cleanly without needing a whitelist. If upgrading from an older PR Opti install that replaced `Memory.dll`, PR Opti Manager automatically restores stock `Memory.dll` from `.pr_opti_backup/Memory.dll.stock`. If an unverified/unknown `Memory.dll` cannot be hooked, `pr_opti.dll` automatically disables Tier 2 multithreading (`mt_cull`, `mt_enqueue`, `mt_overlap`, `mt_overgrowth`) to prevent crashes and logs a warning in `pr_opti.log`.
+- **OpenAL Soft (`BF2OpenAL.dll`) & PRLauncher verify:** If you run PRLauncher's file integrity repair while OpenAL Soft is installed, PRLauncher may restore the stock 2005 Creative `BF2OpenAL.dll`. PR Opti Manager will detect this cleanly as *Modified Externally* so you can reinstall OpenAL Soft with one click (or leave stock `BF2OpenAL.dll` in place).
 - **PR:BF2 binary updated (`PRBF2.exe` / `RendDX9.dll` hash mismatch):** Both `pr_opti.dll` and `pr_qol.dll` automatically stand down cleanly on unverified game binaries to avoid half-patched crashes. Check PR Opti Manager for an updated release. (Advanced testers can set `allow_unverified=1` in `pr_opti.ini` / `pr_qol.ini`.)
 
 ### ReShade, DXVK, or Third-Party Overlays (RTSS / Discord / Steam / NVIDIA / AMD)

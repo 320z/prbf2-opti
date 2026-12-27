@@ -42,4 +42,4 @@ python3 manager/scripts/package_release.py \
   --out dist/release
 ```
 
-Versions default automatically from `runtime/VERSION`, `runtime/pr_qol/VERSION`, and `manager/Cargo.toml`. When publishing to GitHub, update `DEFAULT_GITHUB_REPO` in `manager/src/constants.rs` and push a `v*` tag — `.github/workflows/release.yml` builds all 5 runtime DLLs (including OpenAL Soft `BF2OpenAL.dll`) plus Linux & Windows manager binaries and publishes the GitHub Release automatically.
+Versions default automatically from `runtime/VERSION`, `runtime/pr_qol/VERSION`, and `manager/Cargo.toml`. When publishing to GitHub, verify `DEFAULT_GITHUB_REPO` in `manager/src/constants.rs` and push a `v*` tag — `.github/workflows/release.yml` builds all shipping runtime DLLs (`pr_opti.dll`, `pr_qol.dll`, `d3d9.dll`, and OpenAL Soft `BF2OpenAL.dll`) plus Linux & Windows manager binaries and publishes the GitHub Release automatically.
