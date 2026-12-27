@@ -48,6 +48,48 @@ const ACCENT_SLATE: Color32 = Color32::from_rgb(112, 134, 164);
 
 const RIGHT_CONTROL_W: f32 = 204.0;
 
+const FONT_INTER_REGULAR: &str = "inter-regular";
+const FONT_INTER_SEMIBOLD: &str = "inter-semibold";
+const FONT_FAMILY_SEMIBOLD: &str = "semibold";
+
+fn semibold_family() -> egui::FontFamily {
+    egui::FontFamily::Name(FONT_FAMILY_SEMIBOLD.into())
+}
+
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+
+    fonts.font_data.insert(
+        FONT_INTER_REGULAR.to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+    );
+    fonts.font_data.insert(
+        FONT_INTER_SEMIBOLD.to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
+    );
+
+    let fallback_proportional = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut proportional = Vec::with_capacity(1 + fallback_proportional.len());
+    proportional.push(FONT_INTER_REGULAR.to_owned());
+    proportional.extend(fallback_proportional.iter().cloned());
+    fonts
+        .families
+        .insert(egui::FontFamily::Proportional, proportional);
+
+    let mut semibold = Vec::with_capacity(2 + fallback_proportional.len());
+    semibold.push(FONT_INTER_SEMIBOLD.to_owned());
+    semibold.push(FONT_INTER_REGULAR.to_owned());
+    semibold.extend(fallback_proportional);
+    fonts.families.insert(semibold_family(), semibold);
+
+    ctx.set_fonts(fonts);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
     Install,
@@ -670,7 +712,7 @@ impl eframe::App for ManagerApp {
                             ui.label(
                                 RichText::new("PR")
                                     .size(13.0)
-                                    .strong()
+                                    .family(semibold_family())
                                     .color(Color32::WHITE),
                             );
                         });
@@ -678,7 +720,7 @@ impl eframe::App for ManagerApp {
                     ui.label(
                         RichText::new(APP_NAME)
                             .size(17.5)
-                            .strong()
+                            .family(semibold_family())
                             .color(TEXT_PRIMARY),
                     );
                     pill_tag(ui, &format!("v{}", APP_VERSION), Color32::from_rgb(30, 37, 48), TEXT_MUTED);
@@ -716,7 +758,7 @@ impl eframe::App for ManagerApp {
                     ui.label(
                         RichText::new("PR:BF2 Folder")
                             .size(12.5)
-                            .strong()
+                            .family(semibold_family())
                             .color(TEXT_SECONDARY),
                     );
                     let right_reserve = if self.discovered_dirs.is_empty() {
@@ -879,7 +921,7 @@ impl eframe::App for ManagerApp {
                                     "{} v{} is available (current: v{})",
                                     APP_NAME, mgr_update.version, APP_VERSION
                                 ))
-                                .strong()
+                                .family(semibold_family())
                                 .color(Color32::from_rgb(148, 206, 255)),
                             );
                             ui.with_layout(
@@ -890,7 +932,7 @@ impl eframe::App for ManagerApp {
                                             self.busy.is_none(),
                                             egui::Button::new(
                                                 RichText::new("Update & Restart")
-                                                    .strong()
+                                                    .family(semibold_family())
                                                     .color(Color32::WHITE),
                                             )
                                             .fill(ACCENT_BLUE),
@@ -1158,7 +1200,7 @@ impl ManagerApp {
                         "Install / Update Both"
                     };
                     let all_btn = egui::Button::new(
-                        RichText::new(all_label).strong().color(Color32::WHITE),
+                        RichText::new(all_label).family(semibold_family()).color(Color32::WHITE),
                     )
                     .fill(ACCENT_BLUE)
                     .min_size(Vec2::new(158.0, 30.0));
@@ -1357,7 +1399,7 @@ impl ManagerApp {
                         ui.label(
                             RichText::new("Available:")
                                 .size(12.0)
-                                .strong()
+                                .family(semibold_family())
                                 .color(TEXT_SECONDARY),
                         );
                         pill_tag(
@@ -1420,7 +1462,7 @@ impl ManagerApp {
                     ui.label(
                         RichText::new("Activity Log")
                             .size(13.5)
-                            .strong()
+                            .family(semibold_family())
                             .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1463,7 +1505,7 @@ impl ManagerApp {
                 ui.label(
                     RichText::new("Presets")
                         .size(12.5)
-                        .strong()
+                        .family(semibold_family())
                         .color(TEXT_SECONDARY),
                 );
                 if ui.button("Recommended").clicked() {
@@ -1486,7 +1528,7 @@ impl ManagerApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let save_btn = egui::Button::new(
                         RichText::new("Save pr_opti.ini")
-                            .strong()
+                            .family(semibold_family())
                             .color(Color32::WHITE),
                     )
                     .fill(if self.ini_dirty {
@@ -1807,7 +1849,7 @@ impl ManagerApp {
                 ui.label(
                     RichText::new("Presets")
                         .size(12.5)
-                        .strong()
+                        .family(semibold_family())
                         .color(TEXT_SECONDARY),
                 );
                 if ui.button("Recommended").clicked() {
@@ -1826,7 +1868,7 @@ impl ManagerApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let save_btn = egui::Button::new(
                         RichText::new("Save pr_qol.ini")
-                            .strong()
+                            .family(semibold_family())
                             .color(Color32::WHITE),
                     )
                     .fill(if self.qol_dirty {
@@ -1870,7 +1912,7 @@ impl ManagerApp {
                 ui.label(
                     RichText::new("Section")
                         .size(12.0)
-                        .strong()
+                        .family(semibold_family())
                         .color(TEXT_MUTED),
                 );
                 for cat in QolCategory::ALL {
@@ -1893,7 +1935,7 @@ impl ManagerApp {
                     let btn = egui::Button::new(
                         RichText::new(cat.label())
                             .size(12.0)
-                            .strong()
+                            .family(semibold_family())
                             .color(text_col),
                     )
                     .fill(fill)
@@ -2272,7 +2314,7 @@ impl ManagerApp {
                                                             egui::Button::new(
                                                                 RichText::new("Open Install")
                                                                     .size(11.5)
-                                                                    .strong()
+                                                                    .family(semibold_family())
                                                                     .color(Color32::WHITE),
                                                             )
                                                             .fill(ACCENT_PURPLE)
@@ -2822,7 +2864,7 @@ impl ManagerApp {
             |ui| {
                 let btn = egui::Button::new(
                     RichText::new("Export Support Bundle (.zip)")
-                        .strong()
+                        .family(semibold_family())
                         .color(Color32::WHITE),
                 )
                 .fill(ACCENT_TEAL)
@@ -3233,6 +3275,8 @@ impl ManagerApp {
 // ===========================================================================
 
 fn configure_visuals(ctx: &egui::Context) {
+    configure_fonts(ctx);
+
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 5.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
@@ -3291,7 +3335,12 @@ fn nav_tab_button(
     } else {
         TEXT_SECONDARY
     };
-    let btn = egui::Button::new(RichText::new(text).size(12.5).strong().color(text_color))
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .size(12.5)
+            .family(semibold_family())
+            .color(text_color),
+    )
         .fill(fill)
         .stroke(stroke)
         .rounding(Rounding::same(6.0))
@@ -3343,7 +3392,7 @@ fn section_card_with_header_action(
             ui.label(
                 RichText::new(title)
                     .size(14.5)
-                    .strong()
+                    .family(semibold_family())
                     .color(TEXT_PRIMARY),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3595,7 +3644,7 @@ fn component_row(
                             ui.label(
                                 RichText::new(title)
                                     .size(13.5)
-                                    .strong()
+                                    .family(semibold_family())
                                     .color(TEXT_PRIMARY),
                             );
                             status_pill(ui, status_text, status_bg, status_fg);
@@ -3613,7 +3662,7 @@ fn component_row(
                         *out_secondary = true;
                     }
                     let pri_btn = egui::Button::new(
-                        RichText::new(primary_label).strong().color(Color32::WHITE),
+                        RichText::new(primary_label).family(semibold_family()).color(Color32::WHITE),
                     )
                     .fill(primary_fill)
                     .min_size(Vec2::new(88.0, 28.0));
