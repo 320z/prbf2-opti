@@ -18,6 +18,7 @@ use crate::installer::InstallReport;
 use crate::wine::check_d3d9_override;
 
 const MAX_DUMP_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB cap for minidumps
+const MAX_THIRD_PARTY_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB cap for ReShade.log
 
 #[derive(Debug, Clone)]
 pub struct ResolvedLog {
@@ -271,6 +272,32 @@ pub fn export_support_bundle(
         }
     }
 
+    // 1c. Collect ReShade.log from game_dir if present (diagnoses chained ReShade hook issues)
+    if let Some(reshade_log) = find_file_ci(game_dir, "ReShade.log") {
+        let too_large = fs::metadata(&reshade_log)
+            .map(|m| m.len() > MAX_THIRD_PARTY_LOG_BYTES)
+            .unwrap_or(false);
+        if too_large {
+            log_locations.push(format!(
+                "ReShade.log: skipped (exceeds {} MiB bundle cap)",
+                MAX_THIRD_PARTY_LOG_BYTES / (1024 * 1024)
+            ));
+        } else if let Ok(bytes) = fs::read(&reshade_log) {
+            let arc_name = "logs/ReShade.log".to_string();
+            zip.start_file(&arc_name, opts)
+                .map_err(|e| format!("ZIP error adding {}: {}", arc_name, e))?;
+            let text = String::from_utf8_lossy(&bytes);
+            let scrubbed = sanitize_text_for_report(&text);
+            zip.write_all(scrubbed.as_bytes())
+                .map_err(|e| format!("ZIP write error on {}: {}", arc_name, e))?;
+            log_locations.push(format!(
+                "ReShade.log: included ({} bytes, source=game_dir)",
+                scrubbed.len()
+            ));
+            included.push(arc_name);
+        }
+    }
+
     // 2. Collect config files and manager state from game_dir
     for name in [INI_FILE_NAME, QOL_INI_FILE_NAME, STATE_FILE_NAME] {
         if let Some(p) = find_file_ci(game_dir, name) {
@@ -422,6 +449,7 @@ mod tests {
         let pr_bin = dir.join("mods").join("pr").join("bin");
         fs::create_dir_all(&pr_bin).unwrap();
         fs::write(pr_bin.join("PRLauncher.log"), b"PRLauncher started\n").unwrap();
+        fs::write(dir.join("ReShade.log"), b"INFO | Initializing crosire's ReShade\n").unwrap();
 
         let report = inspect_install(&dir, None);
         let zip_path = dir.join("bundle.zip");
@@ -440,6 +468,7 @@ mod tests {
         assert!(res.included_files.iter().any(|f| f == "logs/d3d9_loader.log"));
         assert!(res.included_files.iter().any(|f| f == "logs/pr_opti_crash.log"));
         assert!(res.included_files.iter().any(|f| f == "logs/PRLauncher.log"));
+        assert!(res.included_files.iter().any(|f| f == "logs/ReShade.log"));
         assert!(res.included_files.iter().any(|f| f == "config/pr_opti.ini"));
 
         let f = File::open(&zip_path).unwrap();

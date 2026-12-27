@@ -17,6 +17,7 @@ The bundle automatically collects (from both your PR:BF2 folder and the `%LOCALA
 - `pr_qol.log` / `pr_qol.prev.log` (QoL hooks, OpenAL Soft / graphics / input telemetry)
 - `d3d9_loader.log` / `d3d9_loader.prev.log` (DLL loader chain, GPU adapter & driver version, `LoadLibrary` errors)
 - `PRLauncher.log` (from `mods/pr/bin/`, if present, for launcher hook/linking diagnostics)
+- `ReShade.log` (from your PR:BF2 folder, if present, for chained ReShade hook diagnostics)
 - `pr_opti_crash.log` / `pr_opti_crash.prev.log` and `pr_opti_crash.dmp` / `pr_opti_crash.prev.dmp` (if the game crashed with an unhandled exception; crash reports automatically rotate to `.prev` for one clean session and clear on the next clean launch)
 - `pr_opti.ini`, `pr_qol.ini`, `.pr_opti_state.json`, and full SHA-256 verification of installed DLLs (usernames in paths are automatically scrubbed from text logs and summaries)
 
@@ -42,7 +43,7 @@ Your PR:BF2 folder is inside a Windows-protected directory (such as `C:\Program 
 - **PR:BF2 binary updated (`PRBF2.exe` / `RendDX9.dll` hash mismatch):** Both `pr_opti.dll` and `pr_qol.dll` automatically stand down cleanly on unverified game binaries to avoid half-patched crashes. Check PR Opti Manager for an updated release. (Advanced testers can set `allow_unverified=1` in `pr_opti.ini` / `pr_qol.ini`.)
 
 ### ReShade, DXVK, or Third-Party Overlays (RTSS / Discord / Steam / NVIDIA / AMD)
-- **Existing `d3d9.dll` (ReShade / DXVK / dgVoodoo2):** PR Opti Manager automatically renames your pre-existing `d3d9.dll` to `d3d9_chain.dll` and chains through it. Check `d3d9_loader.log` to confirm `chained sibling d3d9_chain.dll`.
+- **Existing `d3d9.dll` (ReShade / DXVK / dgVoodoo2):** PR Opti Manager automatically renames your pre-existing `d3d9.dll` to `d3d9_chain.dll` and chains through it. For ReShade (without `[PROXY] EnableProxyLibrary=1`), `d3d9.dll` automatically preloads system `d3d9.dll` before `d3d9_chain.dll` so ReShade hooks system Direct3D9 cleanly in function-hook mode. Check `d3d9_loader.log` to confirm `ReShade/hook chain mode` (`d3d9_hooked=1`) or `chained sibling d3d9_chain.dll` (DXVK/dgVoodoo2/explicit ReShade `[PROXY]`).
 - **Overlays:** If you experience crashes on launch or Alt-Tab, temporarily disable RivaTuner (RTSS), MSI Afterburner, Discord, or NVIDIA/AMD overlays to check for D3D9 hook conflicts (loaded overlays are automatically listed under `overlays_or_ext=[...]` in `pr_opti.log`).
 
 ### Isolating a Crash or Visual/Input Issue (Fast Bisect)

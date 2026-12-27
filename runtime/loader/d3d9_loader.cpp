@@ -22,6 +22,8 @@
 #include <atomic>
 #include <cctype>
 #include <cstdarg>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +43,7 @@ constexpr size_t kPathCap = MAX_PATH * 2;
 
 HMODULE g_selfModule = nullptr;
 HMODULE g_realD3D9 = nullptr;
+HMODULE g_chainAddonDll = nullptr;
 HMODULE g_optDll = nullptr;
 HMODULE g_qolDll = nullptr;
 INIT_ONCE g_logInitOnce = INIT_ONCE_STATIC_INIT;
@@ -292,6 +295,230 @@ void logGpuAdapterOnce(IDirect3D9* d3d) {
     }
 }
 
+struct ChainDllInfo {
+    bool validPe = false;
+    bool hasDirect3DCreate9 = false;
+    bool isReShade = false;
+    bool isMultiApiHookDll = false;
+};
+
+size_t peRvaToOffset(uint32_t rva,
+                     const IMAGE_NT_HEADERS32* nt,
+                     const IMAGE_SECTION_HEADER* sections,
+                     uint16_t numSections,
+                     size_t fileSize) {
+    if (rva < nt->OptionalHeader.SizeOfHeaders && rva < fileSize) {
+        return rva;
+    }
+    for (uint16_t i = 0; i < numSections; ++i) {
+        const IMAGE_SECTION_HEADER& s = sections[i];
+        const uint32_t span = (s.Misc.VirtualSize > s.SizeOfRawData)
+                                  ? s.Misc.VirtualSize
+                                  : s.SizeOfRawData;
+        if (rva >= s.VirtualAddress && (rva - s.VirtualAddress) < span) {
+            const uint32_t rel = rva - s.VirtualAddress;
+            if (rel < s.SizeOfRawData && s.PointerToRawData <= fileSize - rel) {
+                return static_cast<size_t>(s.PointerToRawData) + static_cast<size_t>(rel);
+            }
+            return static_cast<size_t>(-1);
+        }
+    }
+    return static_cast<size_t>(-1);
+}
+
+// Inspect a sibling 32-bit PE DLL's export table before LoadLibraryW() so we can
+// identify ReShade (or similar multi-API hook DLLs) without running its DllMain.
+ChainDllInfo inspectChainDllExports(const wchar_t* path) {
+    ChainDllInfo info{};
+    HANDLE file = CreateFileW(path, GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return info;
+
+    LARGE_INTEGER liSize{};
+    if (!GetFileSizeEx(file, &liSize) ||
+        liSize.QuadPart < static_cast<LONGLONG>(sizeof(IMAGE_DOS_HEADER)) ||
+        liSize.QuadPart > static_cast<LONGLONG>(256u * 1024u * 1024u)) {
+        CloseHandle(file);
+        return info;
+    }
+    const size_t fileSize = static_cast<size_t>(liSize.QuadPart);
+
+    HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping) {
+        CloseHandle(file);
+        return info;
+    }
+    const uint8_t* base = static_cast<const uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+    if (!base) {
+        CloseHandle(mapping);
+        CloseHandle(file);
+        return info;
+    }
+
+    bool hasD3D11 = false;
+    bool hasDxgi = false;
+    bool hasOpengl = false;
+
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic == IMAGE_DOS_SIGNATURE &&
+        dos->e_lfanew >= static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) &&
+        static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS32) <= fileSize) {
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+        if (nt->Signature == IMAGE_NT_SIGNATURE &&
+            nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+            const uint16_t numSections = nt->FileHeader.NumberOfSections;
+            const size_t secOff = static_cast<size_t>(dos->e_lfanew) +
+                                  offsetof(IMAGE_NT_HEADERS32, OptionalHeader) +
+                                  nt->FileHeader.SizeOfOptionalHeader;
+            const size_t secBytes = static_cast<size_t>(numSections) * sizeof(IMAGE_SECTION_HEADER);
+            if (secOff <= fileSize && secBytes <= fileSize - secOff) {
+                info.validPe = true;
+                const auto* sections = reinterpret_cast<const IMAGE_SECTION_HEADER*>(base + secOff);
+                if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXPORT) {
+                    const IMAGE_DATA_DIRECTORY& expDirRef =
+                        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+                    if (expDirRef.VirtualAddress != 0 && expDirRef.Size != 0) {
+                        const size_t expOff = peRvaToOffset(expDirRef.VirtualAddress, nt, sections,
+                                                            numSections, fileSize);
+                        if (expOff != static_cast<size_t>(-1) &&
+                            sizeof(IMAGE_EXPORT_DIRECTORY) <= fileSize - expOff) {
+                            const auto* expDir =
+                                reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + expOff);
+                            const uint32_t numNames = expDir->NumberOfNames < 65536u
+                                                          ? expDir->NumberOfNames
+                                                          : 65536u;
+                            const size_t namesOff = peRvaToOffset(expDir->AddressOfNames, nt,
+                                                                  sections, numSections, fileSize);
+                            if (namesOff != static_cast<size_t>(-1) &&
+                                static_cast<size_t>(numNames) * sizeof(uint32_t) <= fileSize - namesOff) {
+                                const auto* nameRvas =
+                                    reinterpret_cast<const uint32_t*>(base + namesOff);
+                                for (uint32_t i = 0; i < numNames; ++i) {
+                                    const size_t sOff = peRvaToOffset(nameRvas[i], nt, sections,
+                                                                      numSections, fileSize);
+                                    if (sOff == static_cast<size_t>(-1) || sOff >= fileSize) continue;
+                                    const char* name = reinterpret_cast<const char*>(base + sOff);
+                                    const size_t maxLen = (fileSize - sOff) < 256u ? (fileSize - sOff) : 256u;
+                                    if (std::memchr(name, '\0', maxLen) == nullptr) continue;
+
+                                    if (std::strcmp(name, "Direct3DCreate9") == 0) {
+                                        info.hasDirect3DCreate9 = true;
+                                    } else if (std::strcmp(name, "ReShadeVersion") == 0 ||
+                                               std::strcmp(name, "ReShadeRegisterAddon") == 0 ||
+                                               std::strcmp(name, "ReShadeLogMessage") == 0) {
+                                        info.isReShade = true;
+                                    } else if (std::strcmp(name, "D3D11CreateDevice") == 0) {
+                                        hasD3D11 = true;
+                                    } else if (std::strcmp(name, "CreateDXGIFactory") == 0) {
+                                        hasDxgi = true;
+                                    } else if (std::strcmp(name, "wglCreateContext") == 0) {
+                                        hasOpengl = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    info.isMultiApiHookDll = info.hasDirect3DCreate9 && hasD3D11 && hasDxgi && hasOpengl;
+
+    UnmapViewOfFile(base);
+    CloseHandle(mapping);
+    CloseHandle(file);
+    return info;
+}
+
+bool trimQuotesAndSpaceW(wchar_t* buf) {
+    if (!buf || !buf[0]) return false;
+    wchar_t* start = buf;
+    while (*start == L' ' || *start == L'\t' || *start == L'"') ++start;
+    size_t len = std::wcslen(start);
+    while (len > 0 && (start[len - 1] == L' ' || start[len - 1] == L'\t' || start[len - 1] == L'"')) {
+        --len;
+    }
+    if (len == 0) {
+        buf[0] = L'\0';
+        return false;
+    }
+    if (start != buf) {
+        std::wmemmove(buf, start, len);
+    }
+    buf[len] = L'\0';
+    return true;
+}
+
+bool iniHasReShadeExplicitProxy(const wchar_t* iniPath) {
+    DWORD attrs = GetFileAttributesW(iniPath);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+    if (GetPrivateProfileIntW(L"PROXY", L"EnableProxyLibrary", 0, iniPath) == 0) {
+        return false;
+    }
+    wchar_t proxyLib[kPathCap] = {};
+    DWORD n = GetPrivateProfileStringW(L"PROXY", L"ProxyLibrary", L"", proxyLib,
+                                       static_cast<DWORD>(kPathCap), iniPath);
+    return n > 0 && trimQuotesAndSpaceW(proxyLib);
+}
+
+bool hasReShadeExplicitProxy(const wchar_t* modDir) {
+    wchar_t iniPath[kPathCap] = {};
+    if (!joinPathW(iniPath, kPathCap, modDir, L"ReShade.ini")) return false;
+    if (iniHasReShadeExplicitProxy(iniPath)) return true;
+
+    // Respect ReShade's [INSTALL] BasePath or RESHADE_BASE_PATH_OVERRIDE if configured.
+    wchar_t baseOverride[kPathCap] = {};
+    DWORD n = GetPrivateProfileStringW(L"INSTALL", L"BasePath", L"", baseOverride,
+                                       static_cast<DWORD>(kPathCap), iniPath);
+    if (n == 0 || !trimQuotesAndSpaceW(baseOverride)) {
+        if (!getEnvW(L"RESHADE_BASE_PATH_OVERRIDE", baseOverride, kPathCap) ||
+            !trimQuotesAndSpaceW(baseOverride)) {
+            return false;
+        }
+    }
+    wchar_t altBase[kPathCap] = {};
+    const bool isAbs = (baseOverride[0] == L'\\' || baseOverride[0] == L'/') ||
+                       (baseOverride[0] != L'\0' && baseOverride[1] == L':');
+    if (isAbs) {
+        int written = std::swprintf(altBase, kPathCap, L"%ls", baseOverride);
+        if (written <= 0 || static_cast<size_t>(written) >= kPathCap) return false;
+    } else if (!joinPathW(altBase, kPathCap, modDir, baseOverride)) {
+        return false;
+    }
+    wchar_t altIni[kPathCap] = {};
+    if (!joinPathW(altIni, kPathCap, altBase, L"ReShade.ini")) return false;
+    return iniHasReShadeExplicitProxy(altIni);
+}
+
+HMODULE loadSystemD3D9(char* outPathUtf8, size_t outPathCap) {
+    if (outPathUtf8 && outPathCap > 0) outPathUtf8[0] = '\0';
+    wchar_t sysDir[kPathCap] = {};
+    wchar_t fullPath[kPathCap] = {};
+    if (GetSystemDirectoryW(sysDir, static_cast<DWORD>(kPathCap)) == 0 ||
+        !joinPathW(fullPath, kPathCap, sysDir, L"d3d9.dll")) {
+        return nullptr;
+    }
+    if (outPathUtf8 && outPathCap > 0) {
+        wideToUtf8Buf(fullPath, outPathUtf8, outPathCap);
+    }
+    HMODULE m = LoadLibraryW(fullPath);
+    if (m && m == g_selfModule) {
+        return nullptr;
+    }
+    return m;
+}
+
+bool isLoadedReShadeModule(HMODULE m) {
+    if (!m) return false;
+    return GetProcAddress(m, "ReShadeVersion") != nullptr ||
+           GetProcAddress(m, "ReShadeRegisterAddon") != nullptr ||
+           GetProcAddress(m, "ReShadeLogMessage") != nullptr;
+}
+
 BOOL CALLBACK initRealD3D9Callback(PINIT_ONCE, PVOID, PVOID*) {
     ensureLogInit();
 
@@ -323,38 +550,96 @@ BOOL CALLBACK initRealD3D9Callback(PINIT_ONCE, PVOID, PVOID*) {
             joinPathW(chainPath, kPathCap, modDir, L"d3d9_chain.dll")) {
             DWORD attrs = GetFileAttributesW(chainPath);
             if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                HMODULE m = LoadLibraryW(chainPath);
-                if (m && m != g_selfModule) {
-                    if (GetProcAddress(m, "Direct3DCreate9") != nullptr) {
-                        g_realD3D9 = m;
-                        loaderLog("real d3d9: chained sibling d3d9_chain.dll (%p)", m);
+                const ChainDllInfo chainInfo = inspectChainDllExports(chainPath);
+                const bool needsSystemPreload =
+                    (chainInfo.isReShade || chainInfo.isMultiApiHookDll) &&
+                    !hasReShadeExplicitProxy(modDir);
+
+                if (needsSystemPreload) {
+                    // ReShade only activates export-proxy mode (auto-loading System32\d3d9.dll)
+                    // when its own DLL filename is literally "d3d9.dll". When renamed to
+                    // "d3d9_chain.dll", ReShade switches to function-hook mode and expects
+                    // System32\d3d9.dll to be loaded into the process. Calling ReShade's
+                    // Direct3DCreate9 export without System32\d3d9.dll loaded leaves ReShade's
+                    // trampoline NULL and crashes on launch. Preloading System32\d3d9.dll first
+                    // lets ReShade install its inline hooks synchronously inside DllMain, and
+                    // forwarding through System32\d3d9.dll enters ReShade cleanly while keeping
+                    // unhooked exports (D3DPERF_*, Direct3D9EnableMaximizedWindowedModeShim) intact.
+                    char sysPathUtf8[kPathCap * 2] = {};
+                    HMODULE sysD3D9 = loadSystemD3D9(sysPathUtf8, sizeof(sysPathUtf8));
+                    if (sysD3D9) {
+                        void* fnCreate9 = reinterpret_cast<void*>(GetProcAddress(sysD3D9, "Direct3DCreate9"));
+                        uint8_t prologueBefore[8] = {};
+                        if (fnCreate9) {
+                            std::memcpy(prologueBefore, fnCreate9, sizeof(prologueBefore));
+                        }
+
+                        HMODULE rs = LoadLibraryW(chainPath);
+                        if (rs && rs != g_selfModule) {
+                            g_chainAddonDll = rs;
+                            bool hooked = false;
+                            if (fnCreate9) {
+                                uint8_t prologueAfter[8] = {};
+                                std::memcpy(prologueAfter, fnCreate9, sizeof(prologueAfter));
+                                hooked = (std::memcmp(prologueBefore, prologueAfter, sizeof(prologueBefore)) != 0);
+                            }
+                            g_realD3D9 = sysD3D9;
+                            loaderLog("real d3d9: ReShade/hook chain mode — preloaded system \"%s\" (%p) then d3d9_chain.dll (%p, reshade_sym=%d, d3d9_hooked=%d)",
+                                      sysPathUtf8, sysD3D9, rs,
+                                      (chainInfo.isReShade || isLoadedReShadeModule(rs)) ? 1 : 0,
+                                      hooked ? 1 : 0);
+                        } else {
+                            loaderLog("WARN: failed loading ReShade d3d9_chain.dll (err=%lu); continuing with system \"%s\" (%p)",
+                                      static_cast<unsigned long>(GetLastError()), sysPathUtf8, sysD3D9);
+                            g_realD3D9 = sysD3D9;
+                        }
                     } else {
-                        loaderLog("WARN: d3d9_chain.dll missing Direct3DCreate9 export; falling back to system d3d9.dll");
-                        FreeLibrary(m);
+                        loaderLog("WARN: failed preloading system d3d9.dll before ReShade d3d9_chain.dll (err=%lu)",
+                                  static_cast<unsigned long>(GetLastError()));
                     }
                 } else {
-                    loaderLog("WARN: failed loading d3d9_chain.dll (err=%lu); falling back to system d3d9.dll",
-                              static_cast<unsigned long>(GetLastError()));
+                    HMODULE m = LoadLibraryW(chainPath);
+                    if (m && m != g_selfModule) {
+                        if (isLoadedReShadeModule(m) && !hasReShadeExplicitProxy(modDir)) {
+                            // Safety net for packed/obfuscated ReShade binaries whose on-disk export
+                            // table wasn't readable before LoadLibraryW: load System32\d3d9.dll now
+                            // so ReShade's delayed DLL notification/LoadLibrary hook attaches to it.
+                            g_chainAddonDll = m;
+                            char sysPathUtf8[kPathCap * 2] = {};
+                            HMODULE sysD3D9 = loadSystemD3D9(sysPathUtf8, sizeof(sysPathUtf8));
+                            if (sysD3D9) {
+                                g_realD3D9 = sysD3D9;
+                                loaderLog("real d3d9: late-detected ReShade in d3d9_chain.dll (%p); loaded system \"%s\" (%p)",
+                                          m, sysPathUtf8, sysD3D9);
+                            } else {
+                                loaderLog("WARN: late-detected ReShade in d3d9_chain.dll (%p) but failed loading system d3d9.dll (err=%lu)",
+                                          m, static_cast<unsigned long>(GetLastError()));
+                            }
+                        } else if (GetProcAddress(m, "Direct3DCreate9") != nullptr) {
+                            g_realD3D9 = m;
+                            loaderLog("real d3d9: chained sibling d3d9_chain.dll (%p)", m);
+                        } else {
+                            loaderLog("WARN: d3d9_chain.dll missing Direct3DCreate9 export; falling back to system d3d9.dll");
+                            FreeLibrary(m);
+                        }
+                    } else {
+                        loaderLog("WARN: failed loading d3d9_chain.dll (err=%lu); falling back to system d3d9.dll",
+                                  static_cast<unsigned long>(GetLastError()));
+                    }
                 }
             }
         }
     }
 
     if (!g_realD3D9) {
-        wchar_t sysDir[kPathCap] = {};
-        wchar_t fullPath[kPathCap] = {};
-        if (GetSystemDirectoryW(sysDir, static_cast<DWORD>(kPathCap)) > 0 &&
-            joinPathW(fullPath, kPathCap, sysDir, L"d3d9.dll")) {
-            char fullUtf8[kPathCap * 2] = {};
-            wideToUtf8Buf(fullPath, fullUtf8, sizeof(fullUtf8));
-            HMODULE m = LoadLibraryW(fullPath);
-            if (m && m != g_selfModule) {
-                g_realD3D9 = m;
-                loaderLog("real d3d9: loaded system \"%s\" (%p)", fullUtf8, m);
-            } else {
-                loaderLog("ERROR: failed loading system \"%s\" (err=%lu)",
-                          fullUtf8, static_cast<unsigned long>(GetLastError()));
-            }
+        char fullUtf8[kPathCap * 2] = {};
+        HMODULE m = loadSystemD3D9(fullUtf8, sizeof(fullUtf8));
+        if (m) {
+            g_realD3D9 = m;
+            loaderLog("real d3d9: loaded system \"%s\" (%p)", fullUtf8, m);
+        } else {
+            loaderLog("ERROR: failed loading system \"%s\" (err=%lu)",
+                      fullUtf8[0] ? fullUtf8 : "d3d9.dll", static_cast<unsigned long>(GetLastError()));
         }
     }
 
@@ -481,7 +766,11 @@ IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
     ensureOptDllLoaded();
     ensureQolDllLoaded();
     IDirect3D9* d3d = pDirect3DCreate9(SDKVersion);
-    logGpuAdapterOnce(d3d);
+    if (d3d) {
+        logGpuAdapterOnce(d3d);
+    } else if (isTargetGameProcess()) {
+        loaderLog("ERROR: Direct3DCreate9(0x%08X) returned NULL", SDKVersion);
+    }
     return d3d;
 }
 
@@ -492,6 +781,9 @@ HRESULT WINAPI Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3D) {
     HRESULT hr = pDirect3DCreate9Ex(SDKVersion, ppD3D);
     if (SUCCEEDED(hr) && ppD3D && *ppD3D) {
         logGpuAdapterOnce(*ppD3D);
+    } else if (isTargetGameProcess()) {
+        loaderLog("ERROR: Direct3DCreate9Ex(0x%08X) failed (hr=0x%08lX)",
+                  SDKVersion, static_cast<unsigned long>(hr));
     }
     return hr;
 }
