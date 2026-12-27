@@ -519,7 +519,7 @@ impl ManagerApp {
             (true, true, true) => "Uninstalling all components & restoring stock files...",
             (true, true, false) => "Uninstalling PR Opti + PR QoL & restoring stock files...",
             (true, false, true) => "Uninstalling PR Opti + OpenAL Soft & restoring stock DLLs...",
-            (true, false, false) => "Uninstalling PR Opti & restoring stock Memory.dll...",
+            (true, false, false) => "Uninstalling PR Opti...",
             (false, true, true) => "Uninstalling PR QoL + OpenAL Soft...",
             (false, true, false) => "Uninstalling PR QoL...",
             (false, false, true) => "Restoring stock Creative BF2OpenAL.dll...",
@@ -1030,7 +1030,7 @@ impl ManagerApp {
                     ui,
                     ACCENT_BLUE,
                     "PR Opti (Performance)",
-                    "pr_opti.dll + thread-safe Memory.dll — CPU/renderer parallelization & fast load times.",
+                    "pr_opti.dll — CPU/renderer parallelization, integrated thread-safe allocator & fast load times.",
                     &opti_txt,
                     opti_bg,
                     opti_fg,
@@ -1289,7 +1289,7 @@ impl ManagerApp {
                             {
                                 if let Some(dir) = rfd::FileDialog::new()
                                     .set_title(
-                                        "Select folder containing pr_opti.dll, Memory.dll, d3d9.dll",
+                                        "Select folder containing pr_opti.dll and d3d9.dll",
                                     )
                                     .pick_folder()
                                 {
@@ -1645,7 +1645,7 @@ impl ManagerApp {
                 ui,
                 ACCENT_TEAL,
                 "Tier 2 — Worker-Thread Parallelization",
-                Some("Distributes culling, draw enqueue, and audio/particles across worker threads (requires thread-safe Memory.dll)."),
+                Some("Distributes culling, draw enqueue, and audio/particles across worker threads (thread-safe allocator integrated at runtime)."),
                 |ui| {
                     changed |= setting_toggle(
                         ui,

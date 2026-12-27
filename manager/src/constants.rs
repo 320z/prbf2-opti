@@ -25,7 +25,7 @@ pub const LOADER_LOG_FILE_NAME: &str = "d3d9_loader.log";
 pub const CRASH_LOG_FILE_NAME: &str = "pr_opti_crash.log";
 pub const CRASH_DUMP_FILE_NAME: &str = "pr_opti_crash.dmp";
 
-pub const MANAGED_DLLS: [&str; 3] = [DLL_PR_OPTI, DLL_MEMORY, DLL_D3D9];
+pub const MANAGED_DLLS: [&str; 2] = [DLL_PR_OPTI, DLL_D3D9];
 pub const OPTIONAL_DLLS: [&str; 2] = [DLL_PR_QOL, DLL_BF2_OPENAL];
 
 /// Verified retail binary SHA-256 hashes for Project Reality: BF2 v1.9.0.1.

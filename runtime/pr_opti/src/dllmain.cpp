@@ -17,6 +17,7 @@
 #include "lifecycle.h"
 #include "light_mgr_opt.h"
 #include "load_opt.h"
+#include "memory_opt.h"
 #include "object_drawer_opt.h"
 #include "overgrowth_opt.h"
 #include "overlap_opt.h"
@@ -71,6 +72,7 @@ void logLine(const char* fmt, ...) {
 
 void logAllStatsOnce() {
     if (g_statsLogged.exchange(true, std::memory_order_acq_rel)) return;
+    propti::logMemoryOptStats(&logLine);
     propti::logLoadOptStats(&logLine);
     propti::logFileIndexStats(&logLine);
     propti::logConsoleOptStats(&logLine);
@@ -163,15 +165,20 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
-    // Critical safety guard: verify thread-safe Memory.dll before enabling any Tier 2 worker threads.
-    // Prevents crashes if PRLauncher restores stock Memory.dll or a manual install omits Memory.dll.
+    // Ensure a thread-safe Memory.dll allocator is active before enabling Tier 2 worker threads.
+    // If standalone custom Memory.dll is not loaded, integrate our thread-safe TLS slab+LFH
+    // allocator into stock retail Memory.dll at runtime (leaving stock Memory.dll untouched on disk).
     std::string memStatus;
-    const bool safeMem = prdiag::isThreadSafeMemoryDll(memMod, memStatus);
-    logLine("Memory.dll check: thread_safe=%d status=\"%s\"", safeMem ? 1 : 0, memStatus.c_str());
+    bool safeMem = prdiag::isThreadSafeMemoryDll(memMod, memStatus);
+    logLine("Memory.dll check: standalone_thread_safe=%d status=\"%s\"", safeMem ? 1 : 0, memStatus.c_str());
+    if (!safeMem) {
+        if (propti::installRuntimeMemoryAllocator(memMod, g_self, &logLine)) {
+            safeMem = true;
+        }
+    }
     if (!safeMem && (g_cfg.mtCullPrep || g_cfg.mtEnqueue || g_cfg.mtOverlap || g_cfg.mtOverGrowth)) {
-        logLine("WARN: stock or unverified Memory.dll detected; automatically disabling Tier 2 multithreading "
-                "(mt_cull/mt_enqueue/mt_overlap/mt_overgrowth -> 0) to prevent ChunkPools crash. "
-                "Reinstall PR Opti via PR Opti Manager to restore thread-safe Memory.dll.");
+        logLine("WARN: stock or unverified Memory.dll could not be hooked; automatically disabling Tier 2 multithreading "
+                "(mt_cull/mt_enqueue/mt_overlap/mt_overgrowth -> 0) to prevent ChunkPools crash.");
         g_cfg.mtCullPrep = false;
         g_cfg.mtEnqueue = false;
         g_cfg.mtOverlap = false;
@@ -285,6 +292,7 @@ void shutdownOnce() {
     propti::shutdownFrameOpt();
     propti::shutdownTexPrefetch();
     propti::resetRaShaderCaches();
+    propti::drainMemoryOptDeferredFrees();
     logAllStatsOnce();
 }
 
@@ -311,6 +319,7 @@ void notifyLevelReset() {
     resetLoadOptSessionCaches();
     invalidateConsoleCache();
     invalidatePrefetchCdCache();
+    drainMemoryOptDeferredFrees();
 }
 
 void notifyDeviceReset() {
@@ -355,7 +364,10 @@ PR_HOOK_ALIGN __declspec(dllexport) void WINAPI PrOpti_SetFrameInterpGuards(int 
 PR_HOOK_ALIGN BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         g_self = hinstDLL;
-        DisableThreadLibraryCalls(hinstDLL);
+        // Keep DLL_THREAD_DETACH notifications enabled so runtime memory_opt flushes
+        // exiting threads' TLS slab magazines back to central pools.
+    } else if (fdwReason == DLL_THREAD_DETACH) {
+        propti::onMemoryOptThreadDetach();
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         if (lpvReserved == nullptr) {
             shutdownOnce();

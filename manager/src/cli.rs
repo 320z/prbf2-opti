@@ -349,7 +349,7 @@ USAGE:
   pr-opti-manager status [OPTIONS]           Inspect installation & compatibility
   pr-opti-manager install [OPTIONS]          Install or repair runtime DLLs
   pr-opti-manager update [OPTIONS]           Update runtime DLLs
-  pr-opti-manager uninstall [OPTIONS]        Restore stock Memory.dll & remove DLLs
+  pr-opti-manager uninstall [OPTIONS]        Remove installed DLLs & restore any backups
   pr-opti-manager check-update [OPTIONS]     Check latest release manifest
   pr-opti-manager self-update [OPTIONS]      Update PR Opti Manager itself
   pr-opti-manager diag [OPTIONS]             Export a support bundle ZIP (logs, configs, hashes)
@@ -361,7 +361,7 @@ OPTIONS:
   --manifest-url <url>    Custom manifest.json URL (http/https/file)
   --local-dir <dir>       Install from local built DLL directory (e.g. runtime/build)
   --bundle <zip>          Install from a local pr-opti-runtime-*.zip bundle
-  --opti-only             Install/update/uninstall PR Opti (pr_opti.dll + Memory.dll) only
+  --opti-only             Install/update/uninstall PR Opti (pr_opti.dll) only
   --qol-only              Install/update/uninstall PR QoL (pr_qol.dll) only
   --openal-only           Install/update/uninstall OpenAL Soft (BF2OpenAL.dll) only
   --with-openal           Include OpenAL Soft (BF2OpenAL.dll) (default on full install; combine with --opti-only/--qol-only)

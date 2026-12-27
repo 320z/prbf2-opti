@@ -97,9 +97,9 @@ BF2Engine::mainLoop()  [Code/BF2/Game/Main/BF2Engine.cpp]
 
 ## 4. Implemented Architecture (`runtime/`)
 
-### Phase 0 — Thread-Safe Allocator (`runtime/memory_dll/Memory.dll`)
+### Phase 0 — Thread-Safe Allocator (`runtime/pr_opti/src/memory_opt.cpp` & standalone `runtime/memory_dll/`)
 - Retail `Memory.dll` allocates main-thread blocks from unsynchronized `ChunkPools` (`pooled = 1`) and **fatally aborts** if any worker thread ever calls `bf_free` on main-thread memory.
-- `runtime/memory_dll/` replaces `Memory.dll` with a clean 32-export ABI-compatible thread-safe allocator, unblocking all Tier 2 worker-thread optimizations with zero STL-ABI risk.
+- `pr_opti.dll` integrates a thread-safe per-thread TLS slab + Win32 LFH allocator directly into unmodified stock retail `Memory.dll` at runtime (`memory_opt.cpp`) via atomic 8-byte inline detours on `bf_free`, `getSizeOfAllocation`, and `bf_malloc`, discriminating post-hook allocations via bit 0 of the 4-byte header at `ptr - 4` (unconditionally cleared by stock `Memory.dll`) and safely deferring any rare worker-thread frees of pre-hook `ChunkPools` blocks back to the main thread. This leaves stock `Memory.dll` 100% untouched on disk (preserving PRLauncher file hash checks) while unblocking all Tier 2 worker-thread optimizations. A standalone drop-in `Memory.dll` reference remains in `runtime/memory_dll/` for A/B benchmarking.
 
 ### Tier 1 — Single-Threaded Algorithmic Fixes & Direct D3D9 Binding (`runtime/pr_opti/`)
 1. **Object Culling & Visibility (`object_drawer_opt.cpp`):**

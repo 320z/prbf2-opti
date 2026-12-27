@@ -21,7 +21,7 @@ pub struct RuntimeBundleInfo {
     /// Expected SHA-256 of the zip archive (empty when sourced from a local directory).
     #[serde(default)]
     pub sha256: String,
-    /// Expected per-DLL SHA-256 hashes (keyed by filename: `pr_opti.dll`, `Memory.dll`, `d3d9.dll`).
+    /// Expected per-DLL SHA-256 hashes (keyed by filename: `pr_opti.dll`, `d3d9.dll`, plus optional `pr_qol.dll` / `BF2OpenAL.dll`).
     #[serde(default)]
     pub files: BTreeMap<String, String>,
 }

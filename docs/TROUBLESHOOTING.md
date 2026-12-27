@@ -35,8 +35,8 @@ The bundle automatically collects (from both your PR:BF2 folder and the `%LOCALA
 ### "Access denied" when installing or saving settings in PR Opti Manager
 Your PR:BF2 folder is inside a Windows-protected directory (such as `C:\Program Files (x86)\Project Reality\Project Reality BF2`). Close `PRBF2.exe` / `PRLauncher.exe`, right-click `pr-opti-manager-windows-x64.exe`, and choose **Run as administrator**.
 
-### PRLauncher file check / PR update restored stock `Memory.dll` or `BF2OpenAL.dll`
-- **Stock `Memory.dll` detected:** `pr_opti.dll` automatically detects stock retail `Memory.dll` at startup, disables Tier 2 multithreading (`mt_cull`, `mt_enqueue`, `mt_overlap`, `mt_overgrowth`) to prevent crashes, and logs a warning in `pr_opti.log`. Re-open **PR Opti Manager** and click **Repair / Reinstall** on PR Opti.
+### PRLauncher file check / PR update
+- **Stock `Memory.dll` untouched:** `pr_opti.dll` integrates its thread-safe slab+LFH allocator into retail `Memory.dll` at runtime and never modifies `Memory.dll` on disk, so PRLauncher hash checks pass cleanly without needing a whitelist. If upgrading from an older PR Opti install that replaced `Memory.dll`, PR Opti Manager automatically restores stock `Memory.dll` from `.pr_opti_backup/Memory.dll.stock`. If an unverified/unknown `Memory.dll` cannot be hooked, `pr_opti.dll` automatically disables Tier 2 multithreading (`mt_cull`, `mt_enqueue`, `mt_overlap`, `mt_overgrowth`) to prevent crashes and logs a warning in `pr_opti.log`.
 - **PR:BF2 binary updated (`PRBF2.exe` / `RendDX9.dll` hash mismatch):** Both `pr_opti.dll` and `pr_qol.dll` automatically stand down cleanly on unverified game binaries to avoid half-patched crashes. Check PR Opti Manager for an updated release. (Advanced testers can set `allow_unverified=1` in `pr_opti.ini` / `pr_qol.ini`.)
 
 ### ReShade, DXVK, or Third-Party Overlays (RTSS / Discord / Steam / NVIDIA / AMD)

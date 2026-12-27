@@ -133,6 +133,7 @@ SRCS=(
   "$RT/pr_opti/src/hud_opt.cpp"
   "$RT/pr_opti/src/light_mgr_opt.cpp"
   "$RT/pr_opti/src/load_opt.cpp"
+  "$RT/pr_opti/src/memory_opt.cpp"
   "$RT/pr_opti/src/object_drawer_opt.cpp"
   "$RT/pr_opti/src/od_grid_cull.cpp"
   "$RT/pr_opti/src/od_occluders.cpp"

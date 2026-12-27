@@ -78,10 +78,7 @@ fn detect_repo_runtime_build() -> Option<PathBuf> {
         }
     }
     for p in probes {
-        if p.join("pr_opti.dll").is_file()
-            && p.join("Memory.dll").is_file()
-            && p.join("d3d9.dll").is_file()
-        {
+        if p.join("pr_opti.dll").is_file() && p.join("d3d9.dll").is_file() {
             return p.canonicalize().ok().or(Some(p));
         }
     }

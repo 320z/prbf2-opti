@@ -53,9 +53,9 @@ pub struct InstalledState {
     pub openal_version: Option<String>,
     pub installed_at_unix: u64,
     pub source_desc: String,
-    /// SHA-256 of each managed DLL we installed (`d3d9.dll`, plus `pr_opti.dll`/`Memory.dll`, `pr_qol.dll`, `BF2OpenAL.dll`).
+    /// SHA-256 of each managed DLL we installed (`d3d9.dll`, plus `pr_opti.dll`, `pr_qol.dll`, `BF2OpenAL.dll`).
     pub installed_hashes: BTreeMap<String, String>,
-    /// Original stock `Memory.dll` SHA-256 stored in `.pr_opti_backup/Memory.dll.stock`.
+    /// Legacy: original stock `Memory.dll` SHA-256 stored in `.pr_opti_backup/Memory.dll.stock` by pre-runtime-hook installs.
     pub memory_backup_sha256: Option<String>,
     /// Original stock `BF2OpenAL.dll` SHA-256 stored in `.pr_opti_backup/BF2OpenAL.dll.stock`.
     #[serde(default)]
@@ -253,7 +253,7 @@ pub fn inspect_install(game_dir: &Path, latest_manifest: Option<&ReleaseManifest
     let opti_health = inspect_component(
         state.as_ref().and_then(|s| s.effective_opti_version()),
         latest_manifest.map(|m| m.version.as_str()),
-        &[DLL_PR_OPTI, DLL_MEMORY, DLL_D3D9],
+        &[DLL_PR_OPTI, DLL_D3D9],
         check.pr_opti_dll_sha256.is_some(),
         DLL_PR_OPTI,
     );
@@ -366,12 +366,8 @@ pub fn install_components(
     if needs_d3d9 && !payload.dll_bytes.contains_key(DLL_D3D9) {
         return Err(format!("Staged payload is missing {}", DLL_D3D9));
     }
-    if components.opti {
-        for name in [DLL_PR_OPTI, DLL_MEMORY] {
-            if !payload.dll_bytes.contains_key(name) {
-                return Err(format!("Staged payload is missing {}", name));
-            }
-        }
+    if components.opti && !payload.dll_bytes.contains_key(DLL_PR_OPTI) {
+        return Err(format!("Staged payload is missing {}", DLL_PR_OPTI));
     }
     if components.qol && !payload.dll_bytes.contains_key(DLL_PR_QOL) {
         return Err(format!("Staged payload is missing {}", DLL_PR_QOL));
@@ -388,94 +384,65 @@ pub fn install_components(
         .as_ref()
         .and_then(|s| s.openal_backup_sha256.clone());
 
-    // 1. Only touch Memory.dll backup when installing PR Opti (PR QoL alone never touches stock Memory.dll!)
+    // 1. PR Opti integrates its thread-safe Memory.dll allocator at runtime and never modifies
+    //    stock Memory.dll on disk. If upgrading from a legacy install that previously replaced
+    //    Memory.dll and saved `.pr_opti_backup/Memory.dll.stock`, restore stock Memory.dll cleanly.
     if components.opti {
         let backup_dir = game_dir.join(BACKUP_DIR_NAME);
-        fs::create_dir_all(&backup_dir).map_err(|e| {
-            crate::support::format_io_error_with_uac_hint("Failed to create", &backup_dir, &e)
-        })?;
         let mem_backup_path = backup_dir.join(MEMORY_BACKUP_NAME);
-
-        let is_known_stock_hash = |h: &str| {
-            KNOWN_GAME_VERSIONS
-                .iter()
-                .any(|v| v.stock_memory_dll_sha256.eq_ignore_ascii_case(h))
-        };
-
-        if !mem_backup_path.is_file() {
-            let mut backed_up = false;
-
-            if !check.is_stock_memory_dll {
-                for manual_bak in [
-                    "Memory.dll.bak",
-                    "Memory.dll.orig",
-                    "Memory.dll.stock",
-                    "Memory.dll.vanilla",
-                ] {
-                    if let Some(bak_path) = find_file_ci(game_dir, manual_bak) {
-                        if let Ok(bak_hash) = sha256_file(&bak_path) {
-                            if is_known_stock_hash(&bak_hash) {
-                                fs::copy(&bak_path, &mem_backup_path).map_err(|e| {
-                                    format!(
-                                        "Failed copying manual stock backup {} to {}: {}",
-                                        bak_path.display(),
-                                        mem_backup_path.display(),
-                                        e
-                                    )
-                                })?;
-                                memory_backup_sha256 = Some(bak_hash);
-                                backed_up = true;
-                                log.push(format!(
-                                    "Adopted verified stock backup {} -> {}/{}",
-                                    manual_bak, BACKUP_DIR_NAME, MEMORY_BACKUP_NAME
-                                ));
-                                break;
-                            }
+        if mem_backup_path.is_file() {
+            if let Some(expected_hash) = memory_backup_sha256.as_deref() {
+                let actual = sha256_file(&mem_backup_path)
+                    .map_err(|e| format!("Failed hashing legacy backup Memory.dll: {}", e))?;
+                if !actual.eq_ignore_ascii_case(expected_hash) {
+                    return Err(
+                        "Legacy backup Memory.dll checksum mismatch; refusing to overwrite Memory.dll."
+                            .to_string(),
+                    );
+                }
+            }
+            let target_mem = game_dir.join(DLL_MEMORY);
+            let bytes = fs::read(&mem_backup_path)
+                .map_err(|e| format!("Failed reading legacy backup Memory.dll: {}", e))?;
+            write_atomic(&target_mem, &bytes)?;
+            let _ = fs::remove_file(&mem_backup_path);
+            let _ = fs::remove_dir(&backup_dir);
+            memory_backup_sha256 = None;
+            log.push(
+                "Restored stock Memory.dll from legacy backup (thread-safe allocator is now integrated at runtime in pr_opti.dll)"
+                    .to_string(),
+            );
+        } else if !check.is_stock_memory_dll {
+            // If a manual install left a verified stock Memory.dll.bak alongside custom Memory.dll,
+            // restore it automatically so PRLauncher file checks pass cleanly.
+            let is_known_stock_hash = |h: &str| {
+                KNOWN_GAME_VERSIONS
+                    .iter()
+                    .any(|v| v.stock_memory_dll_sha256.eq_ignore_ascii_case(h))
+            };
+            for manual_bak in [
+                "Memory.dll.bak",
+                "Memory.dll.orig",
+                "Memory.dll.stock",
+                "Memory.dll.vanilla",
+            ] {
+                if let Some(bak_path) = find_file_ci(game_dir, manual_bak) {
+                    if let Ok(bak_hash) = sha256_file(&bak_path) {
+                        if is_known_stock_hash(&bak_hash) {
+                            let target_mem = game_dir.join(DLL_MEMORY);
+                            let bytes = fs::read(&bak_path).map_err(|e| {
+                                format!("Failed reading {}: {}", bak_path.display(), e)
+                            })?;
+                            write_atomic(&target_mem, &bytes)?;
+                            log.push(format!(
+                                "Restored stock Memory.dll from verified {} (pr_opti.dll now integrates thread-safe Memory.dll at runtime)",
+                                manual_bak
+                            ));
+                            break;
                         }
                     }
                 }
             }
-
-            if !backed_up {
-                if let Some(current_mem_path) = find_file_ci(game_dir, DLL_MEMORY) {
-                    let cur_hash = sha256_file(&current_mem_path)
-                        .map_err(|e| format!("Failed hashing {}: {}", current_mem_path.display(), e))?;
-                    let already_ours = prev_state
-                        .as_ref()
-                        .and_then(|s| s.installed_hashes.get(DLL_MEMORY))
-                        .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash))
-                        || payload
-                            .dll_hashes
-                            .get(DLL_MEMORY)
-                            .is_some_and(|h| h.eq_ignore_ascii_case(&cur_hash));
-                    let manual_opti_already_present = prev_state.is_none()
-                        && check.pr_opti_dll_sha256.is_some()
-                        && !is_known_stock_hash(&cur_hash);
-
-                    if !already_ours && !manual_opti_already_present {
-                        fs::copy(&current_mem_path, &mem_backup_path).map_err(|e| {
-                            format!(
-                                "Failed to back up {} to {}: {}",
-                                current_mem_path.display(),
-                                mem_backup_path.display(),
-                                e
-                            )
-                        })?;
-                        memory_backup_sha256 = Some(cur_hash);
-                        log.push(format!(
-                            "Backed up original Memory.dll -> {}/{}",
-                            BACKUP_DIR_NAME, MEMORY_BACKUP_NAME
-                        ));
-                    } else if manual_opti_already_present {
-                        log.push(
-                            "Warning: adopting manual install without a verified stock Memory.dll backup (existing Memory.dll was not overwritten into backup)."
-                                .to_string(),
-                        );
-                    }
-                }
-            }
-        } else if memory_backup_sha256.is_none() {
-            memory_backup_sha256 = sha256_file(&mem_backup_path).ok();
         }
     }
 
@@ -634,13 +601,15 @@ pub fn install_components(
     }
     if components.opti {
         write_dll(DLL_PR_OPTI)?;
-        write_dll(DLL_MEMORY)?;
     }
     if components.qol {
         write_dll(DLL_PR_QOL)?;
     }
     if components.openal {
         write_dll(DLL_BF2_OPENAL)?;
+    }
+    if components.opti {
+        installed_hashes.remove(DLL_MEMORY);
     }
 
     // 4. Create default .ini files for installed components only if missing (never clobber user settings).
@@ -786,7 +755,10 @@ pub fn uninstall_components(
             let _ = fs::remove_file(&mem_backup_path);
             let _ = fs::remove_dir(&backup_dir);
             log.push("Restored stock Memory.dll from backup".to_string());
-        } else if state.as_ref().and_then(|s| s.effective_opti_version()).is_some() {
+        } else if state
+            .as_ref()
+            .is_some_and(|s| s.installed_hashes.contains_key(DLL_MEMORY))
+        {
             log.push("Warning: no stock Memory.dll backup found; left Memory.dll untouched".to_string());
         }
 
@@ -991,7 +963,6 @@ mod tests {
         let mut dll_hashes = BTreeMap::new();
         for (name, content) in [
             (DLL_PR_OPTI, b"opti-v1".as_slice()),
-            (DLL_MEMORY, b"new-memory-v1".as_slice()),
             (DLL_D3D9, b"loader-d3d9-v1".as_slice()),
         ] {
             dll_bytes.insert(name.to_string(), content.to_vec());
@@ -1006,12 +977,13 @@ mod tests {
             dll_hashes,
         };
 
-        // Install PR Opti only (since qol_version is None)
+        // Install PR Opti only -> leaves stock Memory.dll completely untouched on disk
         let log = install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
         assert!(!log.is_empty());
         assert_eq!(fs::read(dir.join("d3d9_chain.dll")).unwrap(), b"reshade-d3d9-bytes");
         assert_eq!(fs::read(dir.join("d3d9.dll")).unwrap(), b"loader-d3d9-v1");
-        assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"new-memory-v1");
+        assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"stock-memory-bytes");
+        assert!(!dir.join(BACKUP_DIR_NAME).join(MEMORY_BACKUP_NAME).exists());
         assert!(dir.join("pr_opti.ini").is_file());
 
         // Customize pr_opti.ini and verify update preserves it
@@ -1028,13 +1000,79 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("pr_opti.ini")).unwrap(), "threads=2\n");
         assert_eq!(fs::read(dir.join("pr_opti.dll")).unwrap(), b"opti-v2");
 
-        // Uninstall restores stock Memory.dll and original ReShade d3d9.dll
+        // Uninstall restores original ReShade d3d9.dll and keeps stock Memory.dll intact
         uninstall_runtime(&dir, true).unwrap();
         assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"stock-memory-bytes");
         assert_eq!(fs::read(dir.join("d3d9.dll")).unwrap(), b"reshade-d3d9-bytes");
         assert!(!dir.join("d3d9_chain.dll").exists());
         assert!(!dir.join("pr_opti.dll").exists());
         assert!(!dir.join("pr_opti.ini").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_from_legacy_custom_memory_restores_stock() {
+        let dir = make_temp_dir("legacy_memory_migration");
+        fs::write(dir.join("PRBF2.exe"), b"fake-exe").unwrap();
+        fs::write(dir.join("RendDX9.dll"), b"fake-rend").unwrap();
+        fs::write(dir.join("Memory.dll"), b"legacy-custom-memory-dll").unwrap();
+        fs::write(dir.join("pr_opti.dll"), b"opti-v130").unwrap();
+        fs::write(dir.join("d3d9.dll"), b"loader-d3d9-PR_OPTI_REAL_D3D9").unwrap();
+
+        let backup_dir = dir.join(BACKUP_DIR_NAME);
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::write(backup_dir.join(MEMORY_BACKUP_NAME), b"stock-memory-bytes").unwrap();
+
+        let mut legacy_hashes = BTreeMap::new();
+        legacy_hashes.insert(DLL_PR_OPTI.to_string(), sha256_bytes(b"opti-v130"));
+        legacy_hashes.insert(
+            DLL_MEMORY.to_string(),
+            sha256_bytes(b"legacy-custom-memory-dll"),
+        );
+        legacy_hashes.insert(
+            DLL_D3D9.to_string(),
+            sha256_bytes(b"loader-d3d9-PR_OPTI_REAL_D3D9"),
+        );
+        let legacy_state = InstalledState {
+            schema_version: 2,
+            version: "1.3.0".to_string(),
+            opti_version: Some("1.3.0".to_string()),
+            qol_version: None,
+            openal_version: None,
+            installed_at_unix: 1,
+            source_desc: "legacy".to_string(),
+            installed_hashes: legacy_hashes,
+            memory_backup_sha256: Some(sha256_bytes(b"stock-memory-bytes")),
+            openal_backup_sha256: None,
+            chained_existing_d3d9: false,
+            chained_d3d9_sha256: None,
+        };
+        save_state(&dir, &legacy_state).unwrap();
+
+        let mut dll_bytes = BTreeMap::new();
+        let mut dll_hashes = BTreeMap::new();
+        for (name, content) in [
+            (DLL_PR_OPTI, b"opti-v131-runtime-mem".as_slice()),
+            (DLL_D3D9, b"loader-d3d9-PR_OPTI_REAL_D3D9".as_slice()),
+        ] {
+            dll_bytes.insert(name.to_string(), content.to_vec());
+            dll_hashes.insert(name.to_string(), sha256_bytes(content));
+        }
+        let payload = StagedPayload {
+            version: "1.3.1".to_string(),
+            qol_version: None,
+            source_desc: "test".to_string(),
+            dll_bytes,
+            dll_hashes,
+        };
+
+        install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
+        assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"stock-memory-bytes");
+        assert!(!backup_dir.join(MEMORY_BACKUP_NAME).exists());
+        let st = load_state(&dir).unwrap();
+        assert!(st.memory_backup_sha256.is_none());
+        assert!(!st.installed_hashes.contains_key(DLL_MEMORY));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1077,16 +1115,16 @@ mod tests {
         assert_eq!(st1.effective_opti_version(), None);
         assert_eq!(st1.effective_qol_version(), Some("0.1.0"));
 
-        // 2. Add PR Opti on top -> both tracked with independent versions
+        // 2. Add PR Opti on top -> both tracked with independent versions; stock Memory.dll stays untouched
         install_components(&dir, &payload, InstallComponents::OPTI_ONLY, &[], true).unwrap();
         assert!(dir.join("pr_opti.dll").is_file());
         assert!(dir.join("pr_qol.dll").is_file());
-        assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"new-memory-v1");
+        assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"stock-memory-bytes");
         let st2 = load_state(&dir).unwrap();
         assert_eq!(st2.effective_opti_version(), Some("1.0.0a"));
         assert_eq!(st2.effective_qol_version(), Some("0.1.0"));
 
-        // 3. Uninstall PR Opti ONLY -> restores stock Memory.dll, keeps d3d9.dll + pr_qol.dll!
+        // 3. Uninstall PR Opti ONLY -> leaves stock Memory.dll untouched, keeps d3d9.dll + pr_qol.dll!
         uninstall_components(&dir, InstallComponents::OPTI_ONLY, true).unwrap();
         assert!(!dir.join("pr_opti.dll").exists());
         assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"stock-memory-bytes");
@@ -1209,12 +1247,12 @@ mod tests {
         };
 
         install_payload(&dir, &payload, &[], true).unwrap();
-        assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"new-memory-v1");
+        assert_eq!(fs::read(dir.join("Memory.dll")).unwrap(), b"stock-memory-bytes");
         assert_eq!(
             fs::read(dir.join("BF2OpenAL.dll")).unwrap(),
             b"openal-soft-1.25.2-alcResetDeviceSOFT"
         );
-        assert!(dir.join(BACKUP_DIR_NAME).join(MEMORY_BACKUP_NAME).is_file());
+        assert!(!dir.join(BACKUP_DIR_NAME).join(MEMORY_BACKUP_NAME).exists());
         assert!(dir.join(BACKUP_DIR_NAME).join(OPENAL_BACKUP_NAME).is_file());
 
         let rep = inspect_install(&dir, None);

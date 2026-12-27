@@ -18,7 +18,7 @@ pub struct PrOptiConfig {
     pub terrain: bool,
     pub hud_render: bool,
 
-    // Tier 2 (Worker-thread parallelization; requires thread-safe Memory.dll)
+    // Tier 2 (Worker-thread parallelization; thread-safe allocator integrated in pr_opti.dll)
     pub mt_cull: bool,
     pub mt_enqueue: bool,
     pub mt_overlap: bool,
@@ -212,7 +212,7 @@ impl PrOptiConfig {
         out.push_str(&format!("terrain={}\n", b(self.terrain)));
         out.push_str(&format!("hud_render={}\n\n", b(self.hud_render)));
 
-        out.push_str("# Tier 2: Multi-threaded worker parallelization (requires Memory.dll)\n");
+        out.push_str("# Tier 2: Multi-threaded worker parallelization\n");
         out.push_str(&format!("mt_cull={}\n", b(self.mt_cull)));
         out.push_str(&format!("mt_enqueue={}\n", b(self.mt_enqueue)));
         out.push_str(&format!("mt_overlap={}\n", b(self.mt_overlap)));

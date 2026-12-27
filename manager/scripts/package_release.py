@@ -12,7 +12,7 @@ import shutil
 import tomllib
 import zipfile
 
-MANAGED_DLLS = ("pr_opti.dll", "pr_qol.dll", "Memory.dll", "d3d9.dll")
+MANAGED_DLLS = ("pr_opti.dll", "pr_qol.dll", "d3d9.dll")
 OPTIONAL_DLLS = ("BF2OpenAL.dll",)
 OPTIONAL_TEXT_FILES = ("OpenAL-Soft-COPYING.txt", "OpenAL-Soft-NOTICE.txt")
 
