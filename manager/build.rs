@@ -6,6 +6,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/icon/pr-opti-manager.ico");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
@@ -23,11 +24,24 @@ fn main() {
     let pat = parts.get(2).copied().unwrap_or(0);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
+    let ico_path = manifest_dir
+        .join("assets")
+        .join("icon")
+        .join("pr-opti-manager.ico");
+    let ico_line = if ico_path.exists() {
+        format!(
+            "1 ICON \"{}\"\n",
+            ico_path.display().to_string().replace('\\', "/")
+        )
+    } else {
+        String::new()
+    };
     let rc_path = out_dir.join("manager_ver.rc");
     let res_path = out_dir.join("manager_ver.o");
 
     let rc_content = format!(
-        r#"#include <winver.h>
+        r#"{ico_line}#include <winver.h>
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION {maj},{min},{pat},0
 PRODUCTVERSION {maj},{min},{pat},0
@@ -57,6 +71,7 @@ BEGIN
   END
 END
 "#,
+        ico_line = ico_line,
         maj = maj,
         min = min,
         pat = pat,

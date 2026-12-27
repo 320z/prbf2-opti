@@ -50,6 +50,7 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(APP_NAME)
+            .with_icon(ui::app_icon_data())
             .with_inner_size([840.0, 680.0])
             .with_min_inner_size([680.0, 500.0]),
         ..Default::default()

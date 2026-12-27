@@ -48,6 +48,23 @@ const ACCENT_SLATE: Color32 = Color32::from_rgb(112, 134, 164);
 
 const RIGHT_CONTROL_W: f32 = 204.0;
 
+const ICON_W: u32 = 32;
+const ICON_H: u32 = 32;
+const ICON_RGBA: &[u8] = include_bytes!("../assets/icon/dogtags_32.rgba");
+
+pub fn app_icon_data() -> egui::IconData {
+    egui::IconData {
+        rgba: ICON_RGBA.to_vec(),
+        width: ICON_W,
+        height: ICON_H,
+    }
+}
+
+fn load_logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let image = egui::ColorImage::from_rgba_unmultiplied([ICON_W as usize, ICON_H as usize], ICON_RGBA);
+    ctx.load_texture("pr-opti-dogtags-logo", image, egui::TextureOptions::NEAREST)
+}
+
 const FONT_INTER_REGULAR: &str = "inter-regular";
 const FONT_INTER_SEMIBOLD: &str = "inter-semibold";
 const FONT_PLEX_MONO_REGULAR: &str = "plex-mono-regular";
@@ -219,6 +236,7 @@ pub struct ManagerApp {
 
     purge_config_on_uninstall: bool,
     busy: Option<String>,
+    logo_tex: egui::TextureHandle,
 
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
@@ -227,6 +245,7 @@ pub struct ManagerApp {
 impl ManagerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_visuals(&cc.egui_ctx);
+        let logo_tex = load_logo_texture(&cc.egui_ctx);
 
         let mut prefs = AppPreferences::load();
         let discovered_dirs = discover_pr_installs();
@@ -268,6 +287,7 @@ impl ManagerApp {
             status_banner: None,
             purge_config_on_uninstall: false,
             busy: None,
+            logo_tex,
             tx,
             rx,
         };
@@ -737,19 +757,11 @@ impl eframe::App for ManagerApp {
             .show(ctx, |ui| {
                 // Title row
                 ui.horizontal(|ui| {
-                    // Brand emblem
-                    egui::Frame::none()
-                        .fill(ACCENT_BLUE)
-                        .rounding(Rounding::same(5.0))
-                        .inner_margin(egui::Margin::symmetric(7.0, 2.0))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("PR")
-                                    .size(13.0)
-                                    .family(semibold_family())
-                                    .color(Color32::WHITE),
-                            );
-                        });
+                    // Brand emblem (crisp nearest-neighbor pixel art dog tags)
+                    ui.add(
+                        egui::Image::new(&self.logo_tex)
+                            .fit_to_exact_size(Vec2::splat(30.0)),
+                    );
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(APP_NAME)
