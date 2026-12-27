@@ -27,7 +27,7 @@
 #include <cstring>
 
 #ifndef PR_OPTI_VERSION_STR
-#define PR_OPTI_VERSION_STR "1.3.0"
+#define PR_OPTI_VERSION_STR "1.4.0"
 #endif
 #ifndef PR_OPTI_GIT_SHA_STR
 #define PR_OPTI_GIT_SHA_STR "unknown"
