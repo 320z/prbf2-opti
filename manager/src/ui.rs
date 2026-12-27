@@ -1772,7 +1772,7 @@ impl ManagerApp {
                         &mut self.ini_cfg.threads,
                         0..=16,
                         "Worker thread count",
-                        "0 = auto (clamped max 6); 4 is recommended for most modern CPUs.",
+                        "0 = auto (based on physical CPU cores, max 4); recommended for all CPUs.",
                         "threads",
                         "",
                     );

@@ -7,6 +7,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#include <windows.h>
+#endif
 
 namespace propti {
 
@@ -128,6 +136,53 @@ void parseIniFile(Config& cfg, const char* iniPath) {
 }
 
 } // namespace
+
+CpuTopology detectCpuTopology() {
+    static const CpuTopology cached = []() -> CpuTopology {
+        CpuTopology topo{};
+#ifdef _WIN32
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        const int logical = std::max(1, static_cast<int>(si.dwNumberOfProcessors));
+        topo.logicalCores = logical;
+
+        int physical = 0;
+        DWORD bufLen = 0;
+        GetLogicalProcessorInformation(nullptr, &bufLen);
+        if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && bufLen > 0) {
+            std::vector<uint8_t> buf(bufLen);
+            auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION*>(buf.data());
+            if (GetLogicalProcessorInformation(info, &bufLen)) {
+                const size_t count = bufLen / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION);
+                for (size_t i = 0; i < count; ++i) {
+                    if (info[i].Relationship == RelationProcessorCore) {
+                        ++physical;
+                    }
+                }
+            }
+        }
+        topo.physicalCores = (physical > 0) ? std::min(physical, logical) : logical;
+#endif
+        return topo;
+    }();
+    return cached;
+}
+
+int resolvePoolWorkerThreads(int configured, const CpuTopology& topo) {
+    if (configured > 0) {
+        return std::clamp(configured, 1, 16);
+    }
+    const int phys = (topo.physicalCores > 0) ? topo.physicalCores : std::max(1, topo.logicalCores);
+    return std::clamp(phys - 1, 0, 4);
+}
+
+int resolvePrefetchWorkerThreads(int configured, const CpuTopology& topo) {
+    if (configured > 0) {
+        return std::clamp(configured, 1, 6);
+    }
+    const int phys = (topo.physicalCores > 0) ? topo.physicalCores : std::max(1, topo.logicalCores);
+    return std::clamp(phys, 1, 4);
+}
 
 Config loadConfig(const char* iniPath) {
     Config cfg;

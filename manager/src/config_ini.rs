@@ -23,7 +23,7 @@ pub struct PrOptiConfig {
     pub mt_enqueue: bool,
     pub mt_overlap: bool,
     pub mt_overgrowth: bool,
-    pub threads: i32, // 0 = auto (clamped max 6), range 0..=16
+    pub threads: i32, // 0 = auto (physical-core-aware, max 4), range 0..=16
 
     // Load-time optimizations
     pub fast_gamespy_check: bool,
@@ -74,7 +74,7 @@ impl PrOptiConfig {
             mt_enqueue: true,
             mt_overlap: true,
             mt_overgrowth: true,
-            threads: 4,
+            threads: 0,
             fast_gamespy_check: true,
             skip_first_shader_reload: true,
             single_read_cfx: true,
@@ -328,6 +328,6 @@ mod tests {
     #[test]
     fn invalid_threads_keeps_default() {
         let parsed = PrOptiConfig::parse("threads=abc\n");
-        assert_eq!(parsed.threads, 4);
+        assert_eq!(parsed.threads, 0);
     }
 }

@@ -38,11 +38,26 @@ struct Config {
     bool optShaderFxCache = true;         // L10: persistent binary FX cache for ShaderManager/DiceEffect .fx compiles
     bool optFastUiTexLoad = true;         // L11: fast Swiff/UI D3DXCreateTextureFromFileInMemoryEx (skip CPU mipgen/dither)
 
-    int workerThreads = 4;       // 0 = auto (clamped physical/logical cores, max 6)
+    int workerThreads = 0;       // 0 = auto (physical-core-aware, max 4)
 };
 
+struct CpuTopology {
+    int physicalCores = 1;
+    int logicalCores = 1;
+};
+
+// Detect CPU physical and logical core counts (cached per process).
+CpuTopology detectCpuTopology();
+
+// Resolve worker count for per-frame ThreadPool (0 = auto -> clamp(physical - 1, 0, 4)).
+// Main thread participates as worker 0, so 1-core CPUs run inline with 0 extra workers.
+int resolvePoolWorkerThreads(int configured, const CpuTopology& topo);
+
+// Resolve worker count for L7v2 load-time ZIP prefetch (0 = auto -> clamp(physical, 1, 4)).
+int resolvePrefetchWorkerThreads(int configured, const CpuTopology& topo);
+
 // Parse config from optional pr_opti.ini (next to DLL) overlaid with PR_OPTI_FLAGS env var.
-// Example PR_OPTI_FLAGS: "cull=1,mt_cull=1,light_fast=1,threads=4,log=1"
+// Example PR_OPTI_FLAGS: "cull=1,mt_cull=1,light_fast=1,threads=0,log=1"
 Config loadConfig(const char* iniPath = nullptr);
 
 } // namespace propti

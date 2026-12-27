@@ -193,18 +193,11 @@ PR_HOOK_ALIGN BOOL CALLBACK initOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     propti::installTexPrefetchHooks(exeMod, rendMod, g_cfg, &logLine);
 
     if (rendMod && (g_cfg.mtCullPrep || g_cfg.mtEnqueue || g_cfg.mtOverGrowth)) {
-        int workers = g_cfg.workerThreads;
-        if (workers <= 0) {
-            SYSTEM_INFO si{};
-            GetSystemInfo(&si);
-            const int logical = static_cast<int>(si.dwNumberOfProcessors);
-            // Physical-core-aware cap so pool workers + async lanes + DXVK don't oversubscribe SMT siblings.
-            workers = (logical > 4) ? (logical / 2 - 1) : (logical > 1 ? logical - 1 : 1);
-            if (workers < 1) workers = 1;
-            if (workers > 4) workers = 4;
-        }
+        const propti::CpuTopology topo = propti::detectCpuTopology();
+        const int workers = propti::resolvePoolWorkerThreads(g_cfg.workerThreads, topo);
         g_pool.start(static_cast<uint32_t>(workers));
-        logLine("worker pool started: %u workers", g_pool.workerCount());
+        logLine("worker pool started: %u workers (cfg=%d phys=%d logical=%d)",
+                g_pool.workerCount(), g_cfg.workerThreads, topo.physicalCores, topo.logicalCores);
     }
 
     // Hook modules (Phase 1A/2A ObjectDrawer, Phase 1B LightManager, Phase 1C RaShader,

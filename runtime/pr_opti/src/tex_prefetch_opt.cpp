@@ -924,7 +924,9 @@ bool installTexPrefetchHooks(HMODULE exeMod, HMODULE rendMod, const Config& cfg,
         InitializeConditionVariable(&g_cvDone);
         g_syncInit = true;
     }
-    g_configuredWorkers = (cfg.workerThreads > 0) ? cfg.workerThreads : kNumPrefetchWorkers;
+    const CpuTopology topo = detectCpuTopology();
+    g_configuredWorkers = std::min(resolvePrefetchWorkerThreads(cfg.workerThreads, topo),
+                                   kMaxPrefetchWorkers);
 
     g_rendBase = reinterpret_cast<uintptr_t>(rendMod);
     uint8_t* callSite = reinterpret_cast<uint8_t*>(g_rendBase + proffsets::renddx9::kCallSite_TexSweepPostLoad);
