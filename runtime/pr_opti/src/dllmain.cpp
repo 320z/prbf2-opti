@@ -48,7 +48,7 @@ using FnStateMgrOnResetDevice = void (__attribute__((thiscall)) *)(void* self);
 FnStateMgrOnResetDevice g_origStateMgrOnResetDevice = nullptr;
 
 PR_HOOK_ALIGN void __attribute__((thiscall)) hookStateMgrOnLostDevice(void* self) {
-    propti::notifyDeviceReset();
+    propti::notifyDeviceLost();
     if (g_origStateMgrOnLostDevice) {
         g_origStateMgrOnLostDevice(self);
     }
@@ -308,6 +308,19 @@ void notifyLevelReset() {
     invalidateConsoleCache();
     invalidatePrefetchCdCache();
     drainMemoryOptDeferredFrees();
+}
+
+void notifyDeviceLost() {
+    prdiag::noteDeviceReset();
+    const uint32_t n = g_deviceResetCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 32) {
+        logLine("event: device_lost #%u", static_cast<unsigned>(n));
+    }
+    resetRaShaderCaches();
+    resetTerrainCaches();
+    resetEnqueueCaches();
+    resetHudOptCaches();
+    resetLightManagerCaches();
 }
 
 void notifyDeviceReset() {

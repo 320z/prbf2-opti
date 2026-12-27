@@ -405,11 +405,15 @@ IDirect3DVertexDeclaration9* InstDeclCache::getOrCreate(IDirect3DDevice9* dev,
 
     uint32_t baseCount = 0;
     uint32_t usedStreams = 0;
+    uint32_t maxUsedStream = 0;
     uint32_t usedTex = 0;
     for (UINT i = 0; i < num; ++i) {
         if (elems[i].Stream == 0xFF) break;
         ++baseCount;
-        if (elems[i].Stream < 16) usedStreams |= (1u << elems[i].Stream);
+        if (elems[i].Stream < 16) {
+            usedStreams |= (1u << elems[i].Stream);
+            if (elems[i].Stream > maxUsedStream) maxUsedStream = elems[i].Stream;
+        }
         if (elems[i].Usage == D3DDECLUSAGE_TEXCOORD && elems[i].UsageIndex < 16) {
             usedTex |= (1u << elems[i].UsageIndex);
         }
@@ -419,10 +423,13 @@ IDirect3DVertexDeclaration9* InstDeclCache::getOrCreate(IDirect3DDevice9* dev,
         return nullptr;
     }
 
+    // Pick the highest unused stream strictly above all geometry streams (typically stream 15
+    // on SM 3.0 GPUs). This guarantees ascending Stream order in D3DVERTEXELEMENT9[] and avoids
+    // colliding with RendDX9 StateManager's cached geometry streams (StaticMesh 0..5, Terrain 0..2).
     uint8_t instStream = 0xFF;
     const uint32_t maxStreams = std::min<uint32_t>(16u, ra::g_instMaxStreams);
-    for (uint32_t s = 1u; s < maxStreams; ++s) {
-        if ((usedStreams & (1u << s)) == 0) {
+    for (int s = static_cast<int>(maxStreams) - 1; s > static_cast<int>(maxUsedStream); --s) {
+        if ((usedStreams & (1u << static_cast<uint32_t>(s))) == 0) {
             instStream = static_cast<uint8_t>(s);
             break;
         }
@@ -500,15 +507,16 @@ void* InstanceBufferRing::map(IDirect3DDevice9* dev, uint32_t bytes, uint32_t& o
     }
 
     const uint32_t alignedOffset = (writeOffset + 15u) & ~15u;
-    const bool didDiscard = (alignedOffset + bytes > kCapacityBytes);
-    const uint32_t lockOffset = didDiscard ? 0u : alignedOffset;
-    const DWORD flags = didDiscard ? D3DLOCK_DISCARD : D3DLOCK_NOOVERWRITE;
+    const bool needDiscard = (writeOffset == 0u) || (alignedOffset + bytes > kCapacityBytes);
+    const uint32_t lockOffset = needDiscard ? 0u : alignedOffset;
+    const uint32_t lockBytes = needDiscard ? 0u : bytes; // 0,0 full-buffer discard avoids partial-rename driver quirks
+    const DWORD flags = needDiscard ? D3DLOCK_DISCARD : D3DLOCK_NOOVERWRITE;
 
     void* ptr = nullptr;
-    if (FAILED(vb->Lock(lockOffset, bytes, &ptr, flags)) || !ptr) {
+    if (FAILED(vb->Lock(lockOffset, lockBytes, &ptr, flags)) || !ptr) {
         return nullptr;
     }
-    if (didDiscard) {
+    if (needDiscard && writeOffset != 0u) {
         ++discards;
     }
     outByteOffset = lockOffset;
@@ -1081,30 +1089,65 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
 
     bool instVsBound = false;
     IDirect3DVertexDeclaration9* lastBoundInstDecl = nullptr;
-    IDirect3DVertexDeclaration9* lastOrigDecl = nullptr;
     uint8_t activeInstStream = 0xFF;
     uint32_t lastFreq0 = 0;
     bool stmWorldPsUploaded = false;
     bool stmLightsPsUploaded = false;
     uint32_t lastLightKey[9] = {};
 
+    // Restore stream s to match StateManager's exact mirror so subsequent draws that hit
+    // StateManager's streamVB[] cache can never observe a NULL vertex stream on native D3D9.
+    auto releaseInstStream = [&](uint8_t s) {
+        dev->SetStreamSourceFreq(s, 1u);
+        if (s < 16u) {
+            auto* smVBs     = reinterpret_cast<IDirect3DVertexBuffer9**>(smBase + kStateMgr_StreamVBBaseOff);
+            auto* smOffsets = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamOffsetBaseOff);
+            auto* smStrides = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamStrideBaseOff);
+            auto* smDirty   = reinterpret_cast<uint32_t*>(smBase + kStateMgr_StreamDirtyBaseOff);
+            if (smDirty[s] == 0u && smVBs[s] != nullptr) {
+                dev->SetStreamSource(s, smVBs[s], smOffsets[s], smStrides[s]);
+            } else {
+                dev->SetStreamSource(s, nullptr, 0, 0);
+                if (smDirty[s] == 0u) {
+                    smVBs[s] = nullptr;
+                    smOffsets[s] = ~0u;
+                    smStrides[s] = ~0u;
+                }
+            }
+        } else {
+            dev->SetStreamSource(s, nullptr, 0, 0);
+        }
+    };
+
     auto restoreInstState = [&]() {
-        if (!instVsBound) return;
+        if (!instVsBound && activeInstStream == 0xFF && lastFreq0 == 0) return;
         if (lastFreq0 != 0) {
             dev->SetStreamSourceFreq(0, 1u);
             lastFreq0 = 0;
         }
         if (activeInstStream != 0xFF) {
-            dev->SetStreamSourceFreq(activeInstStream, 1u);
-            dev->SetStreamSource(activeInstStream, nullptr, 0, 0);
+            releaseInstStream(activeInstStream);
             activeInstStream = 0xFF;
         }
-        if (lastOrigDecl) {
-            dev->SetVertexDeclaration(lastOrigDecl);
+        if (instVsBound) {
+            auto* smDecl = *reinterpret_cast<IDirect3DVertexDeclaration9**>(smBase + kStateMgr_CurVDeclOff);
+            auto& smDeclDirty = *reinterpret_cast<uint32_t*>(smBase + kStateMgr_DirtyVDeclOff);
+            if (smDeclDirty == 0u && smDecl) {
+                dev->SetVertexDeclaration(smDecl);
+            } else {
+                smDeclDirty = 1u;
+            }
+            auto* smVs = *reinterpret_cast<IDirect3DVertexShader9**>(smBase + kStateMgr_CurVsOff);
+            auto& smVsDirty = *reinterpret_cast<uint32_t*>(smBase + kStateMgr_DirtyVsOff);
+            if (smVsDirty == 0u && smVs) {
+                dev->SetVertexShader(smVs);
+            } else {
+                dev->SetVertexShader(callOrigVs);
+                smVsDirty = 1u;
+            }
+            instVsBound = false;
+            lastBoundInstDecl = nullptr;
         }
-        dev->SetVertexShader(callOrigVs);
-        instVsBound = false;
-        lastBoundInstDecl = nullptr;
     };
 
     uint32_t failedBucket = numBuckets;
@@ -1140,8 +1183,7 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
 
             if (instDecl) {
                 if (activeInstStream != 0xFF && activeInstStream != instStream) {
-                    dev->SetStreamSourceFreq(activeInstStream, 1u);
-                    dev->SetStreamSource(activeInstStream, nullptr, 0, 0);
+                    releaseInstStream(activeInstStream);
                     activeInstStream = 0xFF;
                 }
 
@@ -1165,7 +1207,6 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
 
                 flushTemplateDirectOps(dev, eff, callPlan, rep0, globalConstBlk);
 
-                lastOrigDecl = origDecl;
                 if (!instVsBound) {
                     dev->SetVertexShader(callPlan->instProg.instVs);
                     instVsBound = true;
@@ -1219,17 +1260,21 @@ uint32_t executeInstancedWalkNear(RaShaderRaw* shader,
                     uploadInstBatchSharedState(dev, eff, callPlan, rep, globalConstBlk,
                                                stmWorldPsUploaded, stmLightsPsUploaded, lastLightKey);
 
-                    dev->SetStreamSource(instStream, g_instVbRing.vb,
-                                         callVbBaseOffset + runStart * strideBytes, strideBytes);
-                    if (runLen != lastFreq0) {
-                        dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | runLen);
-                        lastFreq0 = runLen;
+                    const uint32_t instOffsetBytes = callVbBaseOffset + runStart * strideBytes;
+                    if (g_instVbRing.vb && runLen > 0u &&
+                        dip.numVertices > 0 && dip.primitiveCount > 0 &&
+                        instOffsetBytes + runLen * strideBytes <= InstanceBufferRing::kCapacityBytes) {
+                        dev->SetStreamSource(instStream, g_instVbRing.vb, instOffsetBytes, strideBytes);
+                        if (runLen != lastFreq0) {
+                            dev->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | runLen);
+                            lastFreq0 = runLen;
+                        }
+                        dev->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
+                                                  static_cast<UINT>(dip.minIndex),
+                                                  static_cast<UINT>(dip.numVertices),
+                                                  static_cast<UINT>(dip.startIndexBase),
+                                                  static_cast<UINT>(dip.primitiveCount));
                     }
-                    dev->DrawIndexedPrimitive(dip.primType, dip.baseVertex,
-                                              static_cast<UINT>(dip.minIndex),
-                                              static_cast<UINT>(dip.numVertices),
-                                              static_cast<UINT>(dip.startIndexBase),
-                                              static_cast<UINT>(dip.primitiveCount));
                     if (g_profileEnabled) {
                         ++g_statInstBatches;
                         g_statInstInstances += runLen;

@@ -181,6 +181,7 @@ void shutdownOnce(bool underLoaderLock) {
     if (!g_initialized.load(std::memory_order_acquire)) return;
     if (g_shutdownDone.exchange(true, std::memory_order_acq_rel)) return;
     logAllStatsOnce();
+    prqol::shutdownInputQol();
     prqol::shutdownAudioQol();
     prqol::shutdownErgonomicsQol();
     prqol::shutdownFramePacer(underLoaderLock);

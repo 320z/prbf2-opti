@@ -223,7 +223,7 @@ LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return res;
     }
 
-    if (msg == WM_KILLFOCUS && isGameWnd) {
+    if ((msg == WM_KILLFOCUS || msg == WM_DESTROY) && isGameWnd) {
         updateFocusState(false, hwnd);
         return g_origWndProc(hwnd, msg, wParam, lParam);
     }

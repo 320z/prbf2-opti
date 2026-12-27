@@ -8,6 +8,7 @@
 namespace prqol {
 
 void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg, LogFn logFn);
+void shutdownInputQol();
 void logInputQolStats(LogFn logFn);
 
 } // namespace prqol

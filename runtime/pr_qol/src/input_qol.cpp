@@ -67,6 +67,64 @@ uint32_t g_deferredKeyUpCount = 0;
 const void* g_lastValidKbdHead = nullptr;
 std::atomic<bool> g_pendingMouseFocusReset{false};
 std::atomic<bool> g_mouseDeviceActive{false};
+std::atomic<bool> g_cursorClipped{false};
+std::atomic<uint64_t> g_cursorClipApplies{0};
+
+void releaseCursorClip() {
+    if (g_cursorClipped.exchange(false, std::memory_order_acq_rel)) {
+        ClipCursor(nullptr);
+    }
+}
+
+void updateCursorClip(bool mouseActive, uint32_t coopMode) {
+    // Retail PRBF2 relies on DirectInput8 DISCL_EXCLUSIVE (m_mode == 0) to confine the OS
+    // cursor while MouseDevice::m_active != 0. Reclaiming WM_INPUT via RegisterRawInputDevices
+    // lifts dinput8's cursor capture, allowing the hidden cursor to drift onto adjacent monitors
+    // on multi-monitor setups and unfocus the game on LMB click. Re-apply Win32 ClipCursor to
+    // the game window's client rect whenever Raw Input owns an active exclusive MouseDevice.
+    if (!mouseActive || coopMode != 0u || !isRawMouseRegistered() || !isAppFocused()) {
+        releaseCursorClip();
+        return;
+    }
+    HWND hwnd = getGameHwnd();
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || GetForegroundWindow() != hwnd) {
+        releaseCursorClip();
+        return;
+    }
+
+    RECT client{};
+    if (!GetClientRect(hwnd, &client) || client.right <= client.left || client.bottom <= client.top) {
+        releaseCursorClip();
+        return;
+    }
+    POINT tl{client.left, client.top};
+    POINT br{client.right, client.bottom};
+    if (!ClientToScreen(hwnd, &tl) || !ClientToScreen(hwnd, &br) || br.x <= tl.x || br.y <= tl.y) {
+        releaseCursorClip();
+        return;
+    }
+
+    RECT clip{tl.x, tl.y, br.x, br.y};
+    // Keep a 2px safety margin inside the client area so edge clicks never hit window borders,
+    // auto-hide taskbars, or the 1px seam into an adjacent monitor.
+    if ((clip.right - clip.left) > 16 && (clip.bottom - clip.top) > 16) {
+        clip.left += 2;
+        clip.top += 2;
+        clip.right -= 2;
+        clip.bottom -= 2;
+    }
+
+    RECT curClip{};
+    const bool alreadyClipped = g_cursorClipped.load(std::memory_order_acquire);
+    if (!alreadyClipped || !GetClipCursor(&curClip) ||
+        curClip.left != clip.left || curClip.top != clip.top ||
+        curClip.right != clip.right || curClip.bottom != clip.bottom) {
+        if (ClipCursor(&clip)) {
+            g_cursorClipped.store(true, std::memory_order_release);
+            g_cursorClipApplies.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
 
 // Delta-sigma fractional residual state for PlayerAction::set mouse-look axes (PIMouseLookX/Y)
 double g_axisQuantRem[2] = {0.0, 0.0};
@@ -227,6 +285,7 @@ void onRawInput(HRAWINPUT hRawInput) {
 
 void onFocusChanged(bool focused, HWND) {
     if (!focused) {
+        releaseCursorClip();
         g_pendingMouseFocusReset.store(true, std::memory_order_release);
         g_deferredBtnUpMask = 0;
         std::memset(g_deferredKeyUp, 0, sizeof(g_deferredKeyUp));
@@ -570,7 +629,9 @@ void __fastcall hookMouseUpdate(void* thisPtr, void* /*edx*/, float dt) {
     static uint8_t s_prevActive = 0;
     static bool s_pendingActiveReclaim = false;
     uint8_t curActive = self[0x30];
+    const uint32_t coopMode = *reinterpret_cast<const uint32_t*>(self + 0x08); // 0 = IDM_EXCLUSIVE
     g_mouseDeviceActive.store(curActive != 0, std::memory_order_relaxed);
+    updateCursorClip(curActive != 0, coopMode);
     if (curActive != 0 && s_prevActive == 0) {
         s_pendingActiveReclaim = true;
         // Flush stale menu/spawn-map state so returning to active 3D look never fires a ghost click or jerk.
@@ -1081,9 +1142,13 @@ void installInputQol(uintptr_t exeBase, uintptr_t rendBase, const QolConfig& cfg
     }
 }
 
+void shutdownInputQol() {
+    releaseCursorClip();
+}
+
 void logInputQolStats(LogFn logFn) {
     if (!logFn) return;
-    logFn("input_stats: raw_registered=%d raw_packets=%llu raw_drained=%llu post_pacer_drains=%llu pre_render_drains=%llu sysmenu_suppressed=%llu kbd_overflow_drains=%llu axis_quant_adjusted=%llu zoom_scaled_calls=%llu preserved_mouse_taps=%llu preserved_key_taps=%llu",
+    logFn("input_stats: raw_registered=%d raw_packets=%llu raw_drained=%llu post_pacer_drains=%llu pre_render_drains=%llu sysmenu_suppressed=%llu kbd_overflow_drains=%llu axis_quant_adjusted=%llu zoom_scaled_calls=%llu preserved_mouse_taps=%llu preserved_key_taps=%llu cursor_clips=%llu",
           isRawMouseRegistered() ? 1 : 0,
           static_cast<unsigned long long>(g_rawPacketCount.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(getDrainedRawMsgCount()),
@@ -1094,7 +1159,8 @@ void logInputQolStats(LogFn logFn) {
           static_cast<unsigned long long>(g_axisQuantAdjusted.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_zoomSensScaledCalls.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_preservedMouseTaps.load(std::memory_order_relaxed)),
-          static_cast<unsigned long long>(g_preservedKeyTaps.load(std::memory_order_relaxed)));
+          static_cast<unsigned long long>(g_preservedKeyTaps.load(std::memory_order_relaxed)),
+          static_cast<unsigned long long>(g_cursorClipApplies.load(std::memory_order_relaxed)));
 }
 
 } // namespace prqol
